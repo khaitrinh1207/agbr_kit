@@ -276,7 +276,7 @@ func runKeysCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 		stateDir := fs.String("state-dir", "", "Override server state directory")
 		clientID := fs.String("client-id", "", "Optional explicit clientId (defaults to client-<kid>)")
 		label := fs.String("label", "default", "Human-readable key label")
-		printConfig := fs.Bool("print-config", false, "Print copy-paste agbr_kit JSON snippet")
+		printConfig := fs.Bool("print-config", false, "Print copy-paste agbr-kit JSON snippet")
 		if err := fs.Parse(rest); err != nil {
 			return exitUsage
 		}

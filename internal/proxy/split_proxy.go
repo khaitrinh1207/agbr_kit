@@ -506,7 +506,7 @@ func (sp *SplitProxy) dialModeB(ctx context.Context, target proxyTarget, opts mo
 			Layer:       protocol.LayerRouting,
 			Code:        protocol.CodeModeBDialFailed,
 			Message:     fmt.Sprintf("Mode B reverse dialing is unavailable for direct HTTP session (%s:%d)", target.host, target.port),
-			Remediation: "Connect via `npx agbr_kit` or `agbr mcp` over yamux to use Mode B or localPorts",
+			Remediation: "Connect via `npx agbr-kit` or `agbr mcp` over yamux to use Mode B or localPorts",
 		})
 	}
 	stream, err := target.policy.Opener.Open()

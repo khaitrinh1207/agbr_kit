@@ -490,7 +490,7 @@ function readPrimaryConnectKey() {
   return key;
 }
 
-test("E2E-8: Zero-init inline --ssh + AGBR_KEY + agbr_kit npx launcher stdout purity", async () => {
+test("E2E-8: Zero-init inline --ssh + AGBR_KEY + agbr-kit npx launcher stdout purity", async () => {
   const { server, port } = await startTestHTTPServer();
   const fixtureUrl = `http://${FIXTURE_HOST}:${port}/`;
   const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-zero-init-home-"));
@@ -511,7 +511,7 @@ test("E2E-8: Zero-init inline --ssh + AGBR_KEY + agbr_kit npx launcher stdout pu
     assert.ok(jsonStart >= 0, `expected JSON block in mcp-config output: ${snippetOut}`);
     const snippet = JSON.parse(snippetOut.slice(jsonStart));
     assert.equal(snippet.mcpServers["agbr_kit"].command, "npx");
-    assert.ok(snippet.mcpServers["agbr_kit"].args.includes("agbr_kit"));
+    assert.ok(snippet.mcpServers["agbr_kit"].args.includes("agbr-kit"));
     assert.ok(!snippetOut.includes("agbr_v1_"), "mcp-config must never print raw connect keys");
 
     // Verify ~/ key file expansion works without a shell when spawned via launcher

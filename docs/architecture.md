@@ -6,7 +6,7 @@
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Developer Workstation (macOS / Linux / Windows)                         │
 │                                                                         │
-│  AI Agent ──(stdio JSON-RPC)──► npx agbr_kit / agbr mcp                 │
+│  AI Agent ──(stdio JSON-RPC)──► npx agbr-kit / agbr mcp                 │
 │                                  ├─ inline flags, --env-file & profiles │
 │                                  ├─ multi-context subagent router       │
 │                                  ├─ browser_live_view local UI server   │
@@ -52,7 +52,7 @@
 
 ## 2. Transport, Bridge & Direct HTTP
 
-- **Zero-Init Client (`internal/client/`):** `agbr mcp` and `agbr_kit` accept inline flags (`--env-file`, `--ssh`, `--port`, `--key-file`, `--mode`, `--local-ports`, `--timezone`, `--locale`, `--session-name`, `--ssh-opt`) and `AGBR_*` env vars with no prior `init` step. Secret vars are scrubbed before spawning `ssh` or opening OS browsers.
+- **Zero-Init Client (`internal/client/`):** `agbr mcp` and `agbr-kit` accept inline flags (`--env-file`, `--ssh`, `--port`, `--key-file`, `--mode`, `--local-ports`, `--timezone`, `--locale`, `--session-name`, `--ssh-opt`) and `AGBR_*` env vars with no prior `init` step. Secret vars are scrubbed before spawning `ssh` or opening OS browsers.
 - **Resilient `yamux` Tunnel (`internal/protocol/`, `internal/gateway/`):** Authenticates `GET /v1/tunnel` (`Authorization: Bearer agbr_v1_<kid>_<secret>`), upgrades via `BufferedConn`, and passes `*yamux.Session` directly as a `net.Listener` to Go's `http.Server`. Transient drops auto-reconnect (`1s -> 2s -> 4s -> 8s`, max 4 attempts); permanent auth/SSH errors fail fast; process exit (`SIGKILL` / `stdin` EOF) reaps sessions immediately via `DELETE /internal/tunnels/:tunnelId`.
 - **Direct Streamable HTTP `/mcp` (`internal/gateway/direct_mcp.go`):** Supports stateless HTTP clients behind a TLS reverse proxy without SSH. Enforces `Bearer` auth, `GATEWAY_ALLOWED_HOSTS`, `GATEWAY_ALLOWED_ORIGINS` (`403`), `GET /mcp -> 405`, loopback-only `/health`, egress-only Split-Proxy credentials, and live key revocation teardown.
 - **Mode B & Localhost Reverse Streams (`internal/proxy/`):** Split-Proxy opens a `yamux` stream, exchanges one NDJSON handshake (`{"host","port"}` → `{"ok":true}`), and splices raw TCP (including WebSocket HMR and SSE). Literal loopback targets (`localhost`, `*.localhost`, `127.0.0.1`, `::1`) route **only** when their port is in `localPorts` and dial loopback directly without DNS resolution.

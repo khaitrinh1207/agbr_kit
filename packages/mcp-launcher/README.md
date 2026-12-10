@@ -1,4 +1,4 @@
-# `agbr_kit`
+# `agbr-kit`
 
 Zero-install `npx` MCP launcher for [agbr_kit](https://github.com/khaitrinh1207/agbr_kit) — a self-hosted remote Chromium browser sandbox for AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Codex**).
 
@@ -12,7 +12,7 @@ Zero-install `npx` MCP launcher for [agbr_kit](https://github.com/khaitrinh1207/
   "mcpServers": {
     "agbr_kit": {
       "command": "npx",
-      "args": ["-y", "-q", "agbr_kit", "--ssh", "user@vps-host"],
+      "args": ["-y", "-q", "agbr-kit", "--ssh", "user@vps-host"],
       "env": {
         "AGBR_KEY_FILE": "~/.agbr/vps.key",
         "NPM_CONFIG_UPDATE_NOTIFIER": "false",

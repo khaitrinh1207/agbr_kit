@@ -1,5 +1,5 @@
 {
-  "name": "agbr_kit",
+  "name": "agbr-kit",
   "version": "1.0.0",
   "description": "Zero-install npx MCP launcher for agbr_kit remote browser sandboxes",
   "license": "Apache-2.0",
@@ -35,7 +35,7 @@
     "access": "public"
   },
   "bin": {
-    "agbr_kit": "bin/run.mjs",
+    "agbr-kit": "bin/run.mjs",
     "agbr": "bin/run.mjs"
   },
   "files": [
@@ -48,10 +48,10 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "agbr_kit-darwin-arm64": "1.0.0",
-    "agbr_kit-darwin-x64": "1.0.0",
-    "agbr_kit-linux-x64": "1.0.0",
-    "agbr_kit-linux-arm64": "1.0.0",
-    "agbr_kit-win32-x64": "1.0.0"
+    "agbr-kit-darwin-arm64": "1.0.0",
+    "agbr-kit-darwin-x64": "1.0.0",
+    "agbr-kit-linux-x64": "1.0.0",
+    "agbr-kit-linux-arm64": "1.0.0",
+    "agbr-kit-win32-x64": "1.0.0"
   }
 }

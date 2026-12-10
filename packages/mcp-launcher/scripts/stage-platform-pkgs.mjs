@@ -32,7 +32,7 @@ const REPO_METADATA = {
 
 const TARGETS = [
   {
-    pkgName: "agbr_kit-darwin-arm64",
+    pkgName: "agbr-kit-darwin-arm64",
     dirName: "darwin-arm64",
     srcFile: "agbr_kit-darwin-arm64",
     binName: "agbr",
@@ -41,7 +41,7 @@ const TARGETS = [
     unixExec: true,
   },
   {
-    pkgName: "agbr_kit-darwin-x64",
+    pkgName: "agbr-kit-darwin-x64",
     dirName: "darwin-x64",
     srcFile: "agbr_kit-darwin-amd64",
     binName: "agbr",
@@ -50,7 +50,7 @@ const TARGETS = [
     unixExec: true,
   },
   {
-    pkgName: "agbr_kit-linux-x64",
+    pkgName: "agbr-kit-linux-x64",
     dirName: "linux-x64",
     srcFile: "agbr_kit-linux-amd64",
     binName: "agbr",
@@ -59,7 +59,7 @@ const TARGETS = [
     unixExec: true,
   },
   {
-    pkgName: "agbr_kit-linux-arm64",
+    pkgName: "agbr-kit-linux-arm64",
     dirName: "linux-arm64",
     srcFile: "agbr_kit-linux-arm64",
     binName: "agbr",
@@ -68,7 +68,7 @@ const TARGETS = [
     unixExec: true,
   },
   {
-    pkgName: "agbr_kit-win32-x64",
+    pkgName: "agbr-kit-win32-x64",
     dirName: "win32-x64",
     srcFile: "agbr_kit-windows-amd64.exe",
     binName: "agbr.exe",
@@ -181,4 +181,4 @@ fs.copyFileSync(LICENSE_SRC, path.join(rootOut, "LICENSE"));
 fs.copyFileSync(NOTICE_SRC, path.join(rootOut, "NOTICE"));
 assertExactFiles(rootOut, ["package.json", "LICENSE", "NOTICE", "README.md", "bin/run.mjs"]);
 
-console.log(`Staged agbr_kit@${version} + ${TARGETS.length} platform packages in ${outDir}`);
+console.log(`Staged agbr-kit@${version} + ${TARGETS.length} platform packages in ${outDir}`);
