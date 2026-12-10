@@ -346,9 +346,16 @@ func isDeniedSecretSegment(segment string) bool {
 		strings.HasSuffix(lower, ".pfx"):
 		return true
 	case strings.HasPrefix(lower, "id_rsa"),
-		strings.HasPrefix(lower, "id_ed25519"):
+		strings.HasPrefix(lower, "id_ed25519"),
+		strings.HasPrefix(lower, "id_ecdsa"),
+		strings.HasPrefix(lower, "id_dsa"):
 		return true
 	case lower == ".git",
+		lower == ".ssh",
+		lower == ".aws",
+		lower == ".kube",
+		lower == ".docker",
+		lower == ".gnupg",
 		lower == ".npmrc",
 		lower == ".netrc",
 		lower == ".agbr":

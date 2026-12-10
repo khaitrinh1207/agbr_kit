@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -189,7 +190,20 @@ test("createBrowserServer serves UDS 0660 routes (/internal/health, /mcp, /sessi
     });
     assert.equal(forbiddenUp.status, 403);
 
-    // 5. Live sessions filtered by clientId
+    // 5. Live sessions: hide unused non-browser sessions, then filter active browser sessions by clientId
+    const liveBeforeBrowser = await udsRequest(socketPath, {
+      path: "/api/live/sessions",
+      headers: { "X-AGBR-Client-Id": "client-uds" },
+    });
+    assert.equal(liveBeforeBrowser.status, 200);
+    assert.equal(liveBeforeBrowser.json().sessions.length, 0, "idle session without browser must not appear on Live View");
+
+    // Materialize a browser context/page on sid -> now appears on Live View for owning clientId only.
+    const sessObj = app.mcpHost.sessions.get(sid);
+    sessObj.context = {
+      pages: () => [{ url: () => "https://example.com/", title: async () => "Example", isClosed: () => false, viewportSize: () => ({ width: 1280, height: 800 }) }],
+    };
+
     const liveA = await udsRequest(socketPath, {
       path: "/api/live/sessions",
       headers: { "X-AGBR-Client-Id": "client-uds" },
@@ -507,6 +521,73 @@ test("POST /internal/loopback-ca serializes concurrent pushes and retries drain 
     const changedFlags = [r1.json().changed, r2.json().changed].sort();
     assert.deepEqual(changedFlags, [false, true]);
     assert.ok(releaseSecondDrain !== null);
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("agbr-browser rejects malformed percent-encoding on WS upgrade and HTTP routes with 400 without crashing", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-index-urierr-"));
+  const socketPath = path.join(tmpDir, "browser.sock");
+  const filesDir = path.join(tmpDir, "files");
+  const app = createBrowserServer({
+    socketPath,
+    filesBaseDir: filesDir,
+    pool: {
+      start: async () => {},
+      close: async () => {},
+      acquireContext: async () => { throw new Error("not used"); },
+      stats: () => ({ warm: 0, active: 0, total: 0 }),
+    },
+    admission: new AdmissionController({
+      filesDir,
+      readMemory: () => ({ workingSetBytes: 100 * 1024 * 1024, limitBytes: 2048 * 1024 * 1024, workingSetPct: 5 }),
+      readShmPct: () => 5,
+      readFilesFreeMiB: () => 4096,
+      minFilesFreeMiB: 100,
+    }),
+  });
+  await app.start();
+
+  try {
+    // 1. Malformed percent-encoding on HTTP route returns clean 400 instead of throwing URIError.
+    const badHttp = await udsRequest(socketPath, {
+      method: "POST",
+      path: "/api/live/rename/%ZZ",
+      headers: { "Content-Type": "application/json", "X-AGBR-Client-Id": "c1" },
+      body: JSON.stringify({ sessionName: "x" }),
+    });
+    assert.equal(badHttp.status, 400);
+
+    // 2. Malformed percent-encoding on WebSocket upgrade returns clean HTTP 400 without crashing agbr-browser!
+    const rawUpgradeResp = await new Promise((resolve, reject) => {
+      const sock = net.createConnection(socketPath, () => {
+        sock.write(
+          [
+            "GET /api/live/stream/%ZZ HTTP/1.1",
+            "Host: agbr-browser.internal",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version: 13",
+            "X-AGBR-Client-Id: c1",
+            "",
+            "",
+          ].join("\r\n")
+        );
+      });
+      const chunks = [];
+      sock.on("data", (d) => chunks.push(d));
+      sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      sock.on("error", reject);
+    });
+    assert.match(rawUpgradeResp, /^HTTP\/1\.1 400 Bad Request/);
+
+    // 3. Server remains alive and healthy after malformed WS upgrade!
+    const health = await udsRequest(socketPath, { path: "/internal/health" });
+    assert.equal(health.status, 200);
+    assert.equal(health.json().ok, true);
   } finally {
     await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

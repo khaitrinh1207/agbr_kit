@@ -759,9 +759,10 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 		wasBrowserTouched = slot.isBrowserTouched()
 	}
 
-	// Lazily initialize a dedicated remote Mcp-Session-Id for named subagent/swarm contexts.
-	if isBrowserCall && slot.key != "" && slot.getSessionID() == "" {
-		if _, initErr := b.ensureNamedContextSession(ctx, slot); initErr != nil {
+	// Lazily initialize a dedicated remote Mcp-Session-Id for named subagent/swarm contexts
+	// or a TTL-expired default session (once initial MCP initialize has been cached).
+	if env.Method != "initialize" && slot.getSessionID() == "" && ((isBrowserCall && slot.key != "") || (slot.key == "" && b.hasCachedInit())) {
+		if _, initErr := b.ensureSlotSession(ctx, slot); initErr != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -789,6 +790,9 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 				return
 			}
 			if !protocol.IsCode(uploadErr, protocol.CodeTunnelClosed) {
+				if protocol.IsCode(uploadErr, protocol.CodeSessionNotFound) {
+					slot.resetExpiredSession()
+				}
 				b.writeStructuredToolError(env.ID, uploadErr)
 				return
 			}
@@ -808,8 +812,8 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 				b.writeStructuredRPCError(env.ID, newReconnectedFreshSessionError())
 				return
 			}
-			if slot.key != "" {
-				if _, initErr := b.ensureNamedContextSession(ctx, slot); initErr != nil {
+			if slot.key != "" || (slot.getSessionID() == "" && b.hasCachedInit()) {
+				if _, initErr := b.ensureSlotSession(ctx, slot); initErr != nil {
 					if ctx.Err() != nil {
 						return
 					}
@@ -827,6 +831,9 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 				if protocol.IsCode(uploadErr, protocol.CodeTunnelClosed) {
 					b.writeStructuredRPCError(env.ID, uploadErr)
 				} else {
+					if protocol.IsCode(uploadErr, protocol.CodeSessionNotFound) {
+						slot.resetExpiredSession()
+					}
 					b.writeStructuredToolError(env.ID, uploadErr)
 				}
 				return
@@ -842,8 +849,8 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 		sid := slot.getSessionID()
 		if env.Method == "initialize" {
 			sid = ""
-		} else if isBrowserCall && slot.key != "" && sid == "" {
-			ensuredSID, initErr := b.ensureNamedContextSession(ctx, slot)
+		} else if sid == "" && ((isBrowserCall && slot.key != "") || (slot.key == "" && b.hasCachedInit())) {
+			ensuredSID, initErr := b.ensureSlotSession(ctx, slot)
 			if initErr != nil {
 				if ctx.Err() != nil {
 					return
@@ -958,8 +965,8 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		b.commitMCPSuccessState(slot, env.Method, isBrowserCall, rawLine, resp.Header.Get(protocol.HeaderMcpSessionID))
-	} else if resp.StatusCode == http.StatusNotFound && slot.key != "" && bytes.Contains(respBody, []byte(protocol.CodeSessionNotFound)) {
-		// Clear expired named session state so the next retry lazily provisions a fresh context cleanly.
+	} else if resp.StatusCode == http.StatusNotFound && bytes.Contains(respBody, []byte(protocol.CodeSessionNotFound)) {
+		// Clear expired session state (both default and named contexts) so the next retry lazily provisions a fresh session cleanly.
 		slot.resetExpiredSession()
 	}
 
@@ -1927,8 +1934,8 @@ func (b *Bridge) maybeHandleLiveViewTool(ctx context.Context, id json.RawMessage
 	}
 
 	var sid string
-	if slot.key != "" {
-		ensuredSID, initErr := b.ensureNamedContextSession(ctx, slot)
+	if slot.key != "" || (slot.getSessionID() == "" && b.hasCachedInit()) {
+		ensuredSID, initErr := b.ensureSlotSession(ctx, slot)
 		if initErr != nil {
 			initFailed = true
 			// Release/roll back the slot BEFORE writing the error response so an immediate retry never hits queue_full.

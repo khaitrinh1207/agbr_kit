@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -504,4 +505,54 @@ func TestProjectConfigPreservesSessionName(t *testing.T) {
 	if effTZ.Timezone != "Asia/Ho_Chi_Minh" || effTZ.Locale != "vi-VN" {
 		t.Fatalf("EffectiveProfile timezone/locale mismatch: tz=%q locale=%q", effTZ.Timezone, effTZ.Locale)
 	}
+}
+
+func TestDialTunnelSSHImmediate401NotTruncatedByWaitRace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake ssh script skipped on Windows")
+	}
+	fakeSSH := filepath.Join(t.TempDir(), "fake-ssh.sh")
+	body := `{"layer":"auth","code":"key_revoked","message":"Connect key revoked","remediation":"Rotate key"}`
+	script := "#!/bin/sh\n" +
+		"while IFS= read -r line; do\n" +
+		"  [ \"$line\" = \"\" ] || [ \"$line\" = \"$(printf '\\r')\" ] && break\n" +
+		"done\n" +
+		"printf 'HTTP/1.1 401 Unauthorized\\r\\nContent-Type: application/json\\r\\nContent-Length: " +
+		strings.TrimSpace(string(bytes.TrimSpace([]byte(jsonNumberLen(len(body)))))) +
+		"\\r\\nConnection: close\\r\\n\\r\\n" + body + "'\n" +
+		"exit 0\n"
+	if err := os.WriteFile(fakeSSH, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G302 -- test fixture executable script in t.TempDir()
+	if err := os.Chmod(fakeSSH, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	prof := &EffectiveProfile{
+		Profile: Profile{
+			Transport:  TransportSSH,
+			SSHTarget:  "vps-test",
+			RemotePort: 9300,
+			ConnectKey: "agbr_v1_abcd2345_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			AllowPorts: []int{80, 443},
+		},
+		AllowPorts: []int{80, 443},
+	}
+
+	// Repeat 20x under -race: explicit os.Pipe() must never let cmd.Wait() truncate an immediate 401 JSON body.
+	for i := 0; i < 20; i++ {
+		_, err := DialTunnel(context.Background(), DialOptions{
+			Profile:   prof,
+			SSHBinary: fakeSSH,
+		})
+		if !protocol.IsCode(err, protocol.CodeKeyRevoked) {
+			t.Fatalf("iteration %d: expected permanent CodeKeyRevoked, got %v", i, err)
+		}
+	}
+}
+
+func jsonNumberLen(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

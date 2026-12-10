@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hashicorp/yamux"
 	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
 )
 
@@ -673,6 +674,10 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
+// halfCloseIdleFallback bounds non-half-closeable fallback conns (e.g. net.Pipe in tests)
+// without prematurely aborting real TCP or yamux.Stream half-closed responses.
+const halfCloseIdleFallback = 30 * time.Second
+
 func spliceConns(a, b net.Conn) {
 	defer a.Close()
 	defer b.Close()
@@ -681,13 +686,28 @@ func spliceConns(a, b net.Conn) {
 	wg.Add(2)
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		_, copyErr := io.Copy(dst, src)
 		if cw, ok := dst.(closeWriter); ok {
 			_ = cw.CloseWrite()
 			return
 		}
-		// Without TCP half-close (e.g. yamux.Stream), bound reverse read wait to prevent hung goroutines.
-		_ = dst.SetReadDeadline(time.Now().Add(2 * time.Second))
+		// *yamux.Stream.Close() implements write-side half-close (streamLocalClose):
+		// it sends FIN to the remote peer while reads continue normally up to StreamCloseTimeout.
+		// On non-EOF errors (e.g. broken peer), also cancel reverse reads immediately to avoid goroutine leaks.
+		if ys, ok := dst.(*yamux.Stream); ok {
+			_ = ys.Close()
+			if copyErr != nil {
+				_ = ys.SetReadDeadline(time.Now())
+			}
+			return
+		}
+		// For generic net.Conn without half-close (e.g. net.Pipe), cancel immediately on error
+		// or bound idle reverse wait on clean EOF.
+		if copyErr != nil {
+			_ = dst.SetReadDeadline(time.Now())
+			return
+		}
+		_ = dst.SetReadDeadline(time.Now().Add(halfCloseIdleFallback))
 	}
 	go copyHalf(b, a)
 	go copyHalf(a, b)

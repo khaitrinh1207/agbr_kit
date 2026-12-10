@@ -4,7 +4,16 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { ERROR_CODES, LAYERS, StructuredError } from "../errors.mjs";
-import { sanitizeLabel, sanitizeSessionName, validateLocale, validateTimezoneId } from "../utils.mjs";
+import {
+  maskSensitiveText,
+  maskSensitiveUrl,
+  sanitizeLabel,
+  sanitizeSessionName,
+  validateLocale,
+  validateTimezoneId,
+} from "../utils.mjs";
+
+export { maskSensitiveText, maskSensitiveUrl };
 
 const MAX_LOG_RING = 200;
 const MAX_WS_CONNS_PER_PAGE = 50;
@@ -22,10 +31,6 @@ const DEFAULT_VIEWPORT = { width: 1280, height: 800 };
 const VALID_REGEXP_FLAGS_RE = /^[gimsuvy]*$/;
 const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "networkidle"]);
 const VALID_SCROLL_POSITIONS = new Set(["center", "nearest", "start", "end"]);
-const SENSITIVE_QUERY_KEY_RE = /(?:token|secret|auth|jwt|key|pass|cred|session|sid|ticket|sig|signature)/i;
-const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi;
-const SENSITIVE_JSON_FIELD_RE =
-  /("(?:password|passwd|pwd|secret|token|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|api_key|apiKey|authorization|jwt|session_id|sessionId|private_key|privateKey|client_secret|clientSecret|credential|credentials)"\s*:\s*")(?:\\[\s\S]|[^"\\\r\n])*\\?("?)/gi;
 
 const MIME_TO_EXT = Object.freeze({
   "application/pdf": ".pdf",
@@ -145,38 +150,6 @@ export function revivePattern(val) {
   } catch (err) {
     throw new TypeError(`Invalid RegExp /${val.source}/${safeFlags}: ${err instanceof Error ? err.message : String(err)}`);
   }
-}
-
-export function maskSensitiveUrl(rawUrl) {
-  const input = String(rawUrl || "");
-  if (!input) return "";
-  try {
-    const parsed = new URL(input);
-    let changed = false;
-    for (const key of [...parsed.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_KEY_RE.test(key)) {
-        parsed.searchParams.set(key, "[REDACTED]");
-        changed = true;
-      }
-    }
-    if (parsed.password) {
-      parsed.password = "[REDACTED]";
-      changed = true;
-    }
-    return changed ? parsed.toString() : input;
-  } catch {
-    return input.replace(/([?&][^=&#\r\n]{1,64}=)([^&#\r\n]*)/g, (full, prefix) =>
-      SENSITIVE_QUERY_KEY_RE.test(prefix) ? `${prefix}[REDACTED]` : full
-    );
-  }
-}
-
-export function maskSensitiveText(rawText) {
-  const str = String(rawText ?? "");
-  if (!str) return "";
-  return str
-    .replace(BEARER_TOKEN_RE, "Bearer [REDACTED]")
-    .replace(SENSITIVE_JSON_FIELD_RE, "$1[REDACTED]$2");
 }
 
 function inferFilenameFromResponse(resp, explicitFilename) {
@@ -410,9 +383,9 @@ export class CodeModeSession {
     }
   }
 
-  #assertOperational(signal) {
+  #abortError(signal) {
     if (this.session.closed) {
-      throw new StructuredError({
+      return new StructuredError({
         layer: LAYERS.BROWSER,
         code: ERROR_CODES.CONTEXT_CLOSED,
         message: "Browser session is closed",
@@ -420,7 +393,7 @@ export class CodeModeSession {
       });
     }
     if (this.session.takeover?.active) {
-      throw new StructuredError({
+      return new StructuredError({
         layer: LAYERS.PLAYWRIGHT_MCP,
         code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
         message: "Interactive takeover is active on this session",
@@ -429,16 +402,85 @@ export class CodeModeSession {
         httpStatus: 409,
       });
     }
-    if (signal?.aborted) {
-      if (signal.reason instanceof StructuredError) {
-        throw signal.reason;
+    if (signal?.reason instanceof StructuredError) {
+      return signal.reason;
+    }
+    return new StructuredError({
+      layer: LAYERS.PLAYWRIGHT_MCP,
+      code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+      message: typeof signal?.reason === "string" && signal.reason ? signal.reason : "Operation aborted",
+      httpStatus: 499,
+    });
+  }
+
+  #assertOperational(signal) {
+    if (this.session.closed || this.session.takeover?.active || signal?.aborted) {
+      throw this.#abortError(signal);
+    }
+  }
+
+  async #raceAbort(promise, signal, onAbort = null) {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      Promise.resolve(promise).catch(() => {});
+      try {
+        onAbort?.();
+      } catch {
+        /* ignore */
       }
-      throw new StructuredError({
-        layer: LAYERS.PLAYWRIGHT_MCP,
-        code: ERROR_CODES.TOOL_EXECUTION_FAILED,
-        message: typeof signal.reason === "string" && signal.reason ? signal.reason : "Operation aborted",
-        httpStatus: 499,
-      });
+      throw this.#abortError(signal);
+    }
+    let onAbortEvent = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          onAbortEvent = () => {
+            Promise.resolve(promise).catch(() => {});
+            try {
+              onAbort?.();
+            } catch {
+              /* ignore */
+            }
+            reject(this.#abortError(signal));
+          };
+          signal.addEventListener("abort", onAbortEvent, { once: true });
+        }),
+      ]);
+    } finally {
+      if (onAbortEvent) {
+        signal.removeEventListener("abort", onAbortEvent);
+      }
+    }
+  }
+
+  async #waitLocatorAbortable(loc, state, totalTimeoutMs, signal) {
+    if (!signal || typeof loc?.waitFor !== "function") return totalTimeoutMs;
+    const deadline = Date.now() + totalTimeoutMs;
+    const chunkMs = 250;
+    let lastTimeoutErr = null;
+    while (true) {
+      this.#assertOperational(signal);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw lastTimeoutErr || new Error(`Timeout ${totalTimeoutMs}ms exceeded`);
+      }
+      const stepMs = Math.min(chunkMs, remaining);
+      try {
+        await this.#raceAbort(loc.waitFor({ state, timeout: stepMs }), signal);
+        this.#assertOperational(signal);
+        return Math.max(100, deadline - Date.now());
+      } catch (err) {
+        if (err instanceof StructuredError || signal.aborted) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTimeout = err?.name === "TimeoutError" || /Timeout\s+\d+ms\s+exceeded/i.test(msg);
+        if (!isTimeout || Date.now() >= deadline) {
+          throw err;
+        }
+        lastTimeoutErr = err;
+      }
     }
   }
 
@@ -471,7 +513,7 @@ export class CodeModeSession {
       const req = resp.request?.();
       pushRing(networkArr, {
         method: String(req?.method?.() || "GET"),
-        url: String(resp.url?.() || "").slice(0, MAX_LOG_TEXT_CHARS),
+        url: maskSensitiveUrl(String(resp.url?.() || "")).slice(0, MAX_LOG_TEXT_CHARS),
         status: Number(resp.status?.() || 0),
         ok: Boolean(resp.ok?.()),
         ts: Date.now(),
@@ -480,7 +522,7 @@ export class CodeModeSession {
     page.on?.("requestfailed", (req) => {
       pushRing(networkArr, {
         method: String(req.method?.() || "GET"),
-        url: String(req.url?.() || "").slice(0, MAX_LOG_TEXT_CHARS),
+        url: maskSensitiveUrl(String(req.url?.() || "")).slice(0, MAX_LOG_TEXT_CHARS),
         status: 0,
         ok: false,
         error: String(req.failure?.()?.errorText || "Request failed").slice(0, 160),
@@ -741,30 +783,47 @@ export class CodeModeSession {
       });
     }
 
-    const { context, page, pages } = await this.ensurePage();
+    const { context, page, pages } = await this.#raceAbort(this.ensurePage(), execCtx.signal);
+    this.#assertOperational(execCtx.signal);
+    const signal = execCtx.signal;
+    const stopPageLoad = () => {
+      page.evaluate?.(() => window.stop()).catch(() => {});
+    };
 
+    return this.#raceAbort(this.#dispatchOnPage(method, args, execCtx, { context, page, pages, signal, stopPageLoad }), signal);
+  }
+
+  async #dispatchOnPage(method, args, execCtx, { context, page, pages, signal, stopPageLoad }) {
     switch (method) {
       case "goto": {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
-        const resp = await page.goto(String(args[0]), {
-          waitUntil: opts.waitUntil || "domcontentloaded",
-          timeout,
-        });
+        const resp = await this.#raceAbort(
+          page.goto(String(args[0]), {
+            waitUntil: opts.waitUntil || "domcontentloaded",
+            timeout,
+          }),
+          signal,
+          stopPageLoad
+        );
         const title = await page.title().catch(() => "");
         return { url: page.url(), status: resp ? resp.status() : null, title };
       }
       case "reload": {
         const opts = asObj(args[0]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
-        await page.reload({ waitUntil: opts.waitUntil || "domcontentloaded", timeout });
+        await this.#raceAbort(
+          page.reload({ waitUntil: opts.waitUntil || "domcontentloaded", timeout }),
+          signal,
+          stopPageLoad
+        );
         return { url: page.url(), title: await page.title().catch(() => "") };
       }
       case "back":
-        await page.goBack({ timeout: DEFAULT_NAV_TIMEOUT_MS });
+        await this.#raceAbort(page.goBack({ timeout: DEFAULT_NAV_TIMEOUT_MS }), signal, stopPageLoad);
         return { url: page.url() };
       case "forward":
-        await page.goForward({ timeout: DEFAULT_NAV_TIMEOUT_MS });
+        await this.#raceAbort(page.goForward({ timeout: DEFAULT_NAV_TIMEOUT_MS }), signal, stopPageLoad);
         return { url: page.url() };
       case "url":
         return page.url();
@@ -830,9 +889,12 @@ export class CodeModeSession {
         const shotOpts = { type: "jpeg", quality, fullPage: Boolean(opts.fullPage) };
         let buf;
         try {
-          buf = opts.target
-            ? await resolveTargetLocator(page, opts.target).screenshot(shotOpts)
-            : await page.screenshot(shotOpts);
+          buf = await this.#raceAbort(
+            opts.target
+              ? resolveTargetLocator(page, opts.target).screenshot(shotOpts)
+              : page.screenshot(shotOpts),
+            signal
+          );
         } catch (err) {
           if (attach) execCtx.reservedImages -= 1;
           throw err;
@@ -850,45 +912,73 @@ export class CodeModeSession {
       }
       case "click": {
         const opts = asObj(args[1]);
-        await resolveTargetLocator(page, args[0]).click({
-          button: opts.button || "left",
-          clickCount: clampNumber(opts.clickCount, 1, 3, 1),
-          force: Boolean(opts.force),
-          timeout: clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS),
-        });
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const loc = resolveTargetLocator(page, args[0]);
+        const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal);
+        await this.#raceAbort(
+          loc.click({
+            button: opts.button || "left",
+            clickCount: clampNumber(opts.clickCount, 1, 3, 1),
+            force: Boolean(opts.force),
+            timeout: Math.max(100, rem),
+          }),
+          signal
+        );
         return { ok: true };
       }
       case "fill": {
         const opts = asObj(args[2]);
-        await resolveTargetLocator(page, args[0]).fill(String(args[1] ?? ""), {
-          timeout: clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS),
-        });
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const loc = resolveTargetLocator(page, args[0]);
+        const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal);
+        await this.#raceAbort(
+          loc.fill(String(args[1] ?? ""), {
+            timeout: Math.max(100, rem),
+          }),
+          signal
+        );
         return { ok: true };
       }
       case "type": {
         const opts = asObj(args[2]);
-        await resolveTargetLocator(page, args[0]).pressSequentially(String(args[1] ?? ""), {
-          delay: clampNumber(opts.delay, 0, 200, 0),
-          timeout: clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS),
-        });
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const loc = resolveTargetLocator(page, args[0]);
+        const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal);
+        await this.#raceAbort(
+          loc.pressSequentially(String(args[1] ?? ""), {
+            delay: clampNumber(opts.delay, 0, 200, 0),
+            timeout: Math.max(100, rem),
+          }),
+          signal
+        );
         return { ok: true };
       }
-      case "select":
-        return resolveTargetLocator(page, args[0]).selectOption(args[1], { timeout: DEFAULT_ACTION_TIMEOUT_MS });
+      case "select": {
+        const loc = resolveTargetLocator(page, args[0]);
+        const rem = await this.#waitLocatorAbortable(loc, "attached", DEFAULT_ACTION_TIMEOUT_MS, signal);
+        return this.#raceAbort(loc.selectOption(args[1], { timeout: Math.max(100, rem) }), signal);
+      }
       case "check": {
         const checked = args[1] === null || args[1] === undefined ? true : Boolean(args[1]);
-        await resolveTargetLocator(page, args[0]).setChecked(checked, { timeout: DEFAULT_ACTION_TIMEOUT_MS });
+        const loc = resolveTargetLocator(page, args[0]);
+        const rem = await this.#waitLocatorAbortable(loc, "visible", DEFAULT_ACTION_TIMEOUT_MS, signal);
+        await this.#raceAbort(loc.setChecked(checked, { timeout: Math.max(100, rem) }), signal);
         return { ok: true };
       }
-      case "hover":
-        await resolveTargetLocator(page, args[0]).hover({ timeout: DEFAULT_ACTION_TIMEOUT_MS });
+      case "hover": {
+        const loc = resolveTargetLocator(page, args[0]);
+        const rem = await this.#waitLocatorAbortable(loc, "visible", DEFAULT_ACTION_TIMEOUT_MS, signal);
+        await this.#raceAbort(loc.hover({ timeout: Math.max(100, rem) }), signal);
         return { ok: true };
+      }
       case "press": {
         const [key, target] = args;
         if (target) {
-          await resolveTargetLocator(page, target).press(String(key), { timeout: DEFAULT_ACTION_TIMEOUT_MS });
+          const loc = resolveTargetLocator(page, target);
+          const rem = await this.#waitLocatorAbortable(loc, "visible", DEFAULT_ACTION_TIMEOUT_MS, signal);
+          await this.#raceAbort(loc.press(String(key), { timeout: Math.max(100, rem) }), signal);
         } else {
-          await page.keyboard.press(String(key));
+          await this.#raceAbort(page.keyboard.press(String(key)), signal);
         }
         return { ok: true };
       }
@@ -930,18 +1020,27 @@ export class CodeModeSession {
           throw new Error("setInputFiles requires an array of uploadHandles from browser_file_upload");
         }
         const entries = uploadHandles.map((h) => this.files.resolveStagedUpload(this.session.id, h));
-        await resolveTargetLocator(page, target).setInputFiles(
-          entries.map((e) => e.remotePath),
-          { timeout: DEFAULT_ACTION_TIMEOUT_MS }
+        const loc = resolveTargetLocator(page, target);
+        const rem = await this.#waitLocatorAbortable(loc, "attached", DEFAULT_ACTION_TIMEOUT_MS, signal);
+        await this.#raceAbort(
+          loc.setInputFiles(
+            entries.map((e) => e.remotePath),
+            { timeout: Math.max(100, rem) }
+          ),
+          signal
         );
         return { attached: entries.length };
       }
       case "waitFor": {
         const opts = asObj(args[1]);
-        await resolveTargetLocator(page, args[0]).waitFor({
-          state: opts.state || "visible",
-          timeout: clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS),
-        });
+        const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const state = opts.state || "visible";
+        const loc = resolveTargetLocator(page, args[0]);
+        if (signal && typeof loc?.waitFor === "function") {
+          await this.#waitLocatorAbortable(loc, state, timeout, signal);
+        } else {
+          await loc.waitFor({ state, timeout });
+        }
         return { ok: true };
       }
       case "waitForLoadState": {
@@ -1015,7 +1114,8 @@ export class CodeModeSession {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const predicate = buildUrlResponseMatcher(args[0], opts);
-        const resp = await page.waitForResponse(predicate, { timeout });
+        const resp = await this.#raceAbort(page.waitForResponse(predicate, { timeout }), signal);
+        this.#assertOperational(signal);
         const headers = typeof resp.headers === "function" ? resp.headers() : {};
         const maxBytes = this.files.maxFileBytes;
         const cl = Number(headers["content-length"]);
@@ -1028,7 +1128,8 @@ export class CodeModeSession {
             httpStatus: 413,
           });
         }
-        const bodyBuf = await resp.body();
+        const bodyBuf = await this.#raceAbort(resp.body(), signal);
+        this.#assertOperational(signal);
         if (bodyBuf.length > maxBytes) {
           throw new StructuredError({
             layer: LAYERS.SANDBOX,
@@ -1056,17 +1157,21 @@ export class CodeModeSession {
           throw new TypeError("waitForText requires a non-empty string or RegExp");
         }
         const opts = asObj(args[1]);
-        await page.getByText(pattern, { exact: Boolean(opts.exact) }).first().waitFor({
-          state: "visible",
-          timeout: clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS),
-        });
+        const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const loc = page.getByText(pattern, { exact: Boolean(opts.exact) }).first();
+        if (signal && typeof loc?.waitFor === "function") {
+          await this.#waitLocatorAbortable(loc, "visible", timeout, signal);
+        } else {
+          await loc.waitFor({ state: "visible", timeout });
+        }
         return { ok: true };
       }
       case "waitForDownload": {
         const opts = asObj(args[0]);
         const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
-        const dl = await page.waitForEvent("download", { timeout });
-        return await this.#trackDownload(dl);
+        const dl = await this.#raceAbort(page.waitForEvent("download", { timeout }), signal);
+        this.#assertOperational(signal);
+        return await this.#raceAbort(this.#trackDownload(dl), signal);
       }
       case "sleep": {
         const rawInput = args[0];

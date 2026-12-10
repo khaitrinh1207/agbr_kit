@@ -20,7 +20,7 @@ import (
 const DefaultDialTimeout = 10 * time.Second
 
 // DirectDenyPrefixes lists all special-use, loopback, RFC1918, CGNAT, metadata,
-// link-local, ULA, and multicast ranges blocked on server Direct egress.
+// link-local, ULA, NAT64/6to4/Teredo transition, discard, and multicast ranges blocked on server Direct egress.
 var DirectDenyPrefixes = mustParsePrefixes(
 	"0.0.0.0/8",
 	"127.0.0.0/8",
@@ -33,6 +33,11 @@ var DirectDenyPrefixes = mustParsePrefixes(
 	"240.0.0.0/4",
 	"::/128",
 	"::1/128",
+	"64:ff9b::/96",
+	"64:ff9b:1::/48",
+	"100::/64",
+	"2001::/32",
+	"2002::/16",
 	"fe80::/10",
 	"fc00::/7",
 	"ff00::/8",
@@ -42,18 +47,22 @@ var DirectDenyPrefixes = mustParsePrefixes(
 var ModeBUnconditionalDenyPrefixes = mustParsePrefixes(
 	"0.0.0.0/8",
 	"127.0.0.0/8",
+	"100.100.100.200/32",
 	"169.254.0.0/16",
 	"224.0.0.0/4",
 	"240.0.0.0/4",
 	"::/128",
 	"::1/128",
+	"fd00:ec2::254/128",
 	"fe80::/10",
 	"ff00::/8",
 )
 
 // MetadataDenyPrefixes are never overridden even by test-only DIRECT_ALLOW_CIDRS.
 var MetadataDenyPrefixes = mustParsePrefixes(
+	"100.100.100.200/32",
 	"169.254.0.0/16",
+	"fd00:ec2::254/128",
 	"fe80::/10",
 )
 

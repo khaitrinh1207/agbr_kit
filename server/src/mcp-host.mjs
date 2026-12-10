@@ -682,6 +682,7 @@ export class McpHost {
       activeStream: null,
       takeover: {
         active: false,
+        ready: false,
         viewerId: null,
         expiresAt: 0,
         timer: null,
@@ -1133,11 +1134,14 @@ export class McpHost {
           httpStatus: 409,
         });
       }
-      // Claim Takeover Lock immediately and abort any in-flight browser_execute before draining.
+      // Claim Takeover Lock immediately so new agent calls fast-fail, but keep takeover.ready=false
+      // until inFlightCalls have drained and TakeoverJournal has captured its initial snapshot.
       const wasActive = session.takeover.active;
+      const wasReady = session.takeover.ready;
       this.#armTakeoverTimer(session, cleanViewer);
       let journal = session.takeover.journal;
       if (!wasActive || !journal) {
+        session.takeover.ready = false;
         session.takeover.seq += 1;
         journal = new TakeoverJournal({
           takeoverId: session.takeover.seq,
@@ -1145,10 +1149,8 @@ export class McpHost {
           files: this.files,
         });
         session.takeover.journal = journal;
-        for (const wake of session.takeover.acquireWaiters) {
-          wake(true);
-        }
-        session.takeover.acquireWaiters.clear();
+      } else if (!wasReady) {
+        session.takeover.ready = false;
       }
       if (session.takeoverAbort && !session.takeoverAbort.signal.aborted) {
         session.takeoverAbort.abort(
@@ -1198,6 +1200,11 @@ export class McpHost {
       if (!session.takeover.active || session.takeover.journal !== journal) {
         return { active: false, expiresAt: "" };
       }
+      session.takeover.ready = true;
+      for (const wake of session.takeover.acquireWaiters) {
+        wake(true);
+      }
+      session.takeover.acquireWaiters.clear();
       session.activeStream?.notifyTakeover(true, "acquired");
       return {
         active: true,
@@ -1247,15 +1254,19 @@ export class McpHost {
     const waiters = [...session.takeover.releaseWaiters];
     session.takeover.releaseWaiters.clear();
     session.takeover.active = false;
+    session.takeover.ready = false;
     session.takeover.viewerId = null;
     session.takeover.expiresAt = 0;
     session.takeover.journal = null;
     session.takeoverAbort = new AbortController();
 
+    if (session.closed) {
+      for (const wake of session.takeover.acquireWaiters) wake(false);
+      session.takeover.acquireWaiters.clear();
+    }
+
     if (!wasActive) {
       if (session.closed) {
-        for (const wake of session.takeover.acquireWaiters) wake(false);
-        session.takeover.acquireWaiters.clear();
         for (const wake of waiters) wake(null);
         if (session.takeover.finalizingPromise) {
           let closeTimer = null;
@@ -1771,7 +1782,13 @@ export class McpHost {
     }
   }
 
-  async listLiveSessions(clientId) {
+  #isBrowserActiveForLiveView(session, openPageCount) {
+    if (session.resetInFlight) return true;
+    if (!session.context) return false;
+    return openPageCount > 0 || session.inFlightCalls.size > 0 || session.takeover.active;
+  }
+
+  async listLiveSessions(clientId, { includeIdle = false } = {}) {
     const matching = [];
     for (const session of this.sessions.values()) {
       if (!session.closed && session.clientId === clientId) {
@@ -1782,7 +1799,7 @@ export class McpHost {
     const now = Date.now();
     const pinFreshWindowMs = Math.max(1_000, Math.min(this.viewerDecayGraceMs, 90_000));
 
-    return Promise.all(
+    const results = await Promise.all(
       matching.map(async (session) => {
         let pages = [];
         let viewport = { width: 1280, height: 800 };
@@ -1801,6 +1818,10 @@ export class McpHost {
           if (vp && vp.width > 0 && vp.height > 0) {
             viewport = { width: vp.width, height: vp.height };
           }
+        }
+
+        if (!includeIdle && !this.#isBrowserActiveForLiveView(session, pages.length)) {
+          return null;
         }
 
         const isPinned = Boolean(
@@ -1835,7 +1856,7 @@ export class McpHost {
               ? new Date(session.viewerPinStartedAt + this.viewerPinMaxMs).toISOString()
               : "",
           takeoverActive: session.takeover.active,
-          hasContext: Boolean(session.context),
+          hasContext: Boolean(session.context || session.resetInFlight),
           streamActive: Boolean(session.activeStream),
           hdActive: Boolean(session.activeStream?.isHd?.()),
           viewport,
@@ -1844,6 +1865,7 @@ export class McpHost {
         };
       })
     );
+    return results.filter(Boolean);
   }
 
   async closeSession(sessionId) {

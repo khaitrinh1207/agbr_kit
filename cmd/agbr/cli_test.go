@@ -1075,3 +1075,184 @@ func TestResolveUIPortAndEnvFilePrecedence(t *testing.T) {
 		t.Fatalf("expected exitUsage for ui with invalid AGBR_UI_PORT, got %d (stderr=%q)", code, stderr.String())
 	}
 }
+
+func TestReconnectingTunnelBlackholeRecovery(t *testing.T) {
+	// Start a real gateway + mock browser UDS server.
+	ksDir := t.TempDir()
+	keyPath := filepath.Join(ksDir, "keys.json")
+	rawKey, _, err := auth.Add(keyPath, "", "blackhole-test")
+	if err != nil {
+		t.Fatalf("auth.Add: %v", err)
+	}
+	ks, err := auth.LoadKeystore(keyPath)
+	if err != nil {
+		t.Fatalf("LoadKeystore: %v", err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "bbhole")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	browserSock := filepath.Join(sockDir, "s")
+	browserLn, err := net.Listen("unix", browserSock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer browserLn.Close()
+	browserSrv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/live/sessions" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"sessions":[],"health":{"ok":true}}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = browserSrv.Serve(browserLn) }()
+	defer browserSrv.Close()
+
+	gw, err := gateway.NewServer(gateway.ServerConfig{
+		Keystore:        ks,
+		SplitProxy:      proxy.NewSplitProxy(proxy.SplitProxyConfig{}),
+		BrowserSockPath: browserSock,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw)
+	defer ts.Close()
+	gwAddr := ts.Listener.Addr().String()
+
+	// TCP pass-through proxy that can silently blackhole (freeze) a specific connection without closing TCP.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp proxy: %v", err)
+	}
+	defer proxyLn.Close()
+	proxyPort := proxyLn.Addr().(*net.TCPAddr).Port
+
+	var blackholeFirst atomic.Bool
+	unblockCh := make(chan struct{})
+	defer close(unblockCh)
+	var connSeq atomic.Int32
+
+	go func() {
+		for {
+			cli, accErr := proxyLn.Accept()
+			if accErr != nil {
+				return
+			}
+			seq := connSeq.Add(1)
+			go func(c net.Conn, id int32) {
+				defer c.Close()
+				up, dErr := net.Dial("tcp", gwAddr)
+				if dErr != nil {
+					return
+				}
+				defer up.Close()
+				pipe := func(dst, src net.Conn) {
+					buf := make([]byte, 4096)
+					for {
+						n, rErr := src.Read(buf)
+						if n > 0 {
+							if id == 1 && blackholeFirst.Load() {
+								<-unblockCh
+								return
+							}
+							if _, wErr := dst.Write(buf[:n]); wErr != nil {
+								return
+							}
+						}
+						if rErr != nil {
+							return
+						}
+					}
+				}
+				done := make(chan struct{}, 2)
+				go func() { pipe(up, c); done <- struct{}{} }()
+				go func() { pipe(c, up); done <- struct{}{} }()
+				<-done
+			}(cli, seq)
+		}
+	}()
+
+	eff := &client.EffectiveProfile{
+		Name: "blackhole",
+		Profile: client.Profile{
+			Transport:  client.TransportLocal,
+			RemotePort: proxyPort,
+			ConnectKey: rawKey,
+		},
+	}
+
+	initTun, err := client.DialTunnel(context.Background(), client.DialOptions{Profile: eff})
+	if err != nil {
+		t.Fatalf("initial DialTunnel: %v", err)
+	}
+
+	var stderr bytes.Buffer
+	var dialCount atomic.Int32
+	rt := newReconnectingTunnelTransportWithDial(context.Background(), initTun, eff, "", nil, &stderr, func(ctx context.Context, opts client.DialOptions) (*client.Tunnel, error) {
+		dialCount.Add(1)
+		return client.DialTunnel(ctx, opts)
+	})
+	rt.probeTimeout = 200 * time.Millisecond
+	defer rt.Close()
+
+	// 1. Sanity: initial GET succeeds over tunnel #1.
+	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+protocol.GatewayVirtualHost+"/api/live/sessions", http.NoBody)
+	resp1, err := rt.RoundTrip(req1)
+	if err != nil {
+		t.Fatalf("initial RoundTrip failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("initial status = %d, want 200", resp1.StatusCode)
+	}
+
+	// 2. Silently blackhole tunnel #1 without closing TCP (Session.IsClosed() remains false!).
+	blackholeFirst.Store(true)
+	if initTun.Session.IsClosed() {
+		t.Fatalf("expected blackholed yamux session to still appear open before probe")
+	}
+
+	// 3. Simulate live.html's AbortController timing out a hung poll while tunnel is blackholed.
+	timeoutCtx, cancelTimeout := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancelTimeout()
+	reqHung, _ := http.NewRequestWithContext(timeoutCtx, http.MethodGet, "http://"+protocol.GatewayVirtualHost+"/api/live/sessions", http.NoBody)
+	if _, err := rt.RoundTrip(reqHung); err == nil {
+		t.Fatalf("expected timeout error on blackholed tunnel")
+	}
+
+	// 4. Async stalled-tunnel probe detects yamux Ping failure within probeTimeout (~200ms) and drops tunnel #1.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if initTun.Session.IsClosed() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !initTun.Session.IsClosed() {
+		t.Fatalf("expected probeStalledTunnelAsync to close blackholed yamux session after client timeout")
+	}
+
+	// 5. Subsequent GET automatically reconnects over tunnel #2 and returns 200 OK!
+	req2, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+protocol.GatewayVirtualHost+"/api/live/sessions", http.NoBody)
+	resp2, err := rt.RoundTrip(req2)
+	if err != nil {
+		t.Fatalf("recovery RoundTrip after blackhole failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("recovery status = %d, want 200", resp2.StatusCode)
+	}
+	if dialCount.Load() < 1 {
+		t.Fatalf("expected reconnect dial after blackhole recovery, got dialCount=%d", dialCount.Load())
+	}
+}

@@ -562,15 +562,18 @@ type reconnectingTunnelTransport struct {
 	retryGetOnDrop bool
 	backoff        []time.Duration
 
-	mu      sync.RWMutex
-	profile *client.EffectiveProfile
-	closed  bool
-	tun     *client.Tunnel
-	permErr error
+	mu         sync.RWMutex
+	profile    *client.EffectiveProfile
+	closed     bool
+	tun        *client.Tunnel
+	permErr    error
+	probingTun *client.Tunnel
 
-	dialMu sync.Mutex
-	wakeCh chan struct{}
-	done   chan struct{}
+	probeTimeout time.Duration
+	probeWG      sync.WaitGroup
+	dialMu       sync.Mutex
+	wakeCh       chan struct{}
+	done         chan struct{}
 }
 
 func newTunnelManager(parentCtx context.Context, opts tunnelManagerOptions) *reconnectingTunnelTransport {
@@ -619,6 +622,7 @@ func newTunnelManager(parentCtx context.Context, opts tunnelManagerOptions) *rec
 		retryGetOnDrop: opts.RetryGetOnDrop,
 		backoff:        backoff,
 		tun:            opts.InitialTunnel,
+		probeTimeout:   3 * time.Second,
 		wakeCh:         make(chan struct{}, 1),
 		done:           make(chan struct{}),
 	}
@@ -884,6 +888,62 @@ func (rt *reconnectingTunnelTransport) UpdateVPNRules(ctx context.Context, rules
 	return cur.UpdateVPNRules(ctx, rules)
 }
 
+func (rt *reconnectingTunnelTransport) pingSession(ctx context.Context, tun *client.Tunnel) bool {
+	if tun == nil || tun.Session == nil || tun.Session.IsClosed() {
+		return false
+	}
+	timeout := rt.probeTimeout
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	pingCh := make(chan error, 1)
+	go func() {
+		_, err := tun.Session.Ping()
+		pingCh <- err
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-pingCh:
+		return err == nil
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	case <-rt.ctx.Done():
+		return false
+	}
+}
+
+func (rt *reconnectingTunnelTransport) probeStalledTunnelAsync(tun *client.Tunnel) {
+	if tun == nil || tun.Session == nil {
+		return
+	}
+	rt.mu.Lock()
+	if rt.closed || rt.tun != tun || rt.probingTun == tun {
+		rt.mu.Unlock()
+		return
+	}
+	rt.probingTun = tun
+	rt.probeWG.Add(1)
+	rt.mu.Unlock()
+
+	go func() {
+		defer rt.probeWG.Done()
+		alive := rt.pingSession(rt.ctx, tun)
+		rt.mu.Lock()
+		if rt.probingTun == tun {
+			rt.probingTun = nil
+		}
+		closed := rt.closed
+		rt.mu.Unlock()
+		if !alive && !closed && rt.ctx.Err() == nil {
+			rt.dropTunnel(tun)
+			rt.signalWake()
+		}
+	}()
+}
+
 func (rt *reconnectingTunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !rt.retryGetOnDrop {
 		rt.mu.RLock()
@@ -910,15 +970,33 @@ func (rt *reconnectingTunnelTransport) RoundTrip(req *http.Request) (*http.Respo
 
 	tun, err := rt.ensureTunnel(req.Context())
 	if err != nil {
+		if !protocol.IsPermanentTunnelError(err) && !errors.Is(err, context.Canceled) {
+			rt.signalWake()
+		}
 		return nil, err
 	}
 	resp, err := tun.Transport.RoundTrip(req)
-	retryableBody := req.Body == nil || req.Body == http.NoBody
-	if err != nil && req.Method == http.MethodGet && retryableBody && req.Context().Err() == nil && (tun.Session == nil || tun.Session.IsClosed()) {
-		rt.dropTunnel(tun)
-		if nextTun, dialErr := rt.ensureTunnel(req.Context()); dialErr == nil {
-			retryReq := req.Clone(req.Context())
-			return nextTun.Transport.RoundTrip(retryReq)
+	if err != nil {
+		if req.Context().Err() != nil {
+			if tun.Session == nil || tun.Session.IsClosed() {
+				rt.dropTunnel(tun)
+				rt.signalWake()
+			} else {
+				rt.probeStalledTunnelAsync(tun)
+			}
+			return resp, err
+		}
+		sessionDead := !rt.pingSession(req.Context(), tun)
+		if sessionDead {
+			rt.dropTunnel(tun)
+			rt.signalWake()
+			retryableBody := req.Body == nil || req.Body == http.NoBody
+			if req.Method == http.MethodGet && retryableBody && req.Context().Err() == nil {
+				if nextTun, dialErr := rt.ensureTunnel(req.Context()); dialErr == nil {
+					retryReq := req.Clone(req.Context())
+					return nextTun.Transport.RoundTrip(retryReq)
+				}
+			}
 		}
 	}
 	return resp, err
@@ -930,11 +1008,17 @@ func (rt *reconnectingTunnelTransport) Close() {
 	rt.closed = true
 	cur := rt.tun
 	rt.tun = nil
+	probing := rt.probingTun
+	rt.probingTun = nil
 	rt.mu.Unlock()
 	if cur != nil {
 		_ = cur.Close()
 	}
+	if probing != nil && probing != cur {
+		_ = probing.Close()
+	}
 	<-rt.done
+	rt.probeWG.Wait()
 }
 
 type mcpConfigRenderSpec struct {

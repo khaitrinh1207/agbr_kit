@@ -912,18 +912,40 @@ test("McpHost supports agentName/sessionName (all paths + short-circuit setSessi
     };
 
     const t0 = performance.now();
-    const list = await host.listLiveSessions("c1");
+    const listDefault = await host.listLiveSessions("c1");
     const listMs = performance.now() - t0;
     assert.ok(listMs < 600, `listLiveSessions must not hang on stuck page.title(), took ${listMs}ms`);
-    const itemA = list.find((s) => s.id === sidA);
-    const itemB = list.find((s) => s.id === sidB);
+    const itemA = listDefault.find((s) => s.id === sidA);
     assert.equal(itemA.sessionName, "renamed-idle");
     assert.equal(itemA.agentName, "antigravity");
     assert.equal(itemA.agentVersion, "2.1");
     assert.deepEqual(itemA.viewport, { width: 390, height: 844 });
     assert.equal(itemA.hdActive, true);
+    assert.equal(
+      listDefault.find((s) => s.id === sidB),
+      undefined,
+      "session without active browser context must be hidden from Live View"
+    );
+
+    // Optional includeIdle exposes idle metadata; attaching an open page makes sidB visible in Live View too.
+    const listWithIdle = await host.listLiveSessions("c1", { includeIdle: true });
+    const itemBIdle = listWithIdle.find((s) => s.id === sidB);
+    assert.equal(itemBIdle.sessionName, "oauth-fix");
+    assert.equal(itemBIdle.agentName, "claude-code");
+
+    const sessB = host.sessions.get(sidB);
+    let pageBClosed = false;
+    sessB.context = {
+      pages: () => [{ url: () => "https://oauth.example/", title: async () => "OAuth", isClosed: () => pageBClosed }],
+    };
+    const listWithBActive = await host.listLiveSessions("c1");
+    const itemB = listWithBActive.find((s) => s.id === sidB);
     assert.equal(itemB.sessionName, "oauth-fix");
     assert.equal(itemB.agentName, "claude-code");
+    // Closing all tabs hides sidB from Live View immediately.
+    pageBClosed = true;
+    assert.equal((await host.listLiveSessions("c1")).find((s) => s.id === sidB), undefined);
+    sessB.context = null;
 
     // 5. Viewer heartbeat extends session A past normal 60ms TTL while unpinned session B expires
     const hb = host.heartbeatLiveSessions("c1", [sidA, "non-existent"]);
@@ -1306,6 +1328,83 @@ test("McpHost applies server-wide defaultTimezoneId and defaultLocale and restor
     assert.equal(postResetResult.locale, "vi-VN");
     assert.equal(acquiredOpts.at(-1).timezoneId, "Asia/Ho_Chi_Minh");
     assert.equal(acquiredOpts.at(-1).locale, "vi-VN");
+  } finally {
+    await srv.close();
+    await host.close();
+    admission.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("McpHost setTakeover keeps takeover.ready=false until in-flight calls drain and journal.start() completes", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-host-tk-ready-"));
+  const files = new FileStagingStore({ baseDir: tmpDir, readFreeMiB: () => 4096 });
+  const admission = new AdmissionController({
+    filesDir: tmpDir,
+    readMemory: () => ({ workingSetBytes: 100 * 1024 * 1024, limitBytes: 2048 * 1024 * 1024, workingSetPct: 10 }),
+    readShmPct: () => 5,
+    readFilesFreeMiB: () => 4096,
+  });
+  const mockPool = {
+    acquireContext: async () => ({
+      context: { pages: () => [], on: () => {}, off: () => {} },
+      release: async () => {},
+    }),
+    stats: () => ({ warm: 1, active: 0, total: 1 }),
+    close: async () => {},
+  };
+  const host = new McpHost({ admission, pool: mockPool, files, toolMode: "code" });
+  const srv = await startHostServer(host);
+
+  try {
+    const init = await fetch(`${srv.baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-AGBR-Client-Id": "c1", "X-AGBR-Tunnel-Id": "t1" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } } }),
+    });
+    const sid = init.headers.get("mcp-session-id");
+    const sess = host.sessions.get(sid);
+
+    let finishInFlight;
+    const inFlight = new Promise((resolve) => {
+      finishInFlight = resolve;
+    });
+    sess.inFlightCalls.add(inFlight);
+
+    const tkPromise = host.setTakeover(sid, "c1", { active: true, viewerId: "v1" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sess.takeover.active, true, "takeover.active must claim lock immediately to reject new agent calls");
+    assert.equal(sess.takeover.ready, false, "takeover.ready MUST remain false while in-flight call is still draining");
+
+    finishInFlight();
+    const res = await tkPromise;
+    assert.equal(res.active, true);
+    assert.equal(sess.takeover.ready, true, "takeover.ready must flip true only after drain and journal.start()");
+
+    await host.releaseTakeover(sess, "released");
+    assert.equal(sess.takeover.active, false);
+    assert.equal(sess.takeover.ready, false);
+    await host.consumePendingTakeoverSummary(sess);
+
+    // Regression: closing session mid-setTakeover drain must immediately wake waitForAcquire waiters!
+    const waitAcquirePromise = host.waitForTakeoverRelease(sid, "c1", { timeoutMs: 10_000, waitForAcquire: true });
+    let finishInFlight2;
+    const inFlight2 = new Promise((resolve) => {
+      finishInFlight2 = resolve;
+    });
+    sess.inFlightCalls.add(inFlight2);
+    const tkDrainPromise = host.setTakeover(sid, "c1", { active: true, viewerId: "v1" }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sess.takeover.active, true);
+    assert.equal(sess.takeover.ready, false);
+
+    const closeStart = performance.now();
+    await host.closeSession(sid);
+    finishInFlight2();
+    const waitOutcome = await waitAcquirePromise;
+    await tkDrainPromise;
+    assert.equal(waitOutcome.status, "session_closed", `expected session_closed immediately, got ${JSON.stringify(waitOutcome)}`);
+    assert.ok(performance.now() - closeStart < 1500, "closeSession during drain must wake acquireWaiters immediately");
   } finally {
     await srv.close();
     await host.close();

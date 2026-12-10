@@ -45,6 +45,19 @@ function hasUnsafeRawPath(rawUrl) {
   return pathPart.split("/").some((seg) => seg === ".." || seg === ".");
 }
 
+function decodePathSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new StructuredError({
+      layer: LAYERS.TRANSPORT,
+      code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+      message: "Malformed percent-encoding in request path",
+      httpStatus: 400,
+    });
+  }
+}
+
 function rejectUpgrade(socket, structuredErr, statusText) {
   const statusCode = structuredErr.httpStatus || 403;
   const body = JSON.stringify(structuredErr.toJSON());
@@ -147,7 +160,17 @@ export function createBrowserServer(options = {}) {
       });
     }
 
-    const url = new URL(req.url || "/", BROWSER_VIRTUAL_ORIGIN);
+    let url;
+    try {
+      url = new URL(req.url || "/", BROWSER_VIRTUAL_ORIGIN);
+    } catch {
+      throw new StructuredError({
+        layer: LAYERS.TRANSPORT,
+        code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+        message: "Malformed request URL",
+        httpStatus: 400,
+      });
+    }
     const pathname = url.pathname;
     const clientId = String(req.headers["x-agbr-client-id"] || "").trim();
     const tunnelIdHeader = String(req.headers["x-agbr-tunnel-id"] || "").trim();
@@ -199,7 +222,7 @@ export function createBrowserServer(options = {}) {
           httpStatus: 400,
         });
       }
-      await mcpHost.setTunnelLocalPorts(decodeURIComponent(tunnelLocalPortsMatch[1]), body.hasLocalPorts);
+      await mcpHost.setTunnelLocalPorts(decodePathSegment(tunnelLocalPortsMatch[1]), body.hasLocalPorts);
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -220,7 +243,7 @@ export function createBrowserServer(options = {}) {
 
     const tunnelMatch = pathname.match(/^\/internal\/tunnels\/([^/]+)$/);
     if (req.method === "DELETE" && tunnelMatch) {
-      await mcpHost.closeTunnelSessions(decodeURIComponent(tunnelMatch[1]));
+      await mcpHost.closeTunnelSessions(decodePathSegment(tunnelMatch[1]));
       res.writeHead(204);
       res.end();
       return;
@@ -228,7 +251,7 @@ export function createBrowserServer(options = {}) {
 
     const uploadMatch = pathname.match(/^\/sessions\/([^/]+)\/files$/);
     if (req.method === "POST" && uploadMatch) {
-      const sessionId = decodeURIComponent(uploadMatch[1]);
+      const sessionId = decodePathSegment(uploadMatch[1]);
       mcpHost.getSessionForClient(sessionId, clientId);
       await files.handleUpload(req, res, sessionId);
       return;
@@ -236,8 +259,8 @@ export function createBrowserServer(options = {}) {
 
     const downloadMatch = pathname.match(/^\/sessions\/([^/]+)\/files\/([^/]+)$/);
     if (req.method === "GET" && downloadMatch) {
-      const sessionId = decodeURIComponent(downloadMatch[1]);
-      const name = decodeURIComponent(downloadMatch[2]);
+      const sessionId = decodePathSegment(downloadMatch[1]);
+      const name = decodePathSegment(downloadMatch[2]);
       mcpHost.getSessionForClient(sessionId, clientId);
       await files.handleDownload(res, sessionId, name);
       return;
@@ -252,7 +275,8 @@ export function createBrowserServer(options = {}) {
           httpStatus: 401,
         });
       }
-      const sessions = await mcpHost.listLiveSessions(clientId);
+      const includeIdle = url.searchParams.get("includeIdle") === "1" || url.searchParams.get("includeIdle") === "true";
+      const sessions = await mcpHost.listLiveSessions(clientId, { includeIdle });
       sendJsonResponse(res, {
         statusCode: 200,
         payload: { sessions, health: buildHealthPayload() },
@@ -282,7 +306,7 @@ export function createBrowserServer(options = {}) {
 
     const renameMatch = pathname.match(/^\/api\/live\/rename\/([^/]+)$/);
     if (req.method === "POST" && renameMatch) {
-      const sessionId = decodeURIComponent(renameMatch[1]);
+      const sessionId = decodePathSegment(renameMatch[1]);
       const body = await readJsonBody(req, { maxBytes: 16 * 1024, emptyValue: {} });
       if (!body || typeof body.sessionName !== "string") {
         throw new StructuredError({
@@ -303,7 +327,7 @@ export function createBrowserServer(options = {}) {
 
     const takeoverWaitMatch = pathname.match(/^\/api\/live\/takeover-wait\/([^/]+)$/);
     if (req.method === "GET" && takeoverWaitMatch) {
-      const sessionId = decodeURIComponent(takeoverWaitMatch[1]);
+      const sessionId = decodePathSegment(takeoverWaitMatch[1]);
       const rawTimeout = Number(url.searchParams.get("timeoutMs"));
       const waitForAcquire = url.searchParams.get("waitForAcquire") === "1" || url.searchParams.get("waitForAcquire") === "true";
       const reqAbort = new AbortController();
@@ -342,7 +366,7 @@ export function createBrowserServer(options = {}) {
 
     const takeoverMatch = pathname.match(/^\/api\/live\/takeover\/([^/]+)$/);
     if (req.method === "POST" && takeoverMatch) {
-      const sessionId = decodeURIComponent(takeoverMatch[1]);
+      const sessionId = decodePathSegment(takeoverMatch[1]);
       const body = await readJsonBody(req, { maxBytes: 64 * 1024, emptyValue: {} });
       if (typeof body.active !== "boolean") {
         throw new StructuredError({
@@ -391,14 +415,44 @@ export function createBrowserServer(options = {}) {
       return;
     }
 
-    const url = new URL(req.url || "/", BROWSER_VIRTUAL_ORIGIN);
+    let url;
+    try {
+      url = new URL(req.url || "/", BROWSER_VIRTUAL_ORIGIN);
+    } catch {
+      rejectUpgrade(
+        socket,
+        new StructuredError({
+          layer: LAYERS.TRANSPORT,
+          code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+          message: "Malformed WebSocket upgrade URL",
+          httpStatus: 400,
+        }),
+        "Bad Request"
+      );
+      return;
+    }
     const streamMatch = url.pathname.match(/^\/api\/live\/stream\/([^/]+)$/);
     if (!streamMatch) {
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       return;
     }
 
-    const sessionId = decodeURIComponent(streamMatch[1]);
+    let sessionId;
+    try {
+      sessionId = decodeURIComponent(streamMatch[1]);
+    } catch {
+      rejectUpgrade(
+        socket,
+        new StructuredError({
+          layer: LAYERS.TRANSPORT,
+          code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+          message: "Malformed percent-encoding in WebSocket stream session ID",
+          httpStatus: 400,
+        }),
+        "Bad Request"
+      );
+      return;
+    }
     const clientId = String(req.headers["x-agbr-client-id"] || "").trim();
     const viewerId = url.searchParams.get("viewerId") || crypto.randomUUID();
     const initialPageIndex = Number(url.searchParams.get("pageIndex") || 0) || 0;
@@ -463,7 +517,7 @@ export function createBrowserServer(options = {}) {
       context: session.context,
       viewerId,
       initialPageIndex,
-      isTakeoverHeld: (vid) => session.takeover.active && session.takeover.viewerId === vid,
+      isTakeoverHeld: (vid) => Boolean(session.takeover.active && session.takeover.ready && session.takeover.viewerId === vid),
       onTakeoverControl: (active, vid) => mcpHost.setTakeover(session.id, clientId, { active, viewerId: vid }),
       onInputActivity: () => {
         const now = Date.now();
@@ -471,7 +525,10 @@ export function createBrowserServer(options = {}) {
         session.expiresAt = Math.max(session.expiresAt, now + mcpHost.sessionTtlMs);
         mcpHost.touchTakeover(session);
       },
-      getTakeoverJournal: () => (session.takeover.active && session.takeover.viewerId === viewerId ? session.takeover.journal : null),
+      getTakeoverJournal: () =>
+        session.takeover.active && session.takeover.ready && session.takeover.viewerId === viewerId
+          ? session.takeover.journal
+          : null,
       onDispose: () => {
         if (session.activeStream === streamHandle) {
           session.activeStream = null;

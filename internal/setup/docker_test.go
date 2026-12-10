@@ -6,7 +6,10 @@ package setup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1594,8 +1597,11 @@ func TestInstallScriptNonRootAndShadowWarning(t *testing.T) {
 	}
 
 	// Build fake curl (writes a tiny stub script + matching SHA256SUMS.txt) and a tripwire sudo.
+	stubBody := "#!/bin/sh\necho \"agbr test-stub\"\n"
+	stubSum := sha256.Sum256([]byte(stubBody))
+	stubHex := hex.EncodeToString(stubSum[:])
 	fakeBin := t.TempDir()
-	fakeCurl := `#!/bin/sh
+	fakeCurl := fmt.Sprintf(`#!/bin/sh
 set -eu
 out=""
 url=""
@@ -1608,13 +1614,23 @@ while [ "$#" -gt 0 ]; do
 done
 case "$url" in
   *SHA256SUMS.txt)
-    : > "$out"
+    if [ "${FAKE_EMPTY_SUMS:-0}" = "1" ]; then
+      : > "$out"
+    elif [ "${FAKE_BAD_SUMS:-0}" = "1" ]; then
+      printf '0000000000000000000000000000000000000000000000000000000000000000  agbr-kit-linux-amd64\n0000000000000000000000000000000000000000000000000000000000000000  agbr-kit-linux-arm64\n0000000000000000000000000000000000000000000000000000000000000000  agbr-kit-darwin-amd64\n0000000000000000000000000000000000000000000000000000000000000000  agbr-kit-darwin-arm64\n' > "$out"
+    elif [ "${FAKE_CRLF_SUMS:-0}" = "1" ]; then
+      pfx="${FAKE_SUMS_PREFIX:-}"
+      printf '%s  %%sagbr-kit-linux-amd64\r\n%s  %%sagbr-kit-linux-arm64\r\n%s  %%sagbr-kit-darwin-amd64\r\n%s  %%sagbr-kit-darwin-arm64\r\n' \
+        "$pfx" "$pfx" "$pfx" "$pfx" > "$out"
+    else
+      printf '%s  agbr-kit-linux-amd64\n%s  agbr-kit-linux-arm64\n%s  agbr-kit-darwin-amd64\n%s  agbr-kit-darwin-arm64\n' > "$out"
+    fi
     ;;
   *)
     printf '#!/bin/sh\necho "agbr test-stub"\n' > "$out"
     ;;
 esac
-`
+`, strings.ToUpper(stubHex), strings.ToUpper(stubHex), strings.ToUpper(stubHex), strings.ToUpper(stubHex), stubHex, stubHex, stubHex, stubHex)
 	writeExecutableStub(t, filepath.Join(fakeBin, "curl"), fakeCurl)
 	sudoTrapScript := "#!/bin/sh\necho 'BUG: sudo was invoked unexpectedly' >&2\nexit 99\n" //nolint:gosec // test stub script, not a credential
 	writeExecutableStub(t, filepath.Join(fakeBin, "sudo"), sudoTrapScript)
@@ -1729,6 +1745,64 @@ esac
 		}
 		if strings.Contains(outputStr, "///agbr") {
 			t.Fatalf("expected normalized target path without trailing slashes:\n%s", outputStr)
+		}
+	})
+
+	t.Run("fail-closed SHA-256 refuses empty or mismatched checksums", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			envVar string
+			want   string
+		}{
+			{name: "empty SHA256SUMS", envVar: "FAKE_EMPTY_SUMS=1", want: "refusing unverified install"},
+			{name: "mismatched SHA256", envVar: "FAKE_BAD_SUMS=1", want: "SHA-256 checksum mismatch"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				targetDir := filepath.Join(t.TempDir(), "bin")
+				cmd := exec.Command("sh", scriptPath)
+				cmd.Env = []string{
+					"HOME=" + t.TempDir(),
+					"INSTALL_DIR=" + targetDir,
+					tc.envVar,
+					"PATH=" + fakeBin + ":/usr/bin:/bin",
+				}
+				out, err := cmd.CombinedOutput()
+				if err == nil {
+					t.Fatalf("expected install.sh to reject %s, output:\n%s", tc.name, string(out))
+				}
+				if !strings.Contains(string(out), tc.want) {
+					t.Fatalf("expected %q in error output, got:\n%s", tc.want, string(out))
+				}
+				if _, statErr := os.Stat(filepath.Join(targetDir, "agbr")); statErr == nil {
+					t.Fatalf("binary must not be installed when SHA-256 check fails")
+				}
+			})
+		}
+	})
+
+	t.Run("CRLF uppercase SHA256SUMS.txt verifies and installs cleanly", func(t *testing.T) {
+		for _, prefix := range []string{"", "*", "./", "*./"} {
+			t.Run("prefix="+prefix, func(t *testing.T) {
+				targetDir := filepath.Join(t.TempDir(), "bin")
+				cmd := exec.Command("sh", scriptPath)
+				cmd.Env = []string{
+					"HOME=" + t.TempDir(),
+					"INSTALL_DIR=" + targetDir,
+					"FAKE_CRLF_SUMS=1",
+					"FAKE_SUMS_PREFIX=" + prefix,
+					"PATH=" + fakeBin + ":/usr/bin:/bin",
+				}
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("install.sh failed on CRLF SHA256SUMS.txt (prefix %q): %v\noutput:\n%s", prefix, err, string(out))
+				}
+				if !strings.Contains(string(out), "Verified SHA-256: "+stubHex) {
+					t.Fatalf("expected verified SHA-256 output for CRLF sums (prefix %q), got:\n%s", prefix, string(out))
+				}
+				if _, statErr := os.Stat(filepath.Join(targetDir, "agbr")); statErr != nil {
+					t.Fatalf("expected installed binary in %s: %v", targetDir, statErr)
+				}
+			})
 		}
 	})
 }

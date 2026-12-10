@@ -692,6 +692,7 @@
     width: 100%;
     height: 100%;
     user-select: none;
+    touch-action: none;
   }
   .screen-surface canvas.interactive { cursor: pointer; }
   .screen-surface canvas:not(.visible) { visibility: hidden; }
@@ -1574,7 +1575,7 @@
         <input class="search-input" id="search-input" type="search" placeholder="Search session or agent...">
       </div>
       <div class="session-list" id="session-list">
-        <div class="empty-note">Waiting for active MCP browser sessions...</div>
+        <div class="empty-note">No active browser sessions yet. Sessions appear here once an agent opens a browser page.</div>
       </div>
     </aside>
 
@@ -1650,7 +1651,7 @@
               </div>
             </div>
           </div>
-          <div class="stage-hint" id="stage-hint">Select an active session on the left to start on-demand live streaming.</div>
+          <div class="stage-hint" id="stage-hint">No active browser sessions yet. Sessions appear automatically once an agent opens a browser page.</div>
         </section>
 
         <section class="grid-stage layout-spotlight" id="grid-stage"></section>
@@ -1892,17 +1893,32 @@
   const IME_PROCESSING_KEY_CODE = 229;
   const MAX_CONCURRENT_HD = 2;
   const POLL_INTERVAL_MS = 3000;
+  const POLL_TIMEOUT_MS = 10000;
   const HEARTBEAT_INTERVAL_MS = 25000;
+  const WS_CONNECT_TIMEOUT_MS = 10000;
+  const WS_PING_IDLE_MS = 10000;
+  const WS_PONG_TIMEOUT_MS = 6000;
+  const WS_LIVENESS_INTERVAL_MS = 3000;
+  const WS_RECONNECT_STEPS_MS = [500, 1000, 2000, 4000, 8000, 10000];
   const MAX_CONSOLE_RING = 250;
   const MAX_NET_RING = 250;
   const MAX_RAM_HISTORY = 24;
   const VALID_GRID_LAYOUTS = new Set(["spotlight", "2x2", "3x3", "auto"]);
+  const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
 
   const SPECIAL_KEYS = {
-    Enter: 13, Backspace: 8, Tab: 9, Escape: 27, Delete: 46,
+    Enter: 13, Backspace: 8, Tab: 9, Escape: 27, Delete: 46, Insert: 45,
     ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
     Home: 36, End: 35, PageUp: 33, PageDown: 34,
+    F1: 112, F2: 113, F3: 114, F4: 115, F5: 116, F6: 117,
+    F7: 118, F8: 119, F9: 120, F10: 121, F11: 122, F12: 123,
   };
+
+  function isSessionUsingBrowser(s) {
+    if (!s || typeof s !== "object") return false;
+    const pageCount = Array.isArray(s.pages) ? s.pages.length : 0;
+    return Boolean(s.hasContext && (pageCount > 0 || s.running || s.takeoverActive));
+  }
 
   // --- State ---
   const initialHashSession = (() => {
@@ -2802,6 +2818,13 @@
     return "left";
   }
 
+  function cdpButtonFromButtons(buttons) {
+    if (buttons & 1) return "left";
+    if (buttons & 2) return "right";
+    if (buttons & 4) return "middle";
+    return "none";
+  }
+
   function cdpModifiers(e) {
     let m = 0;
     if (e.altKey) m |= 1;
@@ -2819,55 +2842,127 @@
     let wheelAccY = 0;
     let wheelPos = null;
     let wheelRaf = 0;
+    let lastDownTime = 0;
+    let lastDownX = 0;
+    let lastDownY = 0;
+    let lastDownButton = -1;
+    let clickCount = 1;
+    let activePointerId = null;
 
     const canSend = () =>
       state.takeoverId === stream.id &&
       stream.ws &&
       stream.ws.readyState === WebSocket.OPEN;
 
+    canvas.addEventListener("contextmenu", (e) => {
+      if (state.takeoverId === stream.id) {
+        e.preventDefault();
+      }
+    });
+
+    const flushPendingMove = () => {
+      if (moveRaf) {
+        cancelAnimationFrame(moveRaf);
+        moveRaf = 0;
+      }
+      const m = pendingMove;
+      pendingMove = null;
+      if (m && canSend()) {
+        sendCdp(stream.ws, "Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: m.x,
+          y: m.y,
+          button: m.button,
+          buttons: m.buttons,
+          modifiers: m.modifiers,
+        }, null);
+      }
+    };
+
     canvas.addEventListener("pointerdown", (e) => {
       if (!canSend()) return;
       e.preventDefault();
+      if (moveRaf) {
+        cancelAnimationFrame(moveRaf);
+        moveRaf = 0;
+      }
+      pendingMove = null;
       imeProxyEl.focus({ preventScroll: true });
+      updateImeStatus();
       const { x, y } = mapCanvasCoords(e, canvas, stream.frameMeta);
+      const now = performance.now();
+      const sameBtn = e.button === lastDownButton;
+      const withinTime = now - lastDownTime <= 500;
+      const withinDist = Math.hypot(x - lastDownX, y - lastDownY) <= 8;
+      clickCount = sameBtn && withinTime && withinDist ? Math.min(3, clickCount + 1) : 1;
+      lastDownTime = now;
+      lastDownX = x;
+      lastDownY = y;
+      lastDownButton = e.button;
+      activePointerId = e.pointerId;
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore unsupported pointer capture */
+      }
       sendCdp(stream.ws, "Input.dispatchMouseEvent", {
         type: "mousePressed",
         x, y,
         button: cdpButton(e.button),
-        clickCount: Math.max(1, e.detail || 1),
+        buttons: e.buttons,
+        clickCount,
         modifiers: cdpModifiers(e),
       }, null);
     });
 
-    canvas.addEventListener("pointerup", (e) => {
-      if (!canSend()) return;
+    const releasePointer = (e, sendUp) => {
+      if (activePointerId === e.pointerId) {
+        activePointerId = null;
+        try {
+          if (canvas.hasPointerCapture?.(e.pointerId)) {
+            canvas.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      if (!sendUp || !canSend()) {
+        if (moveRaf) {
+          cancelAnimationFrame(moveRaf);
+          moveRaf = 0;
+        }
+        pendingMove = null;
+        return;
+      }
+      flushPendingMove();
       const { x, y } = mapCanvasCoords(e, canvas, stream.frameMeta);
       sendCdp(stream.ws, "Input.dispatchMouseEvent", {
         type: "mouseReleased",
         x, y,
         button: cdpButton(e.button),
-        clickCount: 1,
+        buttons: e.buttons,
+        clickCount,
         modifiers: cdpModifiers(e),
       }, null);
-    });
+    };
+
+    canvas.addEventListener("pointerup", (e) => releasePointer(e, true));
+    canvas.addEventListener("pointercancel", (e) => releasePointer(e, true));
 
     canvas.addEventListener("pointermove", (e) => {
       if (!canSend()) return;
       const { x, y } = mapCanvasCoords(e, canvas, stream.frameMeta);
-      pendingMove = { x, y, modifiers: cdpModifiers(e) };
+      pendingMove = {
+        x,
+        y,
+        button: cdpButtonFromButtons(e.buttons),
+        buttons: e.buttons,
+        modifiers: cdpModifiers(e),
+      };
       if (!moveRaf) {
         moveRaf = requestAnimationFrame(() => {
           moveRaf = 0;
-          const m = pendingMove;
-          pendingMove = null;
-          if (m && canSend()) {
-            sendCdp(stream.ws, "Input.dispatchMouseEvent", {
-              type: "mouseMoved",
-              x: m.x,
-              y: m.y,
-              modifiers: m.modifiers,
-            }, null);
-          }
+          flushPendingMove();
         });
       }
     });
@@ -2939,7 +3034,13 @@
       pendingReveals: new Map(),
       arTargetEl: null,
       reconnectTimer: null,
+      connectTimer: null,
       connectFailures: 0,
+      lastMsgAt: 0,
+      awaitingPongSince: 0,
+      supportsPing: false,
+      supportsClipboard: false,
+      pendingClipboardCopies: new Map(),
     };
 
     bindCanvasInput(st);
@@ -2976,12 +3077,91 @@
     return st;
   }
 
-  function connectStreamWs(st, force = false) {
+  function handleStreamSocketClosed(st, sock) {
+    if (!st || st.ws !== sock) return;
+    if (st.connectTimer) {
+      clearTimeout(st.connectTimer);
+      st.connectTimer = null;
+    }
+    const wasReady = st.ready;
+    st.ws = null;
+    st.ready = false;
+    st.lastConfigDigest = "";
+    st.awaitingPongSince = 0;
+    for (const pending of st.pendingClipboardCopies.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("stream closed"));
+    }
+    st.pendingClipboardCopies.clear();
+    if (!wasReady) {
+      st.connectFailures += 1;
+    } else {
+      st.connectFailures = 0;
+    }
+    if (state.takeoverId === st.id) {
+      setTakeoverUI(null);
+    }
+    updateChromeControls();
+    updateFooterHUD();
+    if (state.openPopover === "vps") renderVpsPopover();
+    if (st.id === state.focusId && !st.paintedOnce && state.mode === "list") {
+      renderFocusStage();
+    }
+    if (
+      streams.get(st.id) === st &&
+      byId(st.id)?.hasContext &&
+      !state.hiddenIds.has(st.id) &&
+      state.authStatus !== "idle_closed" &&
+      !document.hidden
+    ) {
+      const stepIdx = wasReady ? 0 : Math.min(WS_RECONNECT_STEPS_MS.length - 1, Math.max(0, st.connectFailures - 1));
+      const jitter = Math.floor(Math.random() * 250);
+      const delayMs = WS_RECONNECT_STEPS_MS[stepIdx] + jitter;
+      st.reconnectTimer = setTimeout(() => {
+        st.reconnectTimer = null;
+        if (
+          streams.get(st.id) === st &&
+          !state.hiddenIds.has(st.id) &&
+          state.authStatus !== "idle_closed" &&
+          !document.hidden
+        ) {
+          connectStreamWs(st, false);
+        }
+      }, delayMs);
+    }
+  }
+
+  function abortStreamSocket(st, code, reason) {
+    const sock = st?.ws;
+    if (!sock) return;
+    try { sock.close(code, reason); } catch { /* ignore */ }
+    handleStreamSocketClosed(st, sock);
+  }
+
+  function connectStreamWs(st, force = false, { replaceConnecting = false } = {}) {
     if (state.authStatus === "idle_closed" || document.hidden) return;
-    if (st.ws && (st.ws.readyState === WebSocket.OPEN || st.ws.readyState === WebSocket.CONNECTING)) return;
+    if (st.ws) {
+      if (st.ws.readyState === WebSocket.OPEN) return;
+      if (st.ws.readyState === WebSocket.CONNECTING) {
+        if (!replaceConnecting && !force) return;
+        const stale = st.ws;
+        st.ws = null;
+        if (st.connectTimer) {
+          clearTimeout(st.connectTimer);
+          st.connectTimer = null;
+        }
+        try { stale.close(4001, "connect-reset"); } catch { /* ignore */ }
+      } else {
+        st.ws = null;
+      }
+    }
     if (st.reconnectTimer) {
       clearTimeout(st.reconnectTimer);
       st.reconnectTimer = null;
+    }
+    if (st.connectTimer) {
+      clearTimeout(st.connectTimer);
+      st.connectTimer = null;
     }
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -2992,9 +3172,19 @@
     st.ws = sock;
     st.ready = false;
     st.lastConfigDigest = "";
+    st.lastMsgAt = Date.now();
+    st.awaitingPongSince = 0;
+    st.connectTimer = setTimeout(() => {
+      st.connectTimer = null;
+      if (st.ws === sock && !st.ready) {
+        abortStreamSocket(st, 4001, "connect-timeout");
+      }
+    }, WS_CONNECT_TIMEOUT_MS);
 
     sock.addEventListener("message", (event) => {
       if (st.ws !== sock) return;
+      st.lastMsgAt = Date.now();
+      st.awaitingPongSince = 0;
       if (event.data instanceof ArrayBuffer) {
         const header = parseBinaryFrameHeader(event.data);
         if (!header) return;
@@ -3007,43 +3197,7 @@
     });
 
     sock.addEventListener("close", () => {
-      if (st.ws !== sock) return;
-      const wasReady = st.ready;
-      st.ws = null;
-      st.ready = false;
-      st.lastConfigDigest = "";
-      if (!wasReady) {
-        st.connectFailures += 1;
-      }
-      if (state.takeoverId === st.id) {
-        setTakeoverUI(null);
-      }
-      updateChromeControls();
-      updateFooterHUD();
-      if (state.openPopover === "vps") renderVpsPopover();
-      if (st.id === state.focusId && !st.paintedOnce && state.mode === "list") {
-        renderFocusStage();
-      }
-      if (
-        streams.get(st.id) === st &&
-        byId(st.id)?.hasContext &&
-        !state.hiddenIds.has(st.id) &&
-        state.authStatus !== "idle_closed" &&
-        !document.hidden
-      ) {
-        const delayMs = wasReady ? 2000 : Math.min(10000, 2000 * Math.max(1, st.connectFailures));
-        st.reconnectTimer = setTimeout(() => {
-          st.reconnectTimer = null;
-          if (
-            streams.get(st.id) === st &&
-            !state.hiddenIds.has(st.id) &&
-            state.authStatus !== "idle_closed" &&
-            !document.hidden
-          ) {
-            connectStreamWs(st, false);
-          }
-        }, delayMs);
-      }
+      handleStreamSocketClosed(st, sock);
     });
   }
 
@@ -3080,10 +3234,21 @@
   }
 
   function handleStreamJsonMessage(st, msg) {
+    if (msg.type === "pong") {
+      st.awaitingPongSince = 0;
+      return;
+    }
+
     if (msg.type === "ready") {
+      if (st.connectTimer) {
+        clearTimeout(st.connectTimer);
+        st.connectTimer = null;
+      }
       st.viewerId = msg.viewerId || null;
       st.ready = true;
       st.connectFailures = 0;
+      st.supportsPing = Boolean(msg.capabilities?.ping);
+      st.supportsClipboard = Boolean(msg.capabilities?.clipboard);
       st.activePageIndex = Number(msg.pageIndex || 0);
       if (Array.isArray(msg.pages)) st.pages = msg.pages;
       if (msg.url) st.currentUrl = msg.url;
@@ -3298,6 +3463,41 @@
       return;
     }
 
+    if (msg.type === "clipboardData") {
+      const pending = msg.id !== undefined && msg.id !== null ? st.pendingClipboardCopies.get(msg.id) : null;
+      if (pending) {
+        st.pendingClipboardCopies.delete(msg.id);
+        clearTimeout(pending.timer);
+        if (msg.error) {
+          pending.reject(new Error(msg.error.message || "Copy failed"));
+          showToast(msg.error.message || "Copy failed");
+        } else {
+          pending.resolve(typeof msg.text === "string" ? msg.text : "");
+        }
+      } else if (!msg.error && typeof msg.text === "string" && msg.text.length > 0) {
+        void writeLocalClipboard(msg.text).then((ok) => {
+          if (ok) showToast(msg.op === "cut" ? "Cut to local clipboard" : "Copied to local clipboard");
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "clipboardSync") {
+      if (typeof msg.text === "string" && msg.text.length > 0 && state.takeoverId === st.id) {
+        void writeLocalClipboard(msg.text).then((ok) => {
+          if (ok) showToast("Synced remote clipboard");
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "clipboardResult") {
+      if (!msg.ok && msg.error?.message) {
+        showToast(msg.error.message);
+      }
+      return;
+    }
+
     if (msg.type === "closed") {
       closeStream(st.id);
       if (st.id === state.focusId) {
@@ -3315,7 +3515,11 @@
       if (!st.paused) {
         st.paused = true;
         st.lastConfigDigest = "";
-        st.ws.send(JSON.stringify({ type: "stop" }));
+        try {
+          st.ws.send(JSON.stringify({ type: "stop" }));
+        } catch {
+          abortStreamSocket(st, 4002, "send-error");
+        }
       }
       return;
     }
@@ -3325,7 +3529,11 @@
     const msgType = forceStart || st.paused || !st.lastConfigDigest ? "start" : "reconfigure";
     st.paused = false;
     st.lastConfigDigest = digest;
-    st.ws.send(JSON.stringify({ type: msgType, ...desired }));
+    try {
+      st.ws.send(JSON.stringify({ type: msgType, ...desired }));
+    } catch {
+      abortStreamSocket(st, 4002, "send-error");
+    }
   }
 
   function closeStream(sessionId, { skipRender = false } = {}) {
@@ -3333,6 +3541,12 @@
     if (!st) return;
     streams.delete(sessionId);
     if (st.reconnectTimer) clearTimeout(st.reconnectTimer);
+    if (st.connectTimer) clearTimeout(st.connectTimer);
+    for (const pending of st.pendingClipboardCopies.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("stream closed"));
+    }
+    st.pendingClipboardCopies.clear();
     if (st.ws) {
       try { st.ws.close(1000); } catch { /* ignore */ }
       st.ws = null;
@@ -3587,7 +3801,6 @@
       takeoverTargetLabelEl.textContent = displayNameOf(byId(state.takeoverId)) || state.takeoverId;
     }
     syncBrowserChromeVisibility();
-    imeStatusEl.textContent = isTk ? "IME: ready" : "IME: inactive";
 
     for (const st of streams.values()) {
       st.canvas.classList.toggle("interactive", state.takeoverId === st.id);
@@ -3598,6 +3811,7 @@
     } else {
       imeProxyEl.blur();
     }
+    updateImeStatus();
     if (reason && changed) {
       showToast(`Takeover ${isTk ? "active" : "released"} (${reason})`);
     }
@@ -4060,9 +4274,12 @@
       sidebarRowEls.clear();
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = state.sessions.length === 0
-        ? "No active sessions yet. Start an AI agent MCP session to view it here."
-        : "No sessions match your filter.";
+      empty.textContent =
+        state.authStatus === "idle_closed"
+          ? "Live View closed after inactivity."
+          : state.sessions.length === 0
+          ? "No active browser sessions yet. Sessions appear here once an agent opens a browser page."
+          : "No sessions match your filter.";
       sessionListEl.replaceChildren(empty);
       return;
     }
@@ -4384,7 +4601,7 @@
         state.authStatus === "idle_closed"
           ? "Live View closed after inactivity — ask your agent to call browser_live_view to open a fresh console."
           : state.sessions.length === 0
-          ? "Waiting for active MCP browser sessions..."
+          ? "No active browser sessions yet. Sessions appear automatically once an agent opens a browser page."
           : "Select a visible session on the left to start on-demand live streaming.";
       stageHintEl.classList.remove("hidden");
       return;
@@ -4743,7 +4960,12 @@
     if (pinned.length === 0) {
       const empty = document.createElement("div");
       empty.className = "stage-hint";
-      empty.textContent = "No visible sessions pinned in Grid. Click a session in the sidebar or Pin all.";
+      empty.textContent =
+        state.authStatus === "idle_closed"
+          ? "Live View closed after inactivity — ask your agent to call browser_live_view to open a fresh console."
+          : state.sessions.length === 0
+          ? "No active browser sessions yet. Sessions appear automatically once an agent opens a browser page."
+          : "No visible sessions pinned in Grid. Click a session in the sidebar or Pin all.";
       gridStageEl.replaceChildren(empty);
       return;
     }
@@ -5370,11 +5592,14 @@
   const authBannerDotEl = document.getElementById("auth-banner-dot");
   let pollTimer = null;
   let hbTimer = null;
+  let livenessTimer = null;
+  let pollInFlight = false;
   let consecutiveFetchErrors = 0;
 
   function enterIdleClosedState(message) {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+    if (livenessTimer) { clearInterval(livenessTimer); livenessTimer = null; }
     state.authStatus = "idle_closed";
     state.sessions = [];
     state.focusId = null;
@@ -5394,10 +5619,51 @@
     renderAll();
   }
 
-  async function pollSessions() {
-    if (state.authStatus === "idle_closed") return;
+  function probeStreamLiveness(st, now = Date.now()) {
+    if (!st || !st.ready || !st.supportsPing || st.paused || !st.ws || st.ws.readyState !== WebSocket.OPEN) return;
+    if (st.awaitingPongSince > 0) return;
+    st.awaitingPongSince = now;
     try {
-      const resp = await fetch("/api/live/sessions", { cache: "no-store" });
+      st.ws.send(JSON.stringify({ type: "ping", ts: now }));
+    } catch {
+      abortStreamSocket(st, 4002, "ping-send-error");
+    }
+  }
+
+  function kickDisconnectedStreams() {
+    if (state.authStatus === "idle_closed" || document.hidden) return;
+    const now = Date.now();
+    for (const st of streams.values()) {
+      if (!byId(st.id)?.hasContext || state.hiddenIds.has(st.id)) continue;
+      if (!st.ws || st.ws.readyState === WebSocket.CLOSED || st.ws.readyState === WebSocket.CLOSING) {
+        st.connectFailures = 0;
+        connectStreamWs(st, false, { replaceConnecting: true });
+      } else if (st.ws.readyState === WebSocket.CONNECTING && now - st.lastMsgAt > 1500) {
+        st.connectFailures = 0;
+        connectStreamWs(st, false, { replaceConnecting: true });
+      } else if (st.ws.readyState === WebSocket.OPEN) {
+        probeStreamLiveness(st, now);
+      }
+    }
+  }
+
+  async function pollSessions() {
+    if (state.authStatus === "idle_closed" || pollInFlight) return;
+    pollInFlight = true;
+    const prevAuthStatus = state.authStatus;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    let timedOut = false;
+    const timeoutId = ctrl
+      ? setTimeout(() => {
+          timedOut = true;
+          ctrl.abort();
+        }, POLL_TIMEOUT_MS)
+      : null;
+    try {
+      const resp = await fetch("/api/live/sessions", {
+        cache: "no-store",
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      });
       consecutiveFetchErrors = 0;
       if (resp.status === 410) {
         let idleMsg = "";
@@ -5440,7 +5706,8 @@
       if (authBannerDotEl) authBannerDotEl.className = "dot dot-rose";
       retryPollBtn.classList.remove("hidden");
 
-      const nextSessions = Array.isArray(data.sessions) ? data.sessions : [];
+      const rawSessions = Array.isArray(data.sessions) ? data.sessions : [];
+      const nextSessions = rawSessions.filter(isSessionUsingBrowser);
       for (const s of nextSessions) {
         const st = streams.get(s.id);
         if (st?.lastAction?.at && (!s.lastAction?.at || st.lastAction.at > s.lastAction.at)) {
@@ -5466,14 +5733,16 @@
         closeStream(state.focusId);
         state.focusId = null;
       }
+      if (state.preferredHashId && liveIds.has(state.preferredHashId)) {
+        state.focusId = state.preferredHashId;
+        state.preferredHashId = null;
+      }
       if (!state.focusId && state.sessions.length > 0) {
-        const pref = state.preferredHashId ? state.sessions.find((s) => s.id === state.preferredHashId) : null;
         const firstActive = state.sessions.find((s) => !state.hiddenIds.has(s.id) && (s.hasContext || (s.pages && s.pages.length > 0)));
         const fallback = state.sessions.find((s) => !state.hiddenIds.has(s.id));
-        const chosen = pref || firstActive || fallback;
+        const chosen = firstActive || fallback;
         if (chosen) {
           state.focusId = chosen.id;
-          if (pref) state.preferredHashId = null;
         }
       }
       if (state.pinnedOrder.length === 0 && state.sessions.length > 0) {
@@ -5486,16 +5755,21 @@
       }
 
       renderAll();
+      if (prevAuthStatus === "offline") {
+        kickDisconnectedStreams();
+      }
       if (!didInitialHeartbeat && visibleSessionIds().length > 0) {
         didInitialHeartbeat = true;
         void sendHeartbeat();
       }
     } catch {
-      consecutiveFetchErrors += 1;
-      const idleErrorThreshold = state.sessions.length === 0 ? 3 : 5;
-      if (consecutiveFetchErrors >= idleErrorThreshold) {
-        enterIdleClosedState("Live View console closed (idle timeout or MCP restarted). Ask your agent to call browser_live_view for a new link.");
-        return;
+      if (!timedOut) {
+        consecutiveFetchErrors += 1;
+        const idleErrorThreshold = state.sessions.length === 0 ? 3 : 5;
+        if (consecutiveFetchErrors >= idleErrorThreshold) {
+          enterIdleClosedState("Live View console closed (idle timeout or MCP restarted). Ask your agent to call browser_live_view for a new link.");
+          return;
+        }
       }
       state.authStatus = "offline";
       if (authBannerDotEl) authBannerDotEl.className = "dot dot-rose";
@@ -5505,6 +5779,9 @@
       if (state.openPopover === "vps") renderVpsPopover();
       authBannerTextEl.textContent = "Live View tunnel reconnecting...";
       authBannerEl.classList.add("visible");
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      pollInFlight = false;
     }
   }
 
@@ -5532,15 +5809,129 @@
     }
   }
 
-  // --- Hidden <textarea id="ime-proxy"> Vietnamese / CJK IME Engine ---
+  // --- Hidden <textarea id="ime-proxy"> Vietnamese / CJK IME & 2-Way Clipboard Engine ---
+  function updateImeStatus() {
+    if (!state.takeoverId) {
+      imeStatusEl.textContent = "IME: inactive";
+      return;
+    }
+    if (isComposing) {
+      imeStatusEl.textContent = "IME: composing...";
+      return;
+    }
+    imeStatusEl.textContent = document.activeElement === imeProxyEl ? "IME: ready" : "IME: unfocused";
+  }
+
+  function isLocalEditableTarget(target) {
+    if (!target || !target.matches) return false;
+    if (target.id === "ime-proxy") return false;
+    return Boolean(target.matches("input, select, textarea, [contenteditable='true'], [contenteditable='']"));
+  }
+
+  async function writeLocalClipboard(text) {
+    if (typeof text !== "string" || text.length === 0) return false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      /* fall back to execCommand copy below */
+    }
+    try {
+      const prevActive = document.activeElement;
+      const tmp = document.createElement("textarea");
+      tmp.value = text;
+      tmp.setAttribute("readonly", "");
+      tmp.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+      document.body.appendChild(tmp);
+      tmp.focus({ preventScroll: true });
+      tmp.select();
+      const copied = document.execCommand("copy");
+      tmp.remove();
+      if (state.takeoverId) {
+        imeProxyEl.focus({ preventScroll: true });
+      } else if (prevActive && typeof prevActive.focus === "function") {
+        prevActive.focus({ preventScroll: true });
+      }
+      updateImeStatus();
+      return Boolean(copied);
+    } catch {
+      return false;
+    }
+  }
+
+  function sendRemotePaste(text) {
+    const st = state.takeoverId ? streams.get(state.takeoverId) : null;
+    if (!st || !st.ws || st.ws.readyState !== WebSocket.OPEN || !text) return;
+    if (st.supportsClipboard) {
+      st.ws.send(JSON.stringify({ type: "clipboardPaste", id: reqIdSeq++, text }));
+    } else {
+      sendCdp(st.ws, "Input.insertText", { text }, null);
+    }
+  }
+
+  function requestRemoteCopy(st, cut) {
+    if (!st || !st.ws || st.ws.readyState !== WebSocket.OPEN) return;
+    if (!st.supportsClipboard) {
+      const key = cut ? "x" : "c";
+      const code = cut ? "KeyX" : "KeyC";
+      const vk = cut ? 88 : 67;
+      const params = { key, code, windowsVirtualKeyCode: vk, modifiers: 2, commands: [cut ? "Cut" : "Copy"] };
+      sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "rawKeyDown", ...params }, null);
+      sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk, modifiers: 2 }, null);
+      return;
+    }
+    const id = reqIdSeq++;
+    const copyPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        st.pendingClipboardCopies.delete(id);
+        reject(new Error("Clipboard copy timed out"));
+      }, 3000);
+      st.pendingClipboardCopies.set(id, { resolve, reject, cut, timer });
+    });
+    st.ws.send(JSON.stringify({ type: "clipboardCopy", id, cut }));
+
+    const toastMsg = cut ? "Cut to local clipboard" : "Copied to local clipboard";
+    const fallbackWrite = () => {
+      copyPromise.then((text) => {
+        if (!text) return;
+        void writeLocalClipboard(text).then((ok) => {
+          if (ok) showToast(toastMsg);
+        });
+      }).catch(() => {});
+    };
+    if (typeof ClipboardItem === "function" && navigator.clipboard && typeof navigator.clipboard.write === "function") {
+      // Preserve synchronous user gesture (macOS Safari / Chrome) across the async WS round-trip.
+      try {
+        const blobPromise = copyPromise.then((text) => {
+          if (!text) throw new Error("empty-selection");
+          return new Blob([text], { type: "text/plain" });
+        });
+        const item = new ClipboardItem({ "text/plain": blobPromise });
+        navigator.clipboard.write([item]).then(() => {
+          showToast(toastMsg);
+        }).catch(fallbackWrite);
+        return;
+      } catch {
+        // Browsers rejecting Promise values synchronously in ClipboardItem fall back below.
+      }
+    }
+
+    fallbackWrite();
+  }
+
+  imeProxyEl.addEventListener("focus", updateImeStatus);
+  imeProxyEl.addEventListener("blur", updateImeStatus);
+
   imeProxyEl.addEventListener("compositionstart", () => {
     isComposing = true;
-    imeStatusEl.textContent = "IME: composing...";
+    updateImeStatus();
   });
 
   imeProxyEl.addEventListener("compositionend", (e) => {
     isComposing = false;
-    imeStatusEl.textContent = state.takeoverId ? "IME: ready" : "IME: inactive";
+    updateImeStatus();
     const composed = typeof e.data === "string" && e.data.length > 0 ? e.data : imeProxyEl.value;
     imeProxyEl.value = "";
     const st = state.takeoverId ? streams.get(state.takeoverId) : null;
@@ -5559,6 +5950,22 @@
     }
   });
 
+  imeProxyEl.addEventListener("paste", (e) => {
+    if (!state.takeoverId) return;
+    e.preventDefault();
+    const text = e.clipboardData?.getData("text/plain") ?? "";
+    imeProxyEl.value = "";
+    if (text) sendRemotePaste(text);
+  });
+
+  document.addEventListener("paste", (e) => {
+    if (!state.takeoverId || e.defaultPrevented) return;
+    if (e.target === imeProxyEl || isLocalEditableTarget(e.target)) return;
+    e.preventDefault();
+    const text = e.clipboardData?.getData("text/plain") ?? "";
+    if (text) sendRemotePaste(text);
+  });
+
   imeProxyEl.addEventListener("keydown", (e) => {
     // Allow Escape to close an open popover first without leaking Escape to the remote page.
     if (e.key === "Escape" && state.openPopover) {
@@ -5571,18 +5978,115 @@
     if (!st || !st.ws || st.ws.readyState !== WebSocket.OPEN) return;
     if (e.isComposing || isComposing || e.keyCode === IME_PROCESSING_KEY_CODE) return;
 
-    const vk = SPECIAL_KEYS[e.key];
-    const isShortcut = (e.ctrlKey || e.metaKey) && e.key.length === 1;
-    if (vk || isShortcut) {
+    const isPrimaryMod = IS_MAC ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+    const codeLetter = /^Key([A-Z])$/.test(e.code || "") ? e.code.slice(3).toLowerCase() : "";
+    const keyLower = (e.key.length === 1 && /^[a-z]$/i.test(e.key)) ? e.key.toLowerCase() : (codeLetter || (e.key.length === 1 ? e.key.toLowerCase() : ""));
+
+    // 1. Primary clipboard & editing shortcuts (map macOS Cmd -> Linux Chromium Ctrl)
+    if (isPrimaryMod && !e.altKey) {
+      if (keyLower === "v") {
+        // Allow browser to fire native `paste` event on #ime-proxy with synchronous clipboardData.
+        return;
+      }
+      if (!e.shiftKey && (keyLower === "c" || keyLower === "x")) {
+        e.preventDefault();
+        requestRemoteCopy(st, keyLower === "x");
+        return;
+      }
+      if (IS_MAC && !e.shiftKey && e.key === "Backspace") {
+        e.preventDefault();
+        const params = { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, modifiers: 0 };
+        sendCdp(st.ws, "Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          ...params,
+          commands: ["DeleteToBeginningOfLine"],
+        }, null);
+        sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "keyUp", ...params }, null);
+        return;
+      }
+      if (IS_MAC && (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown")) {
+        e.preventDefault();
+        const isVert = e.key === "ArrowUp" || e.key === "ArrowDown";
+        const mappedKey = (e.key === "ArrowLeft" || e.key === "ArrowUp") ? "Home" : "End";
+        const mappedVk = mappedKey === "Home" ? 36 : 35;
+        const mods = (e.shiftKey ? 8 : 0) | (isVert ? 2 : 0);
+        const params = { key: mappedKey, code: mappedKey, windowsVirtualKeyCode: mappedVk, modifiers: mods };
+        sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "rawKeyDown", ...params }, null);
+        sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "keyUp", ...params }, null);
+        return;
+      }
+      if (e.key.length === 1 || codeLetter) {
+        e.preventDefault();
+        const mods = (cdpModifiers(e) & ~4) | 2;
+        const commands =
+          keyLower === "a" && !e.shiftKey ? ["SelectAll"]
+          : keyLower === "z" ? [e.shiftKey ? "Redo" : "Undo"]
+          : keyLower === "y" && !e.shiftKey ? ["Redo"]
+          : null;
+        const mappedKey = codeLetter || e.key;
+        const baseParams = {
+          key: mappedKey,
+          code: e.code || mappedKey,
+          windowsVirtualKeyCode: mappedKey.toUpperCase().charCodeAt(0),
+          modifiers: mods,
+        };
+        sendCdp(st.ws, "Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          ...baseParams,
+          ...(commands ? { commands } : {}),
+        }, null);
+        sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "keyUp", ...baseParams }, null);
+        return;
+      }
+    }
+
+    // 2. Space key (dispatches real keyDown/keyUp with text so checkboxes, buttons, scroll, and inputs all work)
+    if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
-      const params = {
+      const baseParams = {
+        key: " ",
+        code: e.code || "Space",
+        windowsVirtualKeyCode: 32,
+        modifiers: cdpModifiers(e),
+      };
+      sendCdp(st.ws, "Input.dispatchKeyEvent", {
+        type: "keyDown",
+        ...baseParams,
+        text: " ",
+        unmodifiedText: " ",
+      }, null);
+      sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "keyUp", ...baseParams }, null);
+      return;
+    }
+
+    // 3. Special keys & non-primary Ctrl/Meta shortcuts
+    const vk = SPECIAL_KEYS[e.key];
+    const isOtherShortcut = (e.ctrlKey || e.metaKey) && e.key.length === 1;
+    if (vk || isOtherShortcut) {
+      e.preventDefault();
+      let mods = cdpModifiers(e);
+      // Map macOS Option+Arrow/Backspace word operations to Linux Ctrl+Arrow/Backspace.
+      if (IS_MAC && e.altKey && !e.ctrlKey && !e.metaKey &&
+          (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Backspace" || e.key === "Delete")) {
+        mods = (mods & ~1) | 2;
+      }
+      const baseParams = {
         key: e.key,
         code: e.code || e.key,
         windowsVirtualKeyCode: vk || e.key.toUpperCase().charCodeAt(0),
-        modifiers: cdpModifiers(e),
+        modifiers: mods,
       };
-      sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "rawKeyDown", ...params }, null);
-      sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "keyUp", ...params }, null);
+      if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        sendCdp(st.ws, "Input.dispatchKeyEvent", {
+          type: "keyDown",
+          ...baseParams,
+          text: "\r",
+          unmodifiedText: "\r",
+        }, null);
+      } else {
+        sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "rawKeyDown", ...baseParams }, null);
+      }
+      sendCdp(st.ws, "Input.dispatchKeyEvent", { type: "keyUp", ...baseParams }, null);
     }
   });
 
@@ -5731,6 +6235,28 @@
       closeAllPopovers({ restoreImeFocus: true });
       return;
     }
+    if (
+      state.takeoverId &&
+      !e.defaultPrevented &&
+      e.target !== imeProxyEl &&
+      !isLocalEditableTarget(e.target) &&
+      !inspectorEl.contains(e.target) &&
+      !(window.getSelection && window.getSelection().toString())
+    ) {
+      const isPrimaryMod = IS_MAC ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+      const codeLetter = /^Key([A-Z])$/.test(e.code || "") ? e.code.slice(3).toLowerCase() : "";
+      const keyLower = (e.key.length === 1 && /^[a-z]$/i.test(e.key)) ? e.key.toLowerCase() : codeLetter;
+      if (isPrimaryMod && !e.altKey && !e.shiftKey && (keyLower === "c" || keyLower === "x")) {
+        const st = streams.get(state.takeoverId);
+        if (st?.ws && st.ws.readyState === WebSocket.OPEN) {
+          e.preventDefault();
+          imeProxyEl.focus({ preventScroll: true });
+          updateImeStatus();
+          requestRemoteCopy(st, keyLower === "x");
+          return;
+        }
+      }
+    }
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       const target = e.target;
       const inEditable = target && target.matches && (target.matches("input, select") || (target.matches("textarea") && target.id !== "ime-proxy"));
@@ -5830,7 +6356,10 @@
   });
 
   focusTakeoverBtn.addEventListener("click", () => void handleScreenTakeoverClick(state.focusId));
-  retryPollBtn.addEventListener("click", () => void pollSessions());
+  retryPollBtn.addEventListener("click", () => {
+    kickDisconnectedStreams();
+    void pollSessions();
+  });
   searchInputEl.addEventListener("input", (e) => {
     state.search = e.target.value;
     renderSidebar();
@@ -5857,10 +6386,17 @@
         connectStreamWs(st, false);
       } else {
         syncStreamConfig(st, false);
+        probeStreamLiveness(st);
       }
     }
     void pollSessions();
     void sendHeartbeat();
+  });
+
+  window.addEventListener("online", () => {
+    if (state.authStatus === "idle_closed" || document.hidden) return;
+    kickDisconnectedStreams();
+    void pollSessions();
   });
 
   // Init persisted theme & grid layout
@@ -5871,7 +6407,7 @@
     if (savedLayout && VALID_GRID_LAYOUTS.has(savedLayout)) state.gridLayout = savedLayout;
   } catch { /* ignore */ }
 
-  // Kick off polling & visibility-backed batched heartbeat
+  // Kick off polling, visibility-backed batched heartbeat, and WS ping/pong liveness watchdog
   void pollSessions();
   pollTimer = setInterval(() => {
     if (!document.hidden && state.authStatus !== "idle_closed") void pollSessions();
@@ -5879,6 +6415,25 @@
   hbTimer = setInterval(() => {
     if (!document.hidden && state.authStatus !== "idle_closed") void sendHeartbeat();
   }, HEARTBEAT_INTERVAL_MS);
+  livenessTimer = setInterval(() => {
+    if (document.hidden || state.authStatus === "idle_closed") return;
+    const now = Date.now();
+    for (const st of streams.values()) {
+      if (!st.ready || !st.supportsPing || st.paused || !st.ws || st.ws.readyState !== WebSocket.OPEN) continue;
+      if (st.awaitingPongSince > 0) {
+        if (now - st.awaitingPongSince > WS_PONG_TIMEOUT_MS) {
+          abortStreamSocket(st, 4000, "pong-timeout");
+        }
+      } else if (now - st.lastMsgAt > WS_PING_IDLE_MS) {
+        st.awaitingPongSince = now;
+        try {
+          st.ws.send(JSON.stringify({ type: "ping", ts: now }));
+        } catch {
+          abortStreamSocket(st, 4002, "ping-send-error");
+        }
+      }
+    }
+  }, WS_LIVENESS_INTERVAL_MS);
 })();
 </script>
 </body>

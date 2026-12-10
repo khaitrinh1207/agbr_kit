@@ -671,3 +671,206 @@ test("attachSessionStream survives browser.resetContext via suspendForContextRes
 
   handle.cleanup("done");
 });
+
+test("attachSessionStream masks network URL/postData secrets, answers ping/pong, and supports Takeover-gated 2-way clipboard", async () => {
+  let remoteClipboard = "";
+  let remoteSelection = "selected-from-page";
+  let selectionIsPassword = false;
+  let customCopyValue = null;
+  let isSecure = true;
+  const grantedPerms = [];
+
+  const cdpCalls = [];
+  const cdp = new EventEmitter();
+  cdp.send = async (method, params) => {
+    cdpCalls.push({ method, params });
+    if (method === "Target.getTargetInfo") {
+      return { targetInfo: { browserContextId: "ctx-1" } };
+    }
+    if (
+      method === "Input.dispatchKeyEvent" &&
+      (params?.commands?.includes("Copy") || params?.commands?.includes("Cut"))
+    ) {
+      if (customCopyValue !== null) {
+        remoteClipboard = customCopyValue;
+      } else if (!selectionIsPassword && remoteSelection) {
+        remoteClipboard = remoteSelection;
+      }
+    }
+    return {};
+  };
+  cdp.detach = async () => {};
+
+  const page = Object.assign(new EventEmitter(), {
+    url: () => (isSecure ? "https://app.example/dashboard" : "http://10.0.0.5/form"),
+    isClosed: () => false,
+    viewportSize: () => ({ width: 1280, height: 800 }),
+    evaluate: async (fn, arg) => {
+      const src = String(fn);
+      if (src.includes("clipboard.writeText")) {
+        if (!isSecure) return false;
+        remoteClipboard = String(arg);
+        return true;
+      }
+      if (src.includes("clipboard.readText")) {
+        return isSecure ? remoteClipboard : null;
+      }
+      if (src.includes("ClipboardEvent")) {
+        return false; // fall through to Input.insertText on plain HTTP
+      }
+      if (src.includes("getSelection")) {
+        return { text: selectionIsPassword ? "" : remoteSelection, isPassword: selectionIsPassword };
+      }
+      return null;
+    },
+  });
+
+  const ctx = Object.assign(new EventEmitter(), {
+    pages: () => [page],
+    newCDPSession: async () => cdp,
+    grantPermissions: async (perms, opts) => {
+      grantedPerms.push({ perms, opts });
+    },
+  });
+
+  const ws = makeMockClientWs();
+  let takeoverHeld = false;
+  const handle = attachSessionStream({
+    clientWs: ws,
+    context: ctx,
+    viewerId: "v-clip",
+    isTakeoverHeld: () => takeoverHeld,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1. ready advertises capabilities.ping & capabilities.clipboard; ping -> pong works.
+  const ready = ws.sentJson.find((m) => m.type === "ready");
+  assert.equal(ready.capabilities?.ping, true);
+  assert.equal(ready.capabilities?.clipboard, true);
+  ws.emitText({ type: "ping", ts: 12345 });
+  assert.ok(ws.sentJson.some((m) => m.type === "pong" && m.ts === 12345));
+
+  // 2. Network Inspector masks sensitive query/hash tokens AND JSON / form-urlencoded postData secrets!
+  ws.emitText({ type: "start", enableNetwork: true });
+  cdp.emit("Network.requestWillBeSent", {
+    requestId: "r-json",
+    type: "Fetch",
+    request: {
+      method: "POST",
+      url: "https://api.example/login?token=TOK_SECRET&tab=1#access_token=HASH_SECRET",
+      headers: { Authorization: "Bearer secret-hdr" },
+      hasPostData: true,
+      postData: JSON.stringify({ user: "alice", password: "MY_PASSWORD_99", newPassword: "NEW_PASS_88", otp: "654321", access_token: "ACC_99" }),
+    },
+  });
+  cdp.emit("Network.responseReceived", {
+    requestId: "r-json",
+    type: "Fetch",
+    response: { url: "https://api.example/login?token=TOK_SECRET&tab=1#access_token=HASH_SECRET", status: 200, statusText: "OK", headers: {} },
+  });
+  const netJson = ws.sentJson.find((m) => m.type === "net" && m.reqId === "r-json");
+  assert.ok(!netJson.url.includes("TOK_SECRET"), `net URL leaked token: ${netJson.url}`);
+  assert.ok(!netJson.url.includes("HASH_SECRET"), `net URL leaked hash token: ${netJson.url}`);
+  assert.ok(!netJson.postData.includes("MY_PASSWORD_99"), `net JSON postData leaked password: ${netJson.postData}`);
+  assert.ok(!netJson.postData.includes("NEW_PASS_88"), `net JSON postData leaked newPassword: ${netJson.postData}`);
+  assert.ok(!netJson.postData.includes("654321"), `net JSON postData leaked otp: ${netJson.postData}`);
+  assert.ok(!netJson.postData.includes("ACC_99"), `net JSON postData leaked access_token: ${netJson.postData}`);
+  assert.ok(netJson.postData.includes("alice"));
+
+  cdp.emit("Network.requestWillBeSent", {
+    requestId: "r-form",
+    type: "XHR",
+    request: {
+      method: "POST",
+      url: "https://api.example/form",
+      headers: {},
+      hasPostData: true,
+      postData: "username=bob&password=FORM_PASS_42&csrf_token=CSRF_99",
+    },
+  });
+  cdp.emit("Network.loadingFailed", {
+    requestId: "r-form",
+    type: "XHR",
+    errorText: "net::ERR_FAILED",
+  });
+  const netForm = ws.sentJson.find((m) => m.type === "net" && m.reqId === "r-form");
+  assert.ok(!netForm.postData.includes("FORM_PASS_42"), `form postData leaked password: ${netForm.postData}`);
+  assert.ok(!netForm.postData.includes("CSRF_99"), `form postData leaked csrf_token: ${netForm.postData}`);
+  assert.ok(netForm.postData.includes("username=bob"));
+
+  // 3. Clipboard ops are rejected when Takeover is NOT held!
+  ws.emitText({ type: "clipboardPaste", id: 1, text: "nope" });
+  ws.emitText({ type: "clipboardCopy", id: 2, cut: false });
+  assert.ok(ws.sentJson.some((m) => m.type === "clipboardResult" && m.id === 1 && m.ok === false && m.error?.code === "human_takeover_active"));
+  assert.ok(ws.sentJson.some((m) => m.type === "clipboardData" && m.id === 2 && m.error?.code === "human_takeover_active"));
+
+  // 4. Takeover active -> Paste uses additive CDP Browser.setPermission (NEVER destructive context.grantPermissions)!
+  takeoverHeld = true;
+  ws.emitText({ type: "clipboardPaste", id: 3, text: "Xin chào\nOTP 123456" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(remoteClipboard, "Xin chào\nOTP 123456");
+  assert.ok(cdpCalls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params?.commands?.includes("Paste")));
+  assert.ok(ws.sentJson.some((m) => m.type === "clipboardResult" && m.id === 3 && m.ok === true));
+  assert.equal(grantedPerms.length, 0, "must never call destructive context.grantPermissions");
+  assert.ok(
+    cdpCalls.some((c) => c.method === "Browser.setPermission" && c.params?.permission?.name === "clipboard-read" && c.params?.browserContextId === "ctx-1"),
+    "must grant clipboard-read additively via Browser.setPermission"
+  );
+  assert.ok(
+    cdpCalls.some((c) => c.method === "Browser.setPermission" && c.params?.permission?.name === "clipboard-write" && c.params?.permission?.allowWithoutSanitization === false && c.params?.browserContextId === "ctx-1"),
+    "must grant sanitized clipboard-write (allowWithoutSanitization: false) via Browser.setPermission"
+  );
+  assert.ok(
+    cdpCalls.some((c) => c.method === "Browser.setPermission" && c.params?.permission?.name === "clipboard-write" && c.params?.permission?.allowWithoutSanitization === true && c.params?.browserContextId === "ctx-1"),
+    "must grant unsanitized clipboard-write via Browser.setPermission"
+  );
+
+  // 5. Copy on password field or empty selection must NOT leak previously pasted secret!
+  selectionIsPassword = true;
+  remoteSelection = "";
+  ws.emitText({ type: "clipboardCopy", id: 40, cut: false });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    ws.sentJson.some((m) => m.type === "clipboardData" && m.id === 40 && m.text === ""),
+    `expected empty copy result on password field without leaking previous clipboard, got ${JSON.stringify(ws.sentJson.find((m) => m.id === 40))}`
+  );
+
+  // 5b. Custom JS copy handler (e.g. canvas/editor with empty DOM selection) updates clipboard -> returned accurately!
+  selectionIsPassword = false;
+  remoteSelection = "";
+  customCopyValue = "COPIED_FROM_CUSTOM_EDITOR";
+  ws.emitText({ type: "clipboardCopy", id: 4, cut: false });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(cdpCalls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params?.commands?.includes("Copy")));
+  assert.ok(ws.sentJson.some((m) => m.type === "clipboardData" && m.id === 4 && m.text === "COPIED_FROM_CUSTOM_EDITOR"));
+
+  // 6. Plain HTTP fallback: Paste uses Input.insertText & Copy falls back to DOM selection!
+  customCopyValue = null;
+  remoteSelection = "selected-from-page";
+  isSecure = false;
+  ws.emitText({ type: "clipboardPaste", id: 5, text: "plain-http-paste" });
+  ws.emitText({ type: "clipboardCopy", id: 6, cut: true });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(cdpCalls.some((c) => c.method === "Input.insertText" && c.params?.text === "plain-http-paste"));
+  assert.ok(ws.sentJson.some((m) => m.type === "clipboardData" && m.id === 6 && m.op === "cut" && m.text === "selected-from-page"));
+
+  // 7. Post-click remote clipboard change syncs automatically via clipboardSync!
+  isSecure = true;
+  remoteClipboard = "BTN_COPIED_API_KEY";
+  ws.emitText({ type: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 100, y: 100, button: "left" } });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.ok(ws.sentJson.some((m) => m.type === "clipboardSync" && m.text === "BTN_COPIED_API_KEY"));
+
+  // 8. Explicit clipboardPaste immediately after mouseReleased cancels pending post-click sync so pasted text never echoes back!
+  const syncCountBeforePaste = ws.sentJson.filter((m) => m.type === "clipboardSync").length;
+  ws.emitText({ type: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 120, y: 120, button: "left" } });
+  ws.emitText({ type: "clipboardPaste", id: 7, text: "PASTED-WITHOUT-ECHO" });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(
+    ws.sentJson.filter((m) => m.type === "clipboardSync").length,
+    syncCountBeforePaste,
+    "clipboardPaste right after click must cancel post-click clipboardSync timer and never echo pasted text back"
+  );
+
+  handle.cleanup("done");
+});

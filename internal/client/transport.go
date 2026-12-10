@@ -327,21 +327,29 @@ func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cm
 	cmd := exec.Command(sshBin, args...)
 	// Strip connect key env vars so ssh and any user ProxyCommand scripts never see credentials.
 	cmd.Env = ScrubSensitiveEnv(os.Environ())
-	stdin, err := cmd.StdinPipe()
+	// Use explicit os.Pipe pairs instead of cmd.StdinPipe/StdoutPipe so cmd.Wait()
+	// can reap the child PID asynchronously without closing stdoutR while performTunnelUpgrade
+	// is still draining an immediate error response (e.g. 401 key_revoked).
+	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("ssh stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
 		return nil, nil, nil, nil, fmt.Errorf("ssh stdout pipe: %w", err)
 	}
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
 	stderrBuf := newBoundedBuffer(maxSSHStderrBytes)
 	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return nil, nil, nil, nil, protocol.NewError(protocol.ErrorParams{
 			Layer:       protocol.LayerTransport,
 			Code:        protocol.CodeSSHConnectFailed,
@@ -349,13 +357,17 @@ func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cm
 			Remediation: "Ensure OpenSSH client (`ssh`) is installed and on PATH",
 		})
 	}
+	// Close child-owned pipe ends in the parent immediately so child exit delivers clean EOF on stdoutR.
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+
 	// Reap child ssh asynchronously as soon as it exits so dead tunnels never leave <defunct> zombies.
 	sshDone := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(sshDone)
 	}()
-	return protocol.NewStdioConn(stdout, stdin, prof.SSHTarget), cmd, sshDone, stderrBuf, nil
+	return protocol.NewStdioConn(stdoutR, stdinW, prof.SSHTarget), cmd, sshDone, stderrBuf, nil
 }
 
 type tunnelUpgradeParams struct {
@@ -390,20 +402,26 @@ func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (stri
 	resCh := make(chan upgradeResult, 1)
 
 	go func() {
-		if _, err := io.WriteString(rawConn, upgradeReq); err != nil {
-			resCh <- upgradeResult{err: wrapTransportErr(prof.Profile.Transport, params.StderrBuf, err)}
-			return
-		}
+		_, writeErr := io.WriteString(rawConn, upgradeReq)
 		br := bufio.NewReader(rawConn)
 		dummyReq, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1"+protocol.TunnelUpgradePath, nil)
-		resp, err := http.ReadResponse(br, dummyReq)
-		if err != nil {
-			resCh <- upgradeResult{err: wrapTransportErr(prof.Profile.Transport, params.StderrBuf, err)}
+		resp, readErr := http.ReadResponse(br, dummyReq)
+		if readErr != nil {
+			if writeErr != nil {
+				resCh <- upgradeResult{err: wrapTransportErr(prof.Profile.Transport, params.StderrBuf, writeErr)}
+			} else {
+				resCh <- upgradeResult{err: wrapTransportErr(prof.Profile.Transport, params.StderrBuf, readErr)}
+			}
 			return
 		}
 		if resp.StatusCode != http.StatusSwitchingProtocols {
 			defer resp.Body.Close()
 			resCh <- upgradeResult{err: decodeRemoteError(resp)}
+			return
+		}
+		if writeErr != nil {
+			_ = resp.Body.Close()
+			resCh <- upgradeResult{err: wrapTransportErr(prof.Profile.Transport, params.StderrBuf, writeErr)}
 			return
 		}
 		if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), protocol.TunnelUpgradeHeader) {

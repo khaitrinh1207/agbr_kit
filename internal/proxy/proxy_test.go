@@ -614,3 +614,144 @@ func TestSplitProxyLocalPortsAndDNSRebinding(t *testing.T) {
 		t.Fatalf("expected 403 for direct tunnel loopback, got %d", directResp.StatusCode)
 	}
 }
+
+func TestSSRFBlocksNAT64SixToFourTeredoAndCloudIPv6AlibabaIMDS(t *testing.T) {
+	t.Parallel()
+
+	allowAll, err := proxy.ParseCIDRList([]string{
+		"64:ff9b::/96",
+		"fd00:ec2::254/128",
+		"100.100.100.200/32",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	strictDirect := proxy.NewDirectSSRFPolicy(nil)
+	for _, rawIP := range []string{
+		"64:ff9b::a9fe:a9fe",
+		"64:ff9b:1::10.0.0.1",
+		"100::1",
+		"2001:0:4136:e378::1",
+		"2002:a9fe:a9fe::1",
+		"fd00:ec2::254",
+		"100.100.100.200",
+	} {
+		if err := strictDirect(netip.MustParseAddr(rawIP)); !protocol.IsCode(err, protocol.CodeSSRFIPBlocked) {
+			t.Errorf("strict Direct policy must block %s, got %v", rawIP, err)
+		}
+	}
+
+	// Metadata IPs (AWS IPv6 IMDS & Alibaba IMDS) must NEVER be bypassed even when listed in test-only DIRECT_ALLOW_CIDRS.
+	permissiveDirect := proxy.NewDirectSSRFPolicy(allowAll)
+	for _, metaIP := range []string{"fd00:ec2::254", "100.100.100.200", "169.254.169.254"} {
+		if err := permissiveDirect(netip.MustParseAddr(metaIP)); !protocol.IsCode(err, protocol.CodeSSRFIPBlocked) {
+			t.Errorf("metadata IP %s must remain unconditionally blocked, got %v", metaIP, err)
+		}
+	}
+}
+
+func TestSplitProxyConnectYamuxHalfCloseSurvivesSlowResponse(t *testing.T) {
+	t.Parallel()
+
+	// Slow local dev server that sleeps 2.3s (> old 2s half-close cutoff) AFTER client half-closes its write side.
+	slowLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowLn.Close()
+	slowPort := slowLn.Addr().(*net.TCPAddr).Port
+
+	go func() {
+		conn, acceptErr := slowLn.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		reqBytes, _ := io.ReadAll(conn)
+		time.Sleep(2300 * time.Millisecond)
+		_, _ = fmt.Fprintf(conn, "SLOW_OK:%s", string(reqBytes))
+	}()
+
+	// Wire real yamux client/server pair between SplitProxy and ModeBDialer.
+	clientRaw, serverRaw := net.Pipe()
+	defer clientRaw.Close()
+	defer serverRaw.Close()
+
+	yCfg := protocol.NewYamuxConfig(io.Discard)
+	yServer, err := yamux.Server(serverRaw, yCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer yServer.Close()
+	yClient, err := yamux.Client(clientRaw, yCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer yClient.Close()
+
+	dialer, err := proxy.NewModeBDialer(proxy.ModeBDialerConfig{
+		Policy: proxy.ModeBPolicy{LocalPorts: []int{slowPort}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			st, accErr := yClient.Accept()
+			if accErr != nil {
+				return
+			}
+			go dialer.HandleStream(context.Background(), st)
+		}
+	}()
+
+	sp := proxy.NewSplitProxy(proxy.SplitProxyConfig{})
+	if err := sp.RegisterTunnel(proxy.TunnelPolicy{
+		TunnelID:     "tun-slow",
+		TunnelSecret: "sec-slow",
+		Opener:       yServer,
+		LocalPorts:   []int{slowPort},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(sp)
+	defer proxySrv.Close()
+
+	rawTCP, err := net.DialTimeout("tcp", strings.TrimPrefix(proxySrv.URL, "http://"), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawTCP.Close()
+	tcpConn := rawTCP.(*net.TCPConn)
+
+	authHdr := base64.StdEncoding.EncodeToString([]byte("tun-slow:sec-slow"))
+	connectReq := fmt.Sprintf("CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nProxy-Authorization: Basic %s\r\n\r\n", slowPort, slowPort, authHdr)
+	if _, err := io.WriteString(tcpConn, connectReq); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(tcpConn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status=%d, want 200", resp.StatusCode)
+	}
+
+	// Send payload and immediately half-close client write side while waiting >2s for server response!
+	if _, err := io.WriteString(tcpConn, "PING_SLOW"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tcpConn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("reading slow half-closed response failed: %v", err)
+	}
+	if string(got) != "SLOW_OK:PING_SLOW" {
+		t.Fatalf("got %q, want %q (yamux half-close must not kill >2s responses)", string(got), "SLOW_OK:PING_SLOW")
+	}
+}

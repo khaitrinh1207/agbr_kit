@@ -18,6 +18,7 @@ import {
   acceptWebSocket,
   encodeBinaryScreencastWsFrame,
 } from "../server/src/ws.mjs";
+import { attachSessionStream } from "../server/src/stream.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -60,6 +61,19 @@ async function makeRealTestImageBytes(browser, width, height, color, format) {
   }, { w: width, h: height, c: color, fmt: format });
   await page.close();
   return Buffer.from(dataUrl.split(",")[1], "base64");
+}
+
+async function waitForClipboardText(page, expected, { trim = false, timeout = 5000 } = {}) {
+  const deadline = Date.now() + timeout;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await page.evaluate(() => navigator.clipboard.readText());
+    const normalized = trim ? last.trim() : last;
+    if (normalized === expected) return last;
+    await page.waitForTimeout(40);
+  }
+  assert.equal(trim ? last?.trim() : last, expected, `clipboard did not reach expected value within ${timeout}ms`);
+  return last;
 }
 
 async function launchTestChromium() {
@@ -162,6 +176,27 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
       hdActive: false,
       viewport: { width: 390, height: 844 },
       pages: [{ index: 0, url: "https://m.example.com/cart", title: "Mobile Cart" }],
+      activePageIndex: 0,
+    },
+    {
+      id: "sess-billing",
+      sessionName: "billing-draft",
+      agentName: "codex",
+      agentVersion: "1.0",
+      toolMode: "classic",
+      status: "live",
+      running: false,
+      lastAction: null,
+      createdAt: new Date().toISOString(),
+      lastActiveAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 1800_000).toISOString(),
+      viewerPinned: false,
+      takeoverActive: false,
+      hasContext: true,
+      streamActive: false,
+      hdActive: false,
+      viewport: { width: 1280, height: 800 },
+      pages: [{ index: 0, url: "https://billing.example.com/invoices", title: "Invoices" }],
       activePageIndex: 0,
     },
     {
@@ -452,6 +487,10 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     await page.waitForSelector("#screen-canvas.visible", { timeout: 10000 });
     await page.waitForSelector(".tab-btn", { timeout: 5000 });
 
+    // Idle session without browser context/pages (sess-idle) must stay hidden from Live View.
+    assert.equal(await page.locator('.session-row[data-session-id="sess-idle"]').count(), 0, "idle session with no browser pages must not render in Live View");
+    assert.equal(await page.locator(".session-row").count(), 4, "only active browser sessions must render in Live View sidebar");
+
     // Brand logo loaded (128x128), NO rainbow hairline, NO "/ Live View" subtitle, NO .focus-window-head, and NO #takeover-btn in topbar!
     const topbarState = await page.evaluate(() => {
       const img = document.querySelector(".brand img");
@@ -649,22 +688,22 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     const checkoutRow = page.locator('.session-row[data-session-id="sess-checkout"]');
     await checkoutRow.hover();
     await checkoutRow.locator("button", { hasText: "Pinned" }).click();
-    // Only sess-idle remains pinned -> rail must hide when 0 secondary tiles exist
+    // Only sess-billing remains pinned -> rail must hide when 0 secondary tiles exist
     assert.equal(await page.locator(".spotlight-rail.hidden").count(), 1, "empty .spotlight-rail should hide when only 1 tile is in Spotlight");
     // Re-pin all and re-focus mobile for remaining assertions
     await page.click("#pin-all-btn");
     await mobileRow.click();
     await page.waitForSelector('.spotlight-primary .spotlight-inner[data-session-id="sess-mobile"]', { timeout: 5000 });
 
-    // 8. Inline rename works even on idle unselected session (sess-idle)
-    const idleRow = page.locator('.session-row[data-session-id="sess-idle"]');
-    await idleRow.hover();
-    await idleRow.locator("button", { hasText: "Rename" }).click();
-    const renameInput = idleRow.locator(".rename-input");
+    // 8. Inline rename works on unselected session (sess-billing)
+    const billingRow = page.locator('.session-row[data-session-id="sess-billing"]');
+    await billingRow.hover();
+    await billingRow.locator("button", { hasText: "Rename" }).click();
+    const renameInput = billingRow.locator(".rename-input");
     await renameInput.fill("billing-pdf");
     await renameInput.press("Enter");
     await page.waitForTimeout(100);
-    assert.ok(renames.some((r) => r.sid === "sess-idle" && r.sessionName === "billing-pdf"));
+    assert.ok(renames.some((r) => r.sid === "sess-billing" && r.sessionName === "billing-pdf"));
 
     // 9. Switch back Grid -> List while STAYING on focused session (sess-mobile):
     // Regression check: IntersectionObserver on hidden Grid tiles MUST NOT send { type: "stop" }!
@@ -727,8 +766,8 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     await page.waitForSelector("#grid-stage.show.layout-auto", { timeout: 5000 });
     await page.locator('.tile[data-session-id="sess-mobile"]').hover();
     await page.locator('.tile[data-session-id="sess-mobile"] button[aria-label="Hide screen"]').click();
-    await page.locator('.tile[data-session-id="sess-idle"]').hover();
-    await page.locator('.tile[data-session-id="sess-idle"] button[aria-label="Hide screen"]').click();
+    await page.locator('.tile[data-session-id="sess-billing"]').hover();
+    await page.locator('.tile[data-session-id="sess-billing"] button[aria-label="Hide screen"]').click();
     await page.waitForTimeout(80);
     const auto2Cols = await page.evaluate(() => getComputedStyle(document.getElementById("grid-stage")).getPropertyValue("--grid-cols").trim());
     assert.equal(auto2Cols, "2", `Auto layout with 2 feeds on widescreen must enforce 2x1 side-by-side, got --grid-cols=${auto2Cols}`);
@@ -1621,6 +1660,17 @@ test("Live View UI regressions (P2-1, P2-8 & toast dedup): hidden tab pauses WS 
     await page.waitForSelector("#auth-banner.visible.is-idle", { timeout: 5000 });
     const retryHidden = await page.evaluate(() => document.getElementById("retry-poll-btn").classList.contains("hidden"));
     assert.equal(retryHidden, true, "idle_closed after consecutive fetch errors must hide Retry button");
+    assert.match(
+      await page.locator("#session-list .empty-note").textContent(),
+      /closed after inactivity/i,
+      "sidebar empty note must reflect idle_closed state"
+    );
+    await page.click("#mode-grid-btn");
+    assert.match(
+      await page.locator("#grid-stage .stage-hint").textContent(),
+      /closed after inactivity/i,
+      "Grid empty hint must reflect idle_closed state"
+    );
     const fetchesAtIdle = abortedFetches;
     const pollsAtIdle = pollHits;
     await page.waitForTimeout(3200);
@@ -1630,6 +1680,725 @@ test("Live View UI regressions (P2-1, P2-8 & toast dedup): hidden tab pauses WS 
     await ctx.close();
   } finally {
     await browser.close();
+    server.close();
+  }
+});
+
+test("Live View Wave 1 & user features: hide unused sessions, stable 502 reconnect, multi-click/drag/keys, and 2-way copy/paste", async () => {
+  const browser = await launchTestChromium();
+  const jpegLand = await makeRealTestImageBytes(browser, 1280, 800, "#0f766e", "jpeg");
+
+  let sessions = [
+    {
+      id: "s-life",
+      sessionName: "lazy-agent",
+      agentName: "claude-code",
+      status: "idle",
+      running: false,
+      hasContext: false,
+      viewport: { width: 1280, height: 800 },
+      pages: [],
+      activePageIndex: 0,
+    },
+  ];
+  let failSessionsWith502 = false;
+  let dropPong = false;
+  let stallNextUpgrade = false;
+  const stalledSockets = [];
+  let wsUpgrades = 0;
+  let activeWs = null;
+  let seq = 1;
+  const cdpCalls = [];
+  const clipboardPastes = [];
+  const clipboardCopies = [];
+
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/") {
+      const nonce = crypto.randomBytes(16).toString("base64url");
+      const html = LIVE_HTML.replaceAll("__AGBR_CSP_NONCE__", nonce);
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": `default-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; worker-src 'self' blob:; img-src 'self' blob: data:; connect-src 'self' ws://${req.headers.host}`,
+      });
+      res.end(html);
+      return;
+    }
+    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(LOGO_PNG);
+      return;
+    }
+    if (u.pathname === "/api/live/sessions") {
+      if (failSessionsWith502) {
+        res.writeHead(502, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ error: { code: "upstream_unavailable", message: "tunnel reconnecting" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({
+        sessions,
+        health: {
+          ok: true,
+          protocolVersion: 1,
+          serverVersion: "1.0.0",
+          playwrightVersion: "1.65.2",
+          workers: { active: 1, warm: 0, max: 2 },
+          sessions: { active: sessions.filter((s) => s.hasContext).length, queued: 0 },
+          memoryWorkingSetPct: 18,
+          shmPct: 4,
+        },
+      }));
+      return;
+    }
+    if (req.method === "POST" && u.pathname.startsWith("/api/live/takeover/")) {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      const active = Boolean(body.active);
+      if (activeWs && !activeWs.closed) {
+        activeWs.sendJson({ type: "takeoverChanged", active, reason: active ? "acquired" : "released" });
+      }
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ active, expiresAt: new Date(Date.now() + 300_000).toISOString() }));
+      return;
+    }
+    if (req.method === "POST" && u.pathname === "/api/live/heartbeat") {
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ ok: true, extended: ["s-life"], expired: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (!u.pathname.startsWith("/api/live/stream/")) { socket.destroy(); return; }
+    wsUpgrades += 1;
+    if (stallNextUpgrade) {
+      stallNextUpgrade = false;
+      stalledSockets.push(socket);
+      return;
+    }
+    const ws = acceptWebSocket(req, socket, head);
+    if (!ws) return;
+    activeWs = ws;
+    ws.sendJson({
+      type: "ready",
+      pageIndex: 0,
+      url: "https://app.example.com/form",
+      pages: sessions[0]?.pages || [],
+      viewport: { width: 1280, height: 800 },
+      viewerId: `v-life-${wsUpgrades}`,
+      capabilities: { ping: true, clipboard: true },
+    });
+    ws.onText((txt) => {
+      const msg = JSON.parse(txt);
+      if (msg.type === "ping") {
+        if (!dropPong) {
+          ws.sendJson({ type: "pong", ts: msg.ts });
+        }
+      } else if (msg.type === "start" || msg.type === "reconfigure") {
+        ws.sendRawFrame(encodeBinaryScreencastWsFrame({
+          seq: seq++,
+          flags: 0,
+          codec: CODEC_JPEG,
+          deviceWidth: 1280,
+          deviceHeight: 800,
+          offsetTop: 0,
+          pageScaleFactor: 1,
+          sentAtMs: Date.now(),
+          jpegBuf: jpegLand,
+        }));
+      } else if (msg.type === "cdp") {
+        cdpCalls.push(msg);
+      } else if (msg.type === "clipboardPaste") {
+        clipboardPastes.push(msg.text);
+        ws.sendJson({ type: "clipboardResult", id: msg.id, op: "paste", ok: true, error: null });
+      } else if (msg.type === "clipboardCopy") {
+        clipboardCopies.push({ id: msg.id, cut: Boolean(msg.cut) });
+        const text = msg.cut ? "CUT-FROM-REMOTE-42" : "COPIED-FROM-REMOTE-99";
+        ws.sendJson({ type: "clipboardData", id: msg.id, op: msg.cut ? "cut" : "copy", text, error: null });
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const origin = `http://127.0.0.1:${port}`;
+  const consoleErrors = [];
+  const pageErrors = [];
+
+  try {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+    const page = await ctx.newPage();
+    page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
+    page.on("pageerror", (e) => pageErrors.push(String(e)));
+
+    // 1. Unused session (hasContext: false, pages: []) must stay hidden; deep-link waits until browser opens.
+    await page.goto(`${origin}/#session=s-life`, { waitUntil: "domcontentloaded" });
+    await page.waitForTimeout(250);
+    assert.equal(await page.locator(".session-row").count(), 0, "unused agent session must not appear in Live View");
+    assert.equal(wsUpgrades, 0, "unused agent session must not open a WebSocket stream");
+    const emptyCopy = await page.evaluate(() => ({
+      sidebar: document.querySelector("#session-list .empty-note")?.textContent || "",
+      stage: document.getElementById("stage-hint")?.textContent || "",
+    }));
+    assert.match(emptyCopy.sidebar, /opens a browser page/i, `sidebar empty copy must clarify sessions appear when an agent opens a browser page: ${emptyCopy.sidebar}`);
+    assert.match(emptyCopy.stage, /opens a browser page/i, `stage empty copy must clarify sessions appear when an agent opens a browser page: ${emptyCopy.stage}`);
+    await page.click("#mode-grid-btn");
+    const gridEmptyCopy = await page.locator("#grid-stage .stage-hint").textContent();
+    assert.match(gridEmptyCopy, /opens a browser page/i, `Grid empty copy must clarify sessions appear when an agent opens a browser page: ${gridEmptyCopy}`);
+    await page.click("#mode-list-btn");
+
+    // 2. Agent opens a browser page -> session appears and auto-focuses via #session=s-life!
+    sessions = [
+      {
+        id: "s-life",
+        sessionName: "lazy-agent",
+        agentName: "claude-code",
+        status: "live",
+        running: false,
+        hasContext: true,
+        viewport: { width: 1280, height: 800 },
+        pages: [{ index: 0, url: "https://app.example.com/form", title: "Form" }],
+        activePageIndex: 0,
+      },
+    ];
+    await page.waitForSelector('.session-row[data-session-id="s-life"]', { timeout: 6000 });
+    await page.waitForSelector('#screen-canvas.visible[data-session-id="s-life"]', { timeout: 6000 });
+    assert.equal(wsUpgrades, 1);
+
+    // 3. Takeover: verify canvas touch-action, contextmenu suppression, IME focus indicator, multi-click, drag order & keys.
+    await page.click("#takeover-btn");
+    await page.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
+    assert.equal(await page.locator("#ime-status").textContent(), "IME: ready");
+    assert.equal(
+      await page.evaluate(() => getComputedStyle(document.getElementById("screen-canvas")).touchAction),
+      "none",
+      "remote canvas must set touch-action: none so dragging never triggers browser touch gestures"
+    );
+
+    const ctxMenuPrevented = await page.evaluate(() => {
+      const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
+      document.getElementById("screen-canvas").dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    assert.equal(ctxMenuPrevented, true, "contextmenu must be suppressed on canvas during Takeover");
+
+    // Blur #ime-proxy -> IME: unfocused, click canvas -> IME: ready
+    await page.evaluate(() => document.getElementById("ime-proxy").blur());
+    assert.equal(await page.locator("#ime-status").textContent(), "IME: unfocused");
+
+    const box = await page.locator("#screen-canvas").boundingBox();
+    const cx = box.x + 120;
+    const cy = box.y + 120;
+    cdpCalls.length = 0;
+
+    // Triple-click at same coordinates -> clickCount 1, 2, 3
+    await page.mouse.click(cx, cy);
+    await page.mouse.click(cx, cy);
+    await page.mouse.click(cx, cy);
+    await page.waitForTimeout(80);
+    assert.equal(await page.locator("#ime-status").textContent(), "IME: ready");
+    const pressedCounts = cdpCalls
+      .filter((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mousePressed")
+      .map((c) => c.params.clickCount);
+    assert.deepEqual(pressedCounts.slice(0, 3), [1, 2, 3], `expected clickCount [1,2,3], got ${JSON.stringify(pressedCounts)}`);
+
+    // Fast mouse drag -> mousePressed -> mouseMoved(buttons:1, button:"left") -> mouseReleased in strict order!
+    cdpCalls.length = 0;
+    await page.mouse.move(cx + 80, cy + 40);
+    await page.mouse.down();
+    await page.mouse.move(cx + 220, cy + 40);
+    await page.mouse.up();
+    await page.waitForTimeout(80);
+    const dragEvs = cdpCalls
+      .filter((c) => c.method === "Input.dispatchMouseEvent")
+      .map((c) => ({ type: c.params.type, button: c.params.button, buttons: c.params.buttons }));
+    const pressIdx = dragEvs.findIndex((e) => e.type === "mousePressed");
+    const moveHeldIdx = dragEvs.findIndex((e, idx) => idx > pressIdx && e.type === "mouseMoved" && e.buttons === 1 && e.button === "left");
+    const releaseIdx = dragEvs.findIndex((e, idx) => idx > pressIdx && e.type === "mouseReleased");
+    assert.ok(pressIdx >= 0 && moveHeldIdx > pressIdx && releaseIdx > moveHeldIdx, `expected ordered drag events, got ${JSON.stringify(dragEvs)}`);
+
+    // Keyboard: F5, Insert, Space (text: " "), Enter (text: "\r"), SelectAll
+    cdpCalls.length = 0;
+    await page.evaluate(() => document.getElementById("ime-proxy").focus());
+    await page.keyboard.press("F5");
+    await page.keyboard.press("Insert");
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Enter");
+    const primaryMod = process.platform === "darwin" ? "Meta" : "Control";
+    await page.keyboard.press(`${primaryMod}+a`);
+    await page.waitForTimeout(80);
+    assert.ok(cdpCalls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params?.key === "F5" && c.params?.windowsVirtualKeyCode === 116));
+    assert.ok(cdpCalls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params?.key === "Insert" && c.params?.windowsVirtualKeyCode === 45));
+    assert.ok(cdpCalls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params?.type === "keyDown" && c.params?.key === " " && c.params?.text === " "));
+    assert.ok(cdpCalls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params?.type === "keyDown" && c.params?.key === "Enter" && c.params?.text === "\r"));
+    assert.ok(cdpCalls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params?.commands?.includes("SelectAll") && c.params?.modifiers === 2));
+
+    // 4. 2-way Copy & Paste:
+    // 4a. Local -> Remote Paste via #ime-proxy & stage document, while local #url-input paste stays local
+    await page.evaluate(() => {
+      const dt1 = new DataTransfer();
+      dt1.setData("text/plain", "OTP-7788\nTiếng Việt");
+      document.getElementById("ime-proxy").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt1, bubbles: true, cancelable: true }));
+
+      const dt2 = new DataTransfer();
+      dt2.setData("text/plain", "STAGE-PASTE-OK");
+      document.getElementById("focus-stage").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt2, bubbles: true, cancelable: true }));
+
+      const dtLocal = new DataTransfer();
+      dtLocal.setData("text/plain", "https://local-only.example.com");
+      document.getElementById("url-input").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dtLocal, bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(80);
+    assert.deepEqual(clipboardPastes, ["OTP-7788\nTiếng Việt", "STAGE-PASTE-OK"], "remote paste must forward #ime-proxy and stage paste, ignoring local #url-input");
+
+    // 4b. Remote -> Local Copy (primary+c) & Cut (primary+x) write directly into local browser clipboard!
+    await page.evaluate(() => document.getElementById("ime-proxy").focus());
+    await page.keyboard.press(`${primaryMod}+c`);
+    await waitForClipboardText(page, "COPIED-FROM-REMOTE-99");
+    assert.equal(clipboardCopies.at(-1)?.cut, false);
+
+    await page.keyboard.press(`${primaryMod}+x`);
+    await waitForClipboardText(page, "CUT-FROM-REMOTE-42");
+    assert.equal(clipboardCopies.at(-1)?.cut, true);
+
+    // 4b-2. Shifted primary shortcuts (Cmd/Ctrl+Shift+X / C / A) must NOT hijack as Cut/Copy/SelectAll!
+    const copyCountBeforeShift = clipboardCopies.length;
+    cdpCalls.length = 0;
+    await page.keyboard.press(`${primaryMod}+Shift+x`);
+    await page.keyboard.press(`${primaryMod}+Shift+c`);
+    await page.keyboard.press(`${primaryMod}+Shift+a`);
+    await page.waitForTimeout(80);
+    assert.equal(clipboardCopies.length, copyCountBeforeShift, "primary+Shift+X/C must not trigger Cut/Copy clipboardCopy");
+    assert.ok(
+      cdpCalls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params?.type === "rawKeyDown" && c.params?.code === "KeyX" && c.params?.modifiers === 10 && !c.params?.commands),
+      `expected primary+Shift+X to pass through with Ctrl+Shift modifiers and no Cut command: ${JSON.stringify(cdpCalls)}`
+    );
+    assert.ok(
+      cdpCalls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params?.type === "rawKeyDown" && c.params?.code === "KeyA" && c.params?.modifiers === 10 && !c.params?.commands),
+      `expected primary+Shift+A to pass through without SelectAll command: ${JSON.stringify(cdpCalls)}`
+    );
+
+    // 4c. Server-pushed clipboardSync (e.g. clicking remote page's Copy button) syncs to local clipboard!
+    activeWs.sendJson({ type: "clipboardSync", text: "SYNCED-FROM-BUTTON-55" });
+    await waitForClipboardText(page, "SYNCED-FROM-BUTTON-55");
+
+    // 5. Connection stability: upstream 502 + WS drop shows reconnecting banner (NOT idle_closed) and recovers automatically!
+    failSessionsWith502 = true;
+    activeWs.close(1011);
+    await page.evaluate(() => document.getElementById("retry-poll-btn").click());
+    await page.waitForSelector("#auth-banner.visible:not(.is-idle)", { timeout: 5000 });
+    assert.ok((await page.locator("#auth-banner-text").textContent()).includes("502"));
+
+    failSessionsWith502 = false;
+    await page.evaluate(() => document.getElementById("retry-poll-btn").click());
+    await page.waitForSelector("#auth-banner", { state: "hidden", timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector("#screen-canvas.visible"), null, { timeout: 5000 });
+    assert.ok(wsUpgrades >= 2, `expected WS reconnect after upstream 502 recovery, wsUpgrades=${wsUpgrades}`);
+
+    // 5b. Zombie WS liveness watchdog: when server stops answering ping (pong timeout), client closes zombie socket & reconnects!
+    const upgradesBeforeZombie = wsUpgrades;
+    dropPong = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.waitForFunction(
+      () => true,
+      null,
+      { timeout: 100 }
+    );
+    const zombieWaitDeadline = Date.now() + 12_000;
+    while (wsUpgrades <= upgradesBeforeZombie && Date.now() < zombieWaitDeadline) {
+      await page.waitForTimeout(200);
+    }
+    dropPong = false;
+    assert.ok(wsUpgrades > upgradesBeforeZombie, `expected zombie WS pong-timeout to trigger automatic reconnect (before=${upgradesBeforeZombie}, after=${wsUpgrades})`);
+    await page.waitForFunction(() => document.querySelector("#screen-canvas.visible"), null, { timeout: 5000 });
+
+    // 5c. Stuck CONNECTING WebSocket (>1500ms without 101) must be replaced immediately when online/Retry fires!
+    const upgradesBeforeStall = wsUpgrades;
+    stallNextUpgrade = true;
+    activeWs.close(1011);
+    const stallDeadline = Date.now() + 5000;
+    while (wsUpgrades <= upgradesBeforeStall && Date.now() < stallDeadline) {
+      await page.waitForTimeout(50);
+    }
+    assert.equal(wsUpgrades, upgradesBeforeStall + 1, "expected reconnect attempt to enter stalled CONNECTING state");
+    await page.waitForTimeout(1650);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    const recoverDeadline = Date.now() + 5000;
+    while (wsUpgrades <= upgradesBeforeStall + 1 && Date.now() < recoverDeadline) {
+      await page.waitForTimeout(50);
+    }
+    assert.ok(wsUpgrades >= upgradesBeforeStall + 2, `expected kickDisconnectedStreams to replace stuck CONNECTING socket (upgrades=${wsUpgrades})`);
+    await page.waitForFunction(() => document.querySelector("#screen-canvas.visible"), null, { timeout: 5000 });
+
+    // 6. Agent closes all browser pages -> session disappears cleanly from Live View!
+    sessions = [
+      {
+        id: "s-life",
+        sessionName: "lazy-agent",
+        agentName: "claude-code",
+        status: "idle",
+        running: false,
+        hasContext: true,
+        viewport: { width: 1280, height: 800 },
+        pages: [],
+        activePageIndex: 0,
+      },
+    ];
+    await page.waitForFunction(() => document.querySelectorAll(".session-row").length === 0, null, { timeout: 6000 });
+
+    const unexpectedConsoleErrors = consoleErrors.filter((m) => !m.includes("status of 502"));
+    assert.deepEqual(unexpectedConsoleErrors, [], `unexpected browser console errors: ${unexpectedConsoleErrors.join(" | ")}`);
+    assert.deepEqual(pageErrors, [], `unexpected uncaught page errors: ${pageErrors.join(" | ")}`);
+    await ctx.close();
+  } finally {
+    for (const sock of stalledSockets) {
+      try { sock.destroy(); } catch { /* ignore */ }
+    }
+    await browser.close();
+    server.close();
+  }
+});
+
+test("Live View real Chromium E2E: live.html <-> attachSessionStream <-> Chromium 2-way copy/paste, double-click, Space/Enter & Copy button sync", async () => {
+  const remoteBrowser = await launchTestChromium();
+  const viewerBrowser = await launchTestChromium();
+  const remoteCtx = await remoteBrowser.newContext({ viewport: { width: 1280, height: 800 } });
+  const remotePage = await remoteCtx.newPage();
+
+  let takeoverHolder = null;
+  let activeStream = null;
+
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/") {
+      const nonce = crypto.randomBytes(16).toString("base64url");
+      const html = LIVE_HTML.replaceAll("__AGBR_CSP_NONCE__", nonce);
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": `default-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; worker-src 'self' blob:; img-src 'self' blob: data:; connect-src 'self' ws://${req.headers.host}`,
+      });
+      res.end(html);
+      return;
+    }
+    if (u.pathname === "/remote-fixture") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(`<!doctype html>
+<html>
+<body style="margin:0;padding:0;background:#ffffff;font-family:monospace;">
+  <textarea id="ta" style="position:fixed;left:40px;top:40px;width:440px;height:120px;font:20px monospace;padding:8px;"></textarea>
+  <input id="otp" type="text" style="position:fixed;left:40px;top:190px;width:360px;height:44px;font:20px monospace;padding:6px;">
+  <input id="pw" type="password" value="SecretPass123" style="position:fixed;left:420px;top:190px;width:220px;height:44px;font:20px monospace;padding:6px;">
+  <input id="chk" type="checkbox" style="position:fixed;left:40px;top:260px;width:36px;height:36px;">
+  <button id="copy-btn" type="button" style="position:fixed;left:40px;top:320px;width:240px;height:52px;font:18px sans-serif;">Copy Token</button>
+  <div id="selectable" style="position:fixed;left:40px;top:410px;font:28px monospace;user-select:text;">AlphaWord BetaWord</div>
+  <script>
+    window.__pastedText = null;
+    document.getElementById("otp").addEventListener("paste", (e) => {
+      window.__pastedText = e.clipboardData ? e.clipboardData.getData("text/plain") : null;
+    });
+    document.getElementById("copy-btn").addEventListener("click", async () => {
+      await navigator.clipboard.writeText("TOKEN-BTN-778899");
+    });
+  </script>
+</body>
+</html>`);
+      return;
+    }
+    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(LOGO_PNG);
+      return;
+    }
+    if (u.pathname === "/api/live/sessions") {
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({
+        sessions: [
+          {
+            id: "s-real",
+            sessionName: "real-chromium",
+            agentName: "codex",
+            status: "live",
+            running: false,
+            hasContext: true,
+            takeoverActive: takeoverHolder !== null,
+            viewport: { width: 1280, height: 800 },
+            pages: [{ index: 0, url: remotePage.url(), title: "Remote Fixture" }],
+            activePageIndex: 0,
+          },
+        ],
+        health: {
+          ok: true,
+          protocolVersion: 1,
+          serverVersion: "1.0.0",
+          playwrightVersion: "1.65.2",
+          workers: { active: 1, warm: 0, max: 2 },
+          sessions: { active: 1, queued: 0 },
+          memoryWorkingSetPct: 16,
+          shmPct: 4,
+        },
+      }));
+      return;
+    }
+    if (req.method === "POST" && u.pathname === "/api/live/takeover/s-real") {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      takeoverHolder = body.active ? (body.viewerId || activeStream?.viewerId || "v-real") : null;
+      activeStream?.notifyTakeover(Boolean(body.active), body.active ? "acquired" : "released");
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ active: Boolean(body.active), expiresAt: new Date(Date.now() + 300_000).toISOString() }));
+      return;
+    }
+    if (req.method === "POST" && u.pathname === "/api/live/heartbeat") {
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ ok: true, extended: ["s-real"], expired: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname !== "/api/live/stream/s-real") {
+      socket.destroy();
+      return;
+    }
+    const ws = acceptWebSocket(req, socket, head);
+    if (!ws) return;
+    activeStream = attachSessionStream({
+      sessionId: "s-real",
+      viewerId: "v-real",
+      context: remoteCtx,
+      clientWs: ws,
+      initialPageIndex: 0,
+      isTakeoverHeld: (viewerId) => takeoverHolder !== null && takeoverHolder === viewerId,
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const origin = `http://127.0.0.1:${port}`;
+  await remotePage.goto(`${origin}/remote-fixture`, { waitUntil: "domcontentloaded" });
+
+  // Pre-grant notifications & loopback-network (mirroring --local-ports) to prove clipboard permissions stay 100% additive!
+  const browserCdp = await remoteBrowser.newBrowserCDPSession();
+  const { targetInfos } = await browserCdp.send("Target.getTargets");
+  const remoteCtxId = targetInfos.find((t) => t.url === `${origin}/remote-fixture`)?.browserContextId;
+  await browserCdp.send("Browser.setPermission", {
+    permission: { name: "notifications" },
+    setting: "granted",
+    browserContextId: remoteCtxId,
+  });
+  let loopbackSupported = false;
+  try {
+    await browserCdp.send("Browser.setPermission", {
+      permission: { name: "loopback-network" },
+      setting: "granted",
+      browserContextId: remoteCtxId,
+    });
+    loopbackSupported = true;
+  } catch {
+    loopbackSupported = false;
+  }
+
+  const viewerCtx = await viewerBrowser.newContext({ viewport: { width: 1440, height: 900 } });
+  await viewerCtx.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  const viewerPage = await viewerCtx.newPage();
+  const consoleErrors = [];
+  const pageErrors = [];
+  viewerPage.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
+  viewerPage.on("pageerror", (e) => pageErrors.push(String(e)));
+
+  async function remotePointOnCanvas(rx, ry) {
+    const box = await viewerPage.locator("#screen-canvas").boundingBox();
+    return {
+      x: box.x + (rx / 1280) * box.width,
+      y: box.y + (ry / 800) * box.height,
+    };
+  }
+
+  try {
+    await viewerPage.goto(`${origin}/#session=s-real`, { waitUntil: "domcontentloaded" });
+    await viewerPage.waitForSelector('#screen-canvas.visible[data-session-id="s-real"]', { timeout: 10000 });
+    await viewerPage.click("#takeover-btn");
+    await viewerPage.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
+
+    const primaryMod = process.platform === "darwin" ? "Meta" : "Control";
+
+    // 1. Click remote <textarea>, paste multi-line Vietnamese text from local Live View -> remote textarea receives it
+    const taPt = await remotePointOnCanvas(150, 90);
+    await viewerPage.mouse.click(taPt.x, taPt.y);
+    await viewerPage.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", "Line 1\nTiếng Việt");
+      document.getElementById("ime-proxy").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await viewerPage.waitForTimeout(200);
+    assert.equal(await remotePage.locator("#ta").inputValue(), "Line 1\nTiếng Việt");
+    assert.equal(
+      await remotePage.evaluate(() => navigator.clipboard.readText()),
+      "Line 1\nTiếng Việt",
+      "secure-context paste must populate remote Chromium clipboard via Browser.setPermission + native Paste"
+    );
+
+    // 2. SelectAll + Cut inside remote <textarea> -> text moves to viewer's REAL local clipboard & textarea clears!
+    await viewerPage.evaluate(() => navigator.clipboard.writeText("BEFORE-CUT-SENTINEL"));
+    await viewerPage.keyboard.press(`${primaryMod}+a`);
+    await viewerPage.keyboard.press(`${primaryMod}+x`);
+    await waitForClipboardText(viewerPage, "Line 1\nTiếng Việt");
+    assert.equal(await remotePage.locator("#ta").inputValue(), "");
+
+    // 3. Enter key inserts a real newline in <textarea>
+    await viewerPage.keyboard.type("Top");
+    await viewerPage.keyboard.press("Enter");
+    await viewerPage.keyboard.type("Bottom");
+    await viewerPage.waitForTimeout(150);
+    assert.equal(await remotePage.locator("#ta").inputValue(), "Top\nBottom");
+
+    // 4. Paste into #otp fires real DOM `paste` event (clipboardData) AND populates input
+    const otpPt = await remotePointOnCanvas(150, 210);
+    await viewerPage.mouse.click(otpPt.x, otpPt.y);
+    await viewerPage.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", "OTP-991122");
+      document.getElementById("ime-proxy").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await viewerPage.waitForTimeout(200);
+    assert.equal(await remotePage.evaluate(() => window.__pastedText), "OTP-991122");
+    assert.equal(await remotePage.locator("#otp").inputValue(), "OTP-991122");
+
+    // 5. Space key toggles focused checkbox (#chk)
+    await remotePage.locator("#chk").focus();
+    await viewerPage.evaluate(() => document.getElementById("ime-proxy").focus());
+    assert.equal(await remotePage.locator("#chk").isChecked(), false);
+    await viewerPage.keyboard.press("Space");
+    await viewerPage.waitForTimeout(150);
+    assert.equal(await remotePage.locator("#chk").isChecked(), true);
+
+    // 6. Double-click selects "AlphaWord" in remote DOM, then primary+c copies it to local clipboard!
+    const wordPt = await remotePointOnCanvas(95, 424);
+    await viewerPage.mouse.click(wordPt.x, wordPt.y);
+    await viewerPage.mouse.click(wordPt.x, wordPt.y);
+    await viewerPage.waitForTimeout(100);
+    await viewerPage.keyboard.press(`${primaryMod}+c`);
+    await waitForClipboardText(viewerPage, "AlphaWord", { trim: true });
+
+    // 6b. Mouse drag selects "BetaWord" in remote DOM, then primary+c copies it to local clipboard!
+    const betaRect = await remotePage.evaluate(() => {
+      const node = document.getElementById("selectable").firstChild;
+      const range = document.createRange();
+      const idx = node.textContent.indexOf("BetaWord");
+      range.setStart(node, idx);
+      range.setEnd(node, idx + "BetaWord".length);
+      const r = range.getBoundingClientRect();
+      return { left: r.left, right: r.right, midY: (r.top + r.bottom) / 2 };
+    });
+    const dragStart = await remotePointOnCanvas(betaRect.left + 2, betaRect.midY);
+    const dragEnd = await remotePointOnCanvas(betaRect.right - 2, betaRect.midY);
+    await viewerPage.mouse.move(dragStart.x, dragStart.y);
+    await viewerPage.mouse.down();
+    await viewerPage.mouse.move(dragEnd.x, dragEnd.y, { steps: 5 });
+    await viewerPage.mouse.up();
+    await viewerPage.waitForTimeout(100);
+    await viewerPage.keyboard.press(`${primaryMod}+c`);
+    await waitForClipboardText(viewerPage, "BetaWord", { trim: true });
+
+    // 7. Clicking remote page's in-page "Copy Token" button syncs automatically to local clipboard!
+    const btnPt = await remotePointOnCanvas(150, 345);
+    await viewerPage.mouse.click(btnPt.x, btnPt.y);
+    await waitForClipboardText(viewerPage, "TOKEN-BTN-778899");
+
+    // 8. Verify additive clipboard permissions granted both read & write AND did NOT clobber notifications or loopback-network (--local-ports)!
+    const permStates = await remotePage.evaluate(async (checkLoopback) => {
+      const clipRead = (await navigator.permissions.query({ name: "clipboard-read" })).state;
+      const clipWrite = (await navigator.permissions.query({ name: "clipboard-write" })).state;
+      const notif = (await navigator.permissions.query({ name: "notifications" })).state;
+      let loopback = null;
+      if (checkLoopback) {
+        try { loopback = (await navigator.permissions.query({ name: "loopback-network" })).state; } catch { loopback = null; }
+      }
+      return { clipRead, clipWrite, notif, loopback };
+    }, loopbackSupported);
+    assert.equal(permStates.clipRead, "granted", `expected clipboard-read granted: ${JSON.stringify(permStates)}`);
+    assert.equal(permStates.clipWrite, "granted", `expected clipboard-write granted: ${JSON.stringify(permStates)}`);
+    assert.equal(permStates.notif, "granted", `clipboard permission must NEVER revoke notifications: ${JSON.stringify(permStates)}`);
+    if (loopbackSupported && permStates.loopback !== null) {
+      assert.equal(permStates.loopback, "granted", `clipboard permission must NEVER revoke loopback-network (--local-ports): ${JSON.stringify(permStates)}`);
+    }
+
+    // 9. Pressing Copy on a password input must NOT overwrite local clipboard with stale remote clipboard!
+    await viewerPage.evaluate(() => navigator.clipboard.writeText("LOCAL-CLIP-UNTOUCHED"));
+    await remotePage.evaluate(() => {
+      const pw = document.getElementById("pw");
+      pw.focus();
+      pw.select();
+    });
+    await viewerPage.evaluate(() => document.getElementById("ime-proxy").focus());
+    await viewerPage.keyboard.press(`${primaryMod}+c`);
+    await viewerPage.waitForTimeout(250);
+    assert.equal(
+      await viewerPage.evaluate(() => navigator.clipboard.readText()),
+      "LOCAL-CLIP-UNTOUCHED",
+      "Copy on password input must NOT leak stale remote clipboard into local clipboard"
+    );
+
+    // 10. Real non-secure plain HTTP origin (window.isSecureContext === false): 2-way paste & selection copy!
+    await remoteCtx.route("http://plain-http.example/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: `<!doctype html><html><body style="margin:0;padding:0;background:#fff;">
+          <textarea id="http-ta" style="position:fixed;left:40px;top:40px;width:440px;height:120px;font:20px monospace;"></textarea>
+          <input id="http-in" type="text" value="PlainHttpSelection" style="position:fixed;left:40px;top:190px;width:360px;height:44px;font:20px monospace;">
+          <script>
+            window.__httpPasteEvent = null;
+            document.getElementById("http-ta").addEventListener("paste", (e) => {
+              window.__httpPasteEvent = e.clipboardData ? e.clipboardData.getData("text/plain") : null;
+            });
+          </script>
+        </body></html>`,
+      })
+    );
+    await remotePage.goto("http://plain-http.example/", { waitUntil: "domcontentloaded" });
+    assert.equal(await remotePage.evaluate(() => window.isSecureContext), false, "expected real non-secure HTTP context");
+    await remotePage.locator("#http-ta").focus();
+    await viewerPage.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", "HTTP Line 1\nTiếng Việt");
+      document.getElementById("ime-proxy").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await viewerPage.waitForTimeout(250);
+    assert.equal(await remotePage.evaluate(() => window.__httpPasteEvent), "HTTP Line 1\nTiếng Việt");
+    assert.equal(await remotePage.locator("#http-ta").inputValue(), "HTTP Line 1\nTiếng Việt");
+
+    // Non-secure HTTP selection copy -> local clipboard!
+    await remotePage.evaluate(() => {
+      const el = document.getElementById("http-in");
+      el.focus();
+      el.select();
+    });
+    await viewerPage.evaluate(() => document.getElementById("ime-proxy").focus());
+    await viewerPage.keyboard.press(`${primaryMod}+c`);
+    await waitForClipboardText(viewerPage, "PlainHttpSelection");
+
+    assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join(" | ")}`);
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join(" | ")}`);
+  } finally {
+    await browserCdp.detach().catch(() => {});
+    activeStream?.cleanup("test done");
+    await viewerCtx.close();
+    await remoteCtx.close();
+    await viewerBrowser.close();
+    await remoteBrowser.close();
     server.close();
   }
 });

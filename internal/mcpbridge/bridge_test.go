@@ -72,6 +72,13 @@ func TestFileSandboxUnsafeRootsAndDenylist(t *testing.T) {
 		"TLS/CERT.PEM",
 		"certs/client.p12",
 		"ssh/id_ed25519",
+		"ssh/id_ecdsa",
+		"ssh/id_dsa",
+		".ssh/config",
+		".aws/config",
+		".kube/config",
+		".docker/config.json",
+		".gnupg/secring.gpg",
 		".git/config",
 		"config/aws_credentials.json",
 	}

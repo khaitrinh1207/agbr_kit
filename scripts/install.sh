@@ -49,9 +49,11 @@ download_file() {
 sha256_file() {
   file="$1"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$file" | awk '{print $1}'
+    sha256sum "$file" | awk '{print $1}' | tr 'A-F' 'a-f'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$file" | awk '{print $1}'
+    shasum -a 256 "$file" | awk '{print $1}' | tr 'A-F' 'a-f'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$file" | awk '{print $NF}' | tr 'A-F' 'a-f'
   else
     echo ""
   fi
@@ -135,17 +137,23 @@ echo "Downloading ${ASSET} (${VERSION})..."
 download_file "${BASE_URL}/${ASSET}" "$BIN_TMP"
 download_file "${BASE_URL}/SHA256SUMS.txt" "$SUMS_TMP"
 
-EXPECTED_SHA="$(awk -v name="$ASSET" '$2 == name || $2 == "*"name {print $1; exit}' "$SUMS_TMP")"
-ACTUAL_SHA="$(sha256_file "$BIN_TMP")"
-if [ -n "$EXPECTED_SHA" ] && [ -n "$ACTUAL_SHA" ]; then
-  if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-    echo "error: SHA-256 checksum mismatch for ${ASSET}" >&2
-    echo "  expected: ${EXPECTED_SHA}" >&2
-    echo "  actual:   ${ACTUAL_SHA}" >&2
-    exit 1
-  fi
-  echo "Verified SHA-256: ${ACTUAL_SHA}"
+EXPECTED_SHA="$(tr -d '\r' < "$SUMS_TMP" | awk -v name="$ASSET" '$2 == name || $2 == "*"name || $2 == "./"name || $2 == "*./"name {print $1; exit}' | tr 'A-F' 'a-f')"
+if [ -z "$EXPECTED_SHA" ] || ! printf '%s\n' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "error: valid SHA-256 checksum for ${ASSET} not found in SHA256SUMS.txt; refusing unverified install" >&2
+  exit 1
 fi
+ACTUAL_SHA="$(sha256_file "$BIN_TMP")"
+if [ -z "$ACTUAL_SHA" ]; then
+  echo "error: no SHA-256 tool found (need sha256sum, shasum, or openssl); refusing unverified install" >&2
+  exit 1
+fi
+if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+  echo "error: SHA-256 checksum mismatch for ${ASSET}" >&2
+  echo "  expected: ${EXPECTED_SHA}" >&2
+  echo "  actual:   ${ACTUAL_SHA}" >&2
+  exit 1
+fi
+echo "Verified SHA-256: ${ACTUAL_SHA}"
 
 chmod 0755 "$BIN_TMP"
 

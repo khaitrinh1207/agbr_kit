@@ -6,6 +6,7 @@ package ui
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1006,3 +1007,75 @@ func TestServerPreferredPortAndFallbackEphemeral(t *testing.T) {
 		t.Fatal("OnPortFallback must not be called when preferred port binds directly")
 	}
 }
+
+func TestReusedNonceRedirectsWithValidCookieAndUpstream502JSON(t *testing.T) {
+	failTransport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return nil, errors.New("upstream ssh tunnel dropped")
+	})
+	srv, err := NewServer(ServerOptions{
+		Transport:    failTransport,
+		UpstreamHost: "agbr-gateway.internal",
+		Port:         0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	nonceURL := srv.URL()
+	firstResp, err := noRedirect.Get(nonceURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = firstResp.Body.Close()
+	if firstResp.StatusCode != http.StatusFound || len(firstResp.Cookies()) != 1 {
+		t.Fatalf("expected initial 302 with cookie, got %d", firstResp.StatusCode)
+	}
+	cookie := firstResp.Cookies()[0]
+
+	// Reusing the SAME ?nonce= WITH a valid agbr_ui cookie redirects cleanly to / instead of 401.
+	reqWithCookie, _ := http.NewRequest(http.MethodGet, nonceURL, nil)
+	reqWithCookie.AddCookie(cookie)
+	reuseWithCookie, err := noRedirect.Do(reqWithCookie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reuseWithCookie.Body.Close()
+	if reuseWithCookie.StatusCode != http.StatusFound || reuseWithCookie.Header.Get("Location") != "/" {
+		t.Fatalf("expected 302 -> / when reusing nonce with valid cookie, got %d Location=%q", reuseWithCookie.StatusCode, reuseWithCookie.Header.Get("Location"))
+	}
+
+	// Reusing WITHOUT cookie still fails with 401.
+	reuseNoCookie, err := noRedirect.Get(nonceURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reuseNoCookie.Body.Close()
+	if reuseNoCookie.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when reusing nonce without cookie, got %d", reuseNoCookie.StatusCode)
+	}
+
+	// Upstream tunnel error produces clean 502 JSON with Cache-Control: no-store.
+	apiReq, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/live/sessions", nil)
+	apiReq.AddCookie(cookie)
+	apiReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	apiResp, err := noRedirect.Do(apiReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(apiResp.Body)
+	_ = apiResp.Body.Close()
+	if apiResp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "upstream_unreachable") {
+		t.Fatalf("expected 502 upstream_unreachable JSON, got %d body=%s", apiResp.StatusCode, string(body))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

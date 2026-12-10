@@ -482,6 +482,16 @@ export function createCodeModeServer({
           dispatchRpc: (method, rpcArgs) => cmSession.dispatch(method, rpcArgs, execCtx),
         });
 
+        if (combinedSignal.aborted) {
+          throw combinedSignal.reason instanceof StructuredError
+            ? combinedSignal.reason
+            : new StructuredError({
+                layer: LAYERS.PLAYWRIGHT_MCP,
+                code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+                message: "Code execution aborted",
+                httpStatus: 499,
+              });
+        }
         await cmSession.flushDownloads();
         const newDownloads = cmSession.endCallDownloads(callDownloads);
         const pageMeta = await cmSession.currentPageSummary();

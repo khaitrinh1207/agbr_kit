@@ -248,6 +248,16 @@ func NewServer(opts ServerOptions) (*Server, error) {
 			}
 			return srv.inspectSessionsResponse(resp)
 		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":   "upstream_unreachable",
+				"message": fmt.Sprintf("Live View upstream tunnel error: %v", err),
+			})
+		},
 	}
 
 	return srv, nil
@@ -622,6 +632,13 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 
 	if nonceParam := r.URL.Query().Get("nonce"); nonceParam != "" {
 		if !s.consumeNonce(nonceParam) {
+			// If this browser already holds a valid session cookie, cleanly strip the stale ?nonce=
+			// via redirect instead of breaking an authenticated tab with 401.
+			if s.hasValidCookie(r) {
+				s.touchActivity()
+				http.Redirect(w, r, "/", http.StatusFound)
+				return
+			}
 			http.Error(w, "Invalid, expired, or already-used UI nonce. Re-run `agbr ui`.", http.StatusUnauthorized)
 			return
 		}

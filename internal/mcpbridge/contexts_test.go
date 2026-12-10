@@ -907,6 +907,12 @@ func TestBridgeNamedContext404ResetsTouchedState(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/live/takeover-wait/") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"layer":"playwright-mcp","code":"session_not_found","message":"expired"}`))
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		var msg map[string]any
 		_ = json.Unmarshal(raw, &msg)
@@ -981,6 +987,39 @@ func TestBridgeNamedContext404ResetsTouchedState(t *testing.T) {
 	recLine, _ := rd.ReadString('\n')
 	if !strings.Contains(recLine, "esid-3") {
 		t.Fatalf("expected fresh esid-3 after 404 reset, got %s", recLine)
+	}
+
+	// Default slot TTL expiry (404 session_not_found) must ALSO reset and lazily re-provision cleanly!
+	expireW1.Store(true)
+	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"browser_execute","arguments":{"code":"default-hit-404"}}}`+"\n")
+	defErrLine, _ := rd.ReadString('\n')
+	if !strings.Contains(defErrLine, string(protocol.CodeSessionNotFound)) {
+		t.Fatalf("expected session_not_found on default slot 404, got %s", defErrLine)
+	}
+	defSlot := b.defaultSlot()
+	if defSlot == nil || defSlot.getSessionID() != "" || defSlot.isBrowserTouched() {
+		t.Fatalf("expected default slot 404 session_not_found to clear sessionID and browserTouched; sid=%q touched=%v", defSlot.getSessionID(), defSlot.isBrowserTouched())
+	}
+
+	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"browser_execute","arguments":{"code":"default-recover"}}}`+"\n")
+	defRecLine, _ := rd.ReadString('\n')
+	if !strings.Contains(defRecLine, "esid-4") {
+		t.Fatalf("expected default slot to lazily re-provision esid-4 after TTL 404, got %s", defRecLine)
+	}
+
+	// browser_wait_for_release hitting 404 session_not_found on default slot must ALSO reset and re-provision!
+	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"browser_wait_for_release","arguments":{"timeoutMs":1000}}}`+"\n")
+	waitErrLine, _ := rd.ReadString('\n')
+	if !strings.Contains(waitErrLine, string(protocol.CodeSessionNotFound)) {
+		t.Fatalf("expected session_not_found on default slot wait_for_release 404, got %s", waitErrLine)
+	}
+	if defSlot.getSessionID() != "" || defSlot.isBrowserTouched() {
+		t.Fatalf("expected default slot wait_for_release 404 to clear sessionID and browserTouched; sid=%q touched=%v", defSlot.getSessionID(), defSlot.isBrowserTouched())
+	}
+	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"browser_execute","arguments":{"code":"default-recover-2"}}}`+"\n")
+	defRecLine2, _ := rd.ReadString('\n')
+	if !strings.Contains(defRecLine2, "esid-5") {
+		t.Fatalf("expected default slot to lazily re-provision esid-5 after wait_for_release 404, got %s", defRecLine2)
 	}
 
 	_ = pw.Close()

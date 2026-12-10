@@ -76,7 +76,7 @@ install_compose_cli_plugin() {
   fi
 
   # Fallback for Amazon Linux 2/2023 repos without docker-compose-plugin package.
-  local arch compose_ver url dest
+  local arch compose_ver base_url bin_name dest tmp_dir tmp_bin tmp_sha expected_sha actual_sha stage_dest
   arch="$(uname -m)"
   case "$arch" in
     x86_64|amd64) arch="x86_64" ;;
@@ -87,11 +87,41 @@ install_compose_cli_plugin() {
       ;;
   esac
   compose_ver="${DOCKER_COMPOSE_VERSION:-v2.35.1}"
-  url="https://github.com/docker/compose/releases/download/${compose_ver}/docker-compose-linux-${arch}"
+  bin_name="docker-compose-linux-${arch}"
+  base_url="https://github.com/docker/compose/releases/download/${compose_ver}"
   dest="/usr/local/lib/docker/cli-plugins/docker-compose"
+  tmp_dir="$(mktemp -d)"
+  tmp_bin="${tmp_dir}/${bin_name}"
+  tmp_sha="${tmp_dir}/${bin_name}.sha256"
+  if ! curl -fsSL "${base_url}/${bin_name}" -o "$tmp_bin" || ! curl -fsSL "${base_url}/${bin_name}.sha256" -o "$tmp_sha"; then
+    rm -rf "$tmp_dir"
+    echo "[install-vps] Failed downloading Docker Compose binary or SHA-256 checksum" >&2
+    return 1
+  fi
+  expected_sha="$(awk '{print $1; exit}' "$tmp_sha" | tr 'A-F' 'a-f' | tr -d '\r')"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "$tmp_bin" | awk '{print $1}' | tr 'A-F' 'a-f' | tr -d '\r')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_sha="$(shasum -a 256 "$tmp_bin" | awk '{print $1}' | tr 'A-F' 'a-f' | tr -d '\r')"
+  elif command -v openssl >/dev/null 2>&1; then
+    actual_sha="$(openssl dgst -sha256 "$tmp_bin" | awk '{print $NF}' | tr 'A-F' 'a-f' | tr -d '\r')"
+  else
+    actual_sha=""
+  fi
+  if [ -z "$expected_sha" ] || ! printf '%s\n' "$expected_sha" | grep -Eq '^[0-9a-f]{64}$' || [ -z "$actual_sha" ] || [ "$expected_sha" != "$actual_sha" ]; then
+    rm -rf "$tmp_dir"
+    echo "[install-vps] SHA-256 verification failed for ${bin_name} (expected=${expected_sha:-missing}, actual=${actual_sha:-missing})" >&2
+    return 1
+  fi
   $SUDO mkdir -p /usr/local/lib/docker/cli-plugins
-  $SUDO curl -fsSL "$url" -o "$dest"
-  $SUDO chmod 0755 "$dest"
+  stage_dest="${dest}.tmp.$$"
+  if ! $SUDO cp "$tmp_bin" "$stage_dest" || ! $SUDO chmod 0755 "$stage_dest" || ! $SUDO mv -f "$stage_dest" "$dest"; then
+    rm -rf "$tmp_dir"
+    $SUDO rm -f "$stage_dest" 2>/dev/null || true
+    echo "[install-vps] Failed installing Docker Compose plugin to ${dest}" >&2
+    return 1
+  fi
+  rm -rf "$tmp_dir"
 }
 
 ensure_tar() {

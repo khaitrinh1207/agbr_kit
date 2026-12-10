@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ERROR_CODES } from "./errors.mjs";
+import { maskSensitivePostData, maskSensitiveUrl } from "./utils.mjs";
 import {
   CODEC_JPEG,
   CODEC_WEBP,
@@ -49,6 +50,11 @@ const TELEMETRY_INTERVAL_MS = 1_500;
 const DOM_STORAGE_TIMEOUT_MS = 2_000;
 const MAX_RESPONSE_BODY_BYTES = 128 * 1024;
 const MAX_NET_CACHE = 200;
+const MAX_CLIPBOARD_BYTES = 1024 * 1024;
+const CLIPBOARD_TIMEOUT_MS = 1_500;
+const POST_CLICK_CLIPBOARD_SYNC_DELAY_MS = 180;
+const grantedClipboardOrigins = new WeakMap();
+const cachedBrowserContextIds = new WeakMap();
 
 const SENSITIVE_KEY_RE = /(?:token|secret|auth|jwt|session|sid|key|pass|cred|csrf|xsrf)/i;
 const SENSITIVE_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)$/i;
@@ -185,6 +191,11 @@ export function attachSessionStream({
   let windowGuardTimer = null;
   let initialFrameTimer = null;
   let telemetryTimer = null;
+  let clipboardSyncTimer = null;
+  let clipboardSyncSeq = 0;
+  let lastRemoteClipboardText = "";
+  let clipboardSeeded = false;
+  let lastCdpInputPromise = Promise.resolve();
   let initialScreenshotPending = false;
   let consecutiveSmallFrames = 0;
   let lastQualityAdjustAt = 0;
@@ -235,7 +246,7 @@ export function attachSessionStream({
 
   function sendCdp(method, params = {}, clientReplyId = null) {
     if (disposed || !cdpSession) return Promise.resolve(null);
-    return cdpSession
+    const p = cdpSession
       .send(method, params)
       .then((result) => {
         if (!disposed && clientReplyId !== null && clientReplyId !== undefined) {
@@ -259,6 +270,10 @@ export function attachSessionStream({
         }
         return null;
       });
+    if (method.startsWith("Input.")) {
+      lastCdpInputPromise = p.then(() => {}, () => {});
+    }
+    return p;
   }
 
   // 1-LATEST-ACK pacing: send at most ONE screencastFrameAck for the most recent held frame.
@@ -267,6 +282,14 @@ export function attachSessionStream({
     const sid = pendingChromiumAckId;
     pendingChromiumAckId = null;
     void sendCdp("Page.screencastFrameAck", { sessionId: sid });
+  }
+
+  function cancelPostClickClipboardSync() {
+    clipboardSyncSeq += 1;
+    if (clipboardSyncTimer) {
+      clearTimeout(clipboardSyncTimer);
+      clipboardSyncTimer = null;
+    }
   }
 
   function clearTimers() {
@@ -282,6 +305,7 @@ export function attachSessionStream({
       clearTimeout(initialFrameTimer);
       initialFrameTimer = null;
     }
+    cancelPostClickClipboardSync();
   }
 
   function stopTelemetryTimer() {
@@ -1158,20 +1182,22 @@ export function attachSessionStream({
     add("Runtime.exceptionThrown", (p) => forwardLog("Runtime.exceptionThrown", p));
     add("Log.entryAdded", (p) => forwardLog("Log.entryAdded", p));
 
-    // 6-9. Network events
+    // 6-9. Network events (redact sensitive query tokens, URL credentials, headers, and POST secrets)
     add("Network.requestWillBeSent", (params) => {
       if (disposed || !cfg.enableNetwork || !params?.requestId) return;
       const reqId = String(params.requestId);
       const reqObj = params.request || {};
       const url = String(reqObj.url || "");
       if (url.startsWith("data:") || url.startsWith("blob:")) return;
+      const maskedUrl = maskSensitiveUrl(url).slice(0, 512);
+      const rawPostData = typeof reqObj.postData === "string" ? reqObj.postData.slice(0, 4096) : "";
       inflightRequests.set(reqId, {
         method: String(reqObj.method || "GET").slice(0, 12),
-        url: url.slice(0, 512),
+        url: maskedUrl,
         resourceType: String(params.type || "Other").slice(0, 24),
         reqHeaders: maskSensitiveHeaders(reqObj.headers),
         hasPostData: Boolean(reqObj.hasPostData || reqObj.postData),
-        postData: typeof reqObj.postData === "string" ? reqObj.postData.slice(0, 4096) : "",
+        postData: rawPostData ? maskSensitivePostData(rawPostData).slice(0, 4096) : "",
         startedAt: Date.now(),
       });
       if (inflightRequests.size > MAX_NET_CACHE) {
@@ -1195,7 +1221,7 @@ export function attachSessionStream({
         type: "net",
         reqId,
         method: prev?.method || "GET",
-        url: finalUrl.slice(0, 512),
+        url: maskSensitiveUrl(finalUrl).slice(0, 512),
         status,
         statusText: String(resp.statusText || "").slice(0, 48),
         resourceType: String(params.type || prev?.resourceType || "Other").slice(0, 24),
@@ -1237,7 +1263,7 @@ export function attachSessionStream({
         type: "net",
         reqId,
         method: prev.method || "GET",
-        url: String(prev.url).slice(0, 512),
+        url: maskSensitiveUrl(String(prev.url)).slice(0, 512),
         status: 0,
         statusText: "",
         resourceType: String(params.type || prev.resourceType || "Other").slice(0, 24),
@@ -1313,6 +1339,7 @@ export function attachSessionStream({
       pages: describePages(),
       viewport: vp || { width: 1280, height: 800 },
       viewerId,
+      capabilities: { ping: true, clipboard: true },
     });
     if (started) {
       enableRequiredDomains();
@@ -1390,6 +1417,397 @@ export function attachSessionStream({
   const PRE_CLICK_FLUSH_MS = 60;
   let cdpDispatchChain = null;
 
+  async function resolveBrowserContextId() {
+    if (!context || !cdpSession) return "";
+    const cached = cachedBrowserContextIds.get(context);
+    if (typeof cached === "string") return cached;
+    try {
+      const info = await withTimeout(cdpSession.send("Target.getTargetInfo"), CLIPBOARD_TIMEOUT_MS, null);
+      const ctxId = typeof info?.targetInfo?.browserContextId === "string" ? info.targetInfo.browserContextId : "";
+      if (ctxId) {
+        cachedBrowserContextIds.set(context, ctxId);
+      }
+      return ctxId;
+    } catch {
+      return "";
+    }
+  }
+
+  async function ensureClipboardPermissions(origin) {
+    if (!origin || !context || !cdpSession) return false;
+    let origins = grantedClipboardOrigins.get(context);
+    if (!origins) {
+      origins = new Set();
+      grantedClipboardOrigins.set(context, origins);
+    }
+    if (origins.has(origin)) return true;
+    try {
+      // Use additive CDP Browser.setPermission (never Browser.grantPermissions / context.grantPermissions,
+      // which rejects all other origin permissions including loopback-network for --local-ports).
+      // Grant both sanitized (allowWithoutSanitization: false, checked by navigator.clipboard.writeText)
+      // and unsanitized clipboard-write alongside clipboard-read.
+      const browserContextId = await resolveBrowserContextId();
+      const base = browserContextId ? { origin, browserContextId } : { origin };
+      await withTimeout(
+        Promise.all([
+          cdpSession.send("Browser.setPermission", {
+            permission: { name: "clipboard-read", allowWithoutSanitization: true },
+            setting: "granted",
+            ...base,
+          }),
+          cdpSession.send("Browser.setPermission", {
+            permission: { name: "clipboard-write", allowWithoutSanitization: false },
+            setting: "granted",
+            ...base,
+          }),
+          cdpSession.send("Browser.setPermission", {
+            permission: { name: "clipboard-write", allowWithoutSanitization: true },
+            setting: "granted",
+            ...base,
+          }),
+        ]),
+        CLIPBOARD_TIMEOUT_MS,
+        null
+      );
+      origins.add(origin);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function readRemoteSelection(page) {
+    if (!page || typeof page.evaluate !== "function") return { text: "", isPassword: false };
+    try {
+      const res = await withTimeout(
+        page.evaluate(() => {
+          let win = window;
+          let doc = document;
+          let el = doc.activeElement;
+          while (el) {
+            if (el.shadowRoot && el.shadowRoot.activeElement) {
+              el = el.shadowRoot.activeElement;
+              continue;
+            }
+            if (el.tagName === "IFRAME") {
+              try {
+                if (el.contentWindow && el.contentDocument) {
+                  win = el.contentWindow;
+                  doc = el.contentDocument;
+                  el = doc.activeElement;
+                  continue;
+                }
+              } catch {
+                break;
+              }
+            }
+            break;
+          }
+          if (el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT")) {
+            const type = String(el.type || "").toLowerCase();
+            if (type === "password") return { text: "", isPassword: true };
+            if (typeof el.selectionStart === "number" && typeof el.selectionEnd === "number" && el.selectionEnd > el.selectionStart) {
+              return { text: String(el.value || "").slice(el.selectionStart, el.selectionEnd), isPassword: false };
+            }
+          }
+          const sel = win.getSelection?.();
+          return { text: sel ? String(sel.toString() || "") : "", isPassword: false };
+        }),
+        800,
+        { text: "", isPassword: false }
+      );
+      if (typeof res === "string") return { text: res, isPassword: false };
+      return {
+        text: typeof res?.text === "string" ? res.text : "",
+        isPassword: Boolean(res?.isPassword),
+      };
+    } catch {
+      return { text: "", isPassword: false };
+    }
+  }
+
+  async function readRemoteClipboard(page, origin) {
+    if (!origin || !page || typeof page.evaluate !== "function") return null;
+    await ensureClipboardPermissions(origin);
+    try {
+      const val = await withTimeout(
+        page.evaluate(async () => {
+          if (!window.isSecureContext || !navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+            return null;
+          }
+          return await navigator.clipboard.readText();
+        }),
+        CLIPBOARD_TIMEOUT_MS,
+        null
+      );
+      return typeof val === "string" ? val : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function writeRemoteClipboard(page, origin, text) {
+    if (!origin || !page || typeof page.evaluate !== "function") return false;
+    await ensureClipboardPermissions(origin);
+    try {
+      const ok = await withTimeout(
+        page.evaluate(async (value) => {
+          if (!window.isSecureContext || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+            return false;
+          }
+          await navigator.clipboard.writeText(value);
+          return true;
+        }, text),
+        CLIPBOARD_TIMEOUT_MS,
+        false
+      );
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+
+  function schedulePostClickClipboardSync() {
+    cancelPostClickClipboardSync();
+    if (disposed || suspended || !isTakeoverHeld(viewerId)) return;
+    const targetPage = activePage;
+    const pageUrl = typeof targetPage?.url === "function" ? targetPage.url() : "";
+    const origin = parseHttpOrigin(pageUrl);
+    if (!origin || typeof targetPage?.evaluate !== "function") return;
+    const seq = clipboardSyncSeq;
+    clipboardSyncTimer = setTimeout(() => {
+      clipboardSyncTimer = null;
+      if (seq !== clipboardSyncSeq || disposed || suspended || activePage !== targetPage || !isTakeoverHeld(viewerId) || clientWs.closed) return;
+      void readRemoteClipboard(targetPage, origin).then((clipText) => {
+        if (seq !== clipboardSyncSeq || disposed || suspended || activePage !== targetPage || !isTakeoverHeld(viewerId) || clientWs.closed) return;
+        if (typeof clipText === "string" && clipText.length > 0 && clipText !== lastRemoteClipboardText) {
+          lastRemoteClipboardText = clipText;
+          clipboardSeeded = true;
+          clientWs.sendJson({ type: "clipboardSync", text: clipText });
+        }
+      });
+    }, POST_CLICK_CLIPBOARD_SYNC_DELAY_MS);
+    clipboardSyncTimer.unref?.();
+  }
+
+  function handleClipboardPaste(msg) {
+    const replyId = msg.id ?? null;
+    if (!isTakeoverHeld(viewerId)) {
+      if (replyId !== null) {
+        clientWs.sendJson({
+          type: "clipboardResult",
+          id: replyId,
+          op: "paste",
+          ok: false,
+          error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before pasting" },
+        });
+      }
+      return;
+    }
+    const text = typeof msg.text === "string" ? msg.text : "";
+    if (!text) {
+      if (replyId !== null) {
+        clientWs.sendJson({ type: "clipboardResult", id: replyId, op: "paste", ok: true, error: null });
+      }
+      return;
+    }
+    if (Buffer.byteLength(text, "utf8") > MAX_CLIPBOARD_BYTES) {
+      if (replyId !== null) {
+        clientWs.sendJson({
+          type: "clipboardResult",
+          id: replyId,
+          op: "paste",
+          ok: false,
+          error: { message: "Clipboard payload exceeds 1 MiB limit" },
+        });
+      }
+      return;
+    }
+    inputWakePending = true;
+    notifyInputActivityThrottled();
+    cancelPostClickClipboardSync();
+    enqueueCdpDispatch(async () => {
+      if (disposed || clientWs.closed) return;
+      if (!isTakeoverHeld(viewerId)) {
+        if (replyId !== null) {
+          clientWs.sendJson({
+            type: "clipboardResult",
+            id: replyId,
+            op: "paste",
+            ok: false,
+            error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before pasting" },
+          });
+        }
+        return;
+      }
+      await lastCdpInputPromise;
+      cancelPostClickClipboardSync();
+      if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
+      const targetPage = activePage;
+      getTakeoverJournal?.()?.noteInputActivity(targetPage, { method: "Input.insertText" });
+      const pageUrl = typeof targetPage?.url === "function" ? targetPage.url() : "";
+      const origin = parseHttpOrigin(pageUrl);
+      const wroteClip = await writeRemoteClipboard(targetPage, origin, text);
+      if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
+      if (wroteClip) {
+        lastRemoteClipboardText = text;
+        clipboardSeeded = true;
+        await sendCdp("Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          key: "v",
+          code: "KeyV",
+          windowsVirtualKeyCode: 86,
+          modifiers: 2,
+          commands: ["Paste"],
+        });
+        await sendCdp("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "v",
+          code: "KeyV",
+          windowsVirtualKeyCode: 86,
+          modifiers: 2,
+        });
+      } else {
+        let handled = false;
+        if (targetPage && typeof targetPage.evaluate === "function") {
+          try {
+            handled = Boolean(
+              await withTimeout(
+                targetPage.evaluate((value) => {
+                  let doc = document;
+                  let el = doc.activeElement;
+                  while (el) {
+                    if (el.shadowRoot && el.shadowRoot.activeElement) {
+                      el = el.shadowRoot.activeElement;
+                      continue;
+                    }
+                    if (el.tagName === "IFRAME") {
+                      try {
+                        if (el.contentDocument && el.contentDocument.activeElement) {
+                          doc = el.contentDocument;
+                          el = doc.activeElement;
+                          continue;
+                        }
+                      } catch {
+                        break;
+                      }
+                    }
+                    break;
+                  }
+                  const target = el || doc.body || doc.documentElement;
+                  if (!target || typeof ClipboardEvent !== "function" || typeof DataTransfer !== "function") {
+                    return false;
+                  }
+                  const dt = new DataTransfer();
+                  dt.setData("text/plain", value);
+                  const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
+                  return !target.dispatchEvent(ev);
+                }, text),
+                800,
+                false
+              )
+            );
+          } catch {
+            handled = false;
+          }
+        }
+        if (!handled && !disposed && isTakeoverHeld(viewerId)) {
+          await sendCdp("Input.insertText", { text });
+        }
+      }
+      if (!disposed && !clientWs.closed && replyId !== null) {
+        clientWs.sendJson({ type: "clipboardResult", id: replyId, op: "paste", ok: true, error: null });
+      }
+    });
+  }
+
+  function handleClipboardCopy(msg) {
+    const replyId = msg.id ?? null;
+    const cut = Boolean(msg.cut);
+    if (!isTakeoverHeld(viewerId)) {
+      clientWs.sendJson({
+        type: "clipboardData",
+        id: replyId,
+        op: cut ? "cut" : "copy",
+        text: "",
+        error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before copying" },
+      });
+      return;
+    }
+    inputWakePending = true;
+    notifyInputActivityThrottled();
+    cancelPostClickClipboardSync();
+    enqueueCdpDispatch(async () => {
+      if (disposed || clientWs.closed) return;
+      if (!isTakeoverHeld(viewerId)) {
+        clientWs.sendJson({
+          type: "clipboardData",
+          id: replyId,
+          op: cut ? "cut" : "copy",
+          text: "",
+          error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before copying" },
+        });
+        return;
+      }
+      await lastCdpInputPromise;
+      cancelPostClickClipboardSync();
+      if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
+      const targetPage = activePage;
+      const selInfo = await readRemoteSelection(targetPage);
+      if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
+      const pageUrl = typeof targetPage?.url === "function" ? targetPage.url() : "";
+      const origin = parseHttpOrigin(pageUrl);
+      const beforeClip = origin ? await readRemoteClipboard(targetPage, origin) : null;
+      if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
+      const key = cut ? "x" : "c";
+      const code = cut ? "KeyX" : "KeyC";
+      const vk = cut ? 88 : 67;
+      await sendCdp("Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+        modifiers: 2,
+        commands: [cut ? "Cut" : "Copy"],
+      });
+      await sendCdp("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+        modifiers: 2,
+      });
+      if (cut) {
+        getTakeoverJournal?.()?.noteInputActivity(targetPage, {
+          method: "Input.dispatchKeyEvent",
+          key: "x",
+          modifiers: 2,
+        });
+      }
+      const afterClip = origin ? await readRemoteClipboard(targetPage, origin) : null;
+      const clipChanged = typeof afterClip === "string" && afterClip !== beforeClip;
+      let text = "";
+      if (clipChanged) {
+        text = afterClip;
+      } else if (!selInfo.isPassword && selInfo.text.length > 0) {
+        text = selInfo.text;
+      }
+      if (text) {
+        lastRemoteClipboardText = text;
+        clipboardSeeded = true;
+      }
+      if (!disposed && !clientWs.closed) {
+        clientWs.sendJson({
+          type: "clipboardData",
+          id: replyId,
+          op: cut ? "cut" : "copy",
+          text,
+          error: null,
+        });
+      }
+    });
+  }
+
   function enqueueCdpDispatch(fn) {
     if (!cdpDispatchChain) {
       const res = fn();
@@ -1428,6 +1846,18 @@ export function attachSessionStream({
 
     if (msg.type === "ack") {
       handleClientAck(msg.seq);
+      return;
+    }
+    if (msg.type === "ping") {
+      clientWs.sendJson({ type: "pong", ts: msg.ts ?? Date.now() });
+      return;
+    }
+    if (msg.type === "clipboardPaste") {
+      handleClipboardPaste(msg);
+      return;
+    }
+    if (msg.type === "clipboardCopy") {
+      handleClipboardCopy(msg);
       return;
     }
     if (msg.type === "selectPage") {
@@ -1574,8 +2004,16 @@ export function attachSessionStream({
         msg.method === "Input.dispatchMouseEvent" &&
         params.type === "mousePressed" &&
         (params.button === "left" || !params.button);
+      const isLeftRelease =
+        msg.method === "Input.dispatchMouseEvent" &&
+        params.type === "mouseReleased" &&
+        (params.button === "left" || !params.button);
       const isKeyDown =
         msg.method === "Input.dispatchKeyEvent" && (params.type === "keyDown" || params.type === "rawKeyDown");
+      const isActivateKeyUp =
+        msg.method === "Input.dispatchKeyEvent" &&
+        params.type === "keyUp" &&
+        (params.key === "Enter" || params.key === " ");
       const isToolbarNav =
         msg.method === "Page.navigate" ||
         msg.method === "Page.reload" ||
@@ -1600,39 +2038,61 @@ export function attachSessionStream({
           rejectQueuedTakeover();
           return;
         }
-        const journal = !isReadOnly ? getTakeoverJournal?.() : null;
-        if (
-          journal &&
-          isFocusChangingInput &&
-          journal.activeInputDirty &&
-          typeof journal.flushActiveInputBounded === "function"
-        ) {
-          return journal.flushActiveInputBounded(activePage, PRE_CLICK_FLUSH_MS).then(() => {
-            if (disposed) return;
-            if (!isReadOnly && !isTakeoverHeld(viewerId)) {
-              rejectQueuedTakeover();
-              return;
-            }
+        const dispatchNow = () => {
+          const journal = !isReadOnly ? getTakeoverJournal?.() : null;
+          if (journal) {
             if (isLeftPress) {
               journal.recordClickAt(activePage, params.x, params.y);
-            } else if (isKeyDown) {
+            } else if (msg.method === "Input.insertText" || isKeyDown) {
               journal.noteInputActivity(activePage, { method: msg.method, key: params.key, modifiers: params.modifiers });
             } else if (isToolbarNav) {
               journal.recordToolbarNavigation(msg.method, params.url || "");
             }
-            void sendCdp(msg.method, params, msg.id ?? null);
-          });
-        }
-        if (journal) {
-          if (isLeftPress) {
-            journal.recordClickAt(activePage, params.x, params.y);
-          } else if (msg.method === "Input.insertText" || isKeyDown) {
-            journal.noteInputActivity(activePage, { method: msg.method, key: params.key, modifiers: params.modifiers });
-          } else if (isToolbarNav) {
-            journal.recordToolbarNavigation(msg.method, params.url || "");
           }
+          void sendCdp(msg.method, params, msg.id ?? null);
+          if (isLeftRelease || isActivateKeyUp) {
+            schedulePostClickClipboardSync();
+          }
+        };
+        const journal = !isReadOnly ? getTakeoverJournal?.() : null;
+        const needsSeed = Boolean(isLeftPress && !clipboardSeeded && activePage);
+        const needsFlush = Boolean(
+          journal &&
+          isFocusChangingInput &&
+          journal.activeInputDirty &&
+          typeof journal.flushActiveInputBounded === "function"
+        );
+        if (!needsSeed && !needsFlush) {
+          dispatchNow();
+          return;
         }
-        void sendCdp(msg.method, params, msg.id ?? null);
+        return (async () => {
+          // Seed clipboard baseline strictly BEFORE the very first left-click dispatches so an immediate
+          // click on an in-page "Copy" button never races with the baseline read.
+          if (needsSeed) {
+            clipboardSeeded = true;
+            const pageUrl = typeof activePage?.url === "function" ? activePage.url() : "";
+            const origin = parseHttpOrigin(pageUrl);
+            if (origin) {
+              const val = await readRemoteClipboard(activePage, origin);
+              if (typeof val === "string" && !lastRemoteClipboardText) {
+                lastRemoteClipboardText = val;
+              }
+            }
+            if (disposed || !isTakeoverHeld(viewerId)) {
+              if (!disposed) rejectQueuedTakeover();
+              return;
+            }
+          }
+          if (needsFlush) {
+            await journal.flushActiveInputBounded(activePage, PRE_CLICK_FLUSH_MS);
+            if (disposed || (!isReadOnly && !isTakeoverHeld(viewerId))) {
+              if (!disposed) rejectQueuedTakeover();
+              return;
+            }
+          }
+          dispatchNow();
+        })();
       });
     }
   });

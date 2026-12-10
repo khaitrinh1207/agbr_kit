@@ -1291,3 +1291,153 @@ test("CodeModeSession parseTabIndex rejects non-numeric/empty/bool values and re
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("CodeModeSession masks sensitive URL query tokens in browser.network() and aborts in-flight click/goto cleanly on signal", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { CodeModeSession } = await import("../src/codemode/sdk.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-cm-redact-abort-"));
+  const files = new FileStagingStore({ baseDir: tmpDir, readFreeMiB: () => 4096 });
+  files.initSessionDir("s-ra");
+
+  let clickExecuted = false;
+  let windowStopCalled = false;
+  const fakePage = Object.assign(new EventEmitter(), {
+    url: () => "https://app.example/",
+    title: async () => "App",
+    isClosed: () => false,
+    setViewportSize: async () => {},
+    evaluate: async (fn) => {
+      if (String(fn).includes("window.stop")) windowStopCalled = true;
+      return null;
+    },
+    goto: () => new Promise(() => {}), // hangs forever until aborted
+    locator: () => ({
+      waitFor: async ({ timeout }) => {
+        await new Promise((r) => setTimeout(r, timeout));
+        const err = new Error(`locator.waitFor: Timeout ${timeout}ms exceeded.`);
+        err.name = "TimeoutError";
+        throw err;
+      },
+      click: async () => {
+        clickExecuted = true;
+      },
+    }),
+  });
+  const fakeCtx = Object.assign(new EventEmitter(), {
+    pages: () => [fakePage],
+  });
+  const session = {
+    id: "s-ra",
+    closed: false,
+    takeover: { active: false },
+    lastAction: null,
+    activeStream: null,
+    timezoneId: "",
+    locale: "",
+    context: fakeCtx,
+    abortController: new AbortController(),
+    takeoverAbort: new AbortController(),
+  };
+
+  try {
+    const cm = new CodeModeSession({ session, ensureContext: async () => fakeCtx, files });
+    await cm.ensurePage();
+
+    // 1. browser.network() MUST mask sensitive query params on both response & requestfailed!
+    fakePage.emit("response", {
+      url: () => "https://api.example/auth?token=SUPER_SECRET_TOK&api_key=K123&page=2",
+      status: () => 200,
+      ok: () => true,
+      request: () => ({ method: () => "GET" }),
+    });
+    fakePage.emit("requestfailed", {
+      url: () => "https://api.example/fail?access_token=FAIL_SECRET&ok=1",
+      method: () => "POST",
+      failure: () => ({ errorText: "net::ERR_ABORTED" }),
+    });
+    const logs = await cm.dispatch("network", [{}], { signal: new AbortController().signal });
+    assert.equal(logs.length, 2);
+    assert.ok(!logs[0].url.includes("SUPER_SECRET_TOK"), `response token leaked: ${logs[0].url}`);
+    assert.ok(!logs[0].url.includes("K123"), `response api_key leaked: ${logs[0].url}`);
+    assert.match(logs[0].url, /page=2/);
+    assert.ok(!logs[1].url.includes("FAIL_SECRET"), `requestfailed token leaked: ${logs[1].url}`);
+    assert.match(logs[1].url, /ok=1/);
+
+    // 2. Aborting signal during click() aborts immediately AND never invokes loc.click()!
+    const clickAc = new AbortController();
+    const t0 = performance.now();
+    const clickPromise = cm.dispatch("click", ["#missing-btn", { timeout: 10_000 }], { signal: clickAc.signal });
+    setTimeout(() => clickAc.abort(new Error("Takeover interrupted")), 80);
+    await assert.rejects(() => clickPromise);
+    const clickElapsed = performance.now() - t0;
+    assert.ok(clickElapsed < 1000, `aborted click took ${clickElapsed}ms`);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(clickExecuted, false, "aborted click must NEVER execute late after abort");
+
+    // 3. Aborting signal during hung goto() rejects immediately and invokes window.stop()!
+    const gotoAc = new AbortController();
+    const t1 = performance.now();
+    const gotoPromise = cm.dispatch("goto", ["https://slow.example/"], { signal: gotoAc.signal });
+    setTimeout(() => gotoAc.abort(new Error("Takeover interrupted")), 50);
+    await assert.rejects(() => gotoPromise);
+    assert.ok(performance.now() - t1 < 500, "aborted goto must reject immediately");
+    assert.equal(windowStopCalled, true, "aborted goto must attempt window.stop()");
+
+    // 4. waitFor() MUST always reject with TimeoutError on timeout (never false-succeed on deadline jitter)!
+    let jitterCount = 0;
+    fakePage.locator = () => ({
+      waitFor: async ({ timeout }) => {
+        jitterCount += 1;
+        await new Promise((r) => setTimeout(r, Math.max(1, timeout - 1)));
+        const err = new Error(`locator.waitFor: Timeout ${timeout}ms exceeded.`);
+        err.name = "TimeoutError";
+        throw err;
+      },
+    });
+    await assert.rejects(
+      () => cm.dispatch("waitFor", ["#never-appears", { timeout: 220 }], { signal: new AbortController().signal }),
+      /Timeout/i,
+      "waitFor must always throw TimeoutError when element never appears"
+    );
+    assert.ok(jitterCount >= 1);
+
+    // 5. Aborting mid-saveResponseBody MUST NOT commit late downloads after abort!
+    let resolveLateResp = null;
+    fakePage.waitForResponse = () => new Promise((resolve) => { resolveLateResp = resolve; });
+    const origCommit = files.commitDownload.bind(files);
+    let lateCommits = 0;
+    files.commitDownload = async (...args) => {
+      lateCommits += 1;
+      return origCommit(...args);
+    };
+    const saveAc = new AbortController();
+    const savePromise = cm.dispatch("saveResponseBody", ["/report.pdf", { timeout: 5000 }], { signal: saveAc.signal });
+    setTimeout(() => saveAc.abort(new Error("Takeover interrupted")), 30);
+    await assert.rejects(() => savePromise);
+    resolveLateResp?.({
+      url: () => "https://app.example/report.pdf",
+      status: () => 200,
+      headers: () => ({ "content-type": "application/pdf" }),
+      body: async () => Buffer.from("%PDF-late"),
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(lateCommits, 0, "aborted saveResponseBody must never commit a late download");
+
+    // 6. Aborting mid-waitForDownload MUST NOT track late downloads after abort!
+    let resolveLateDl = null;
+    fakePage.waitForEvent = () => new Promise((resolve) => { resolveLateDl = resolve; });
+    const dlAc = new AbortController();
+    const dlPromise = cm.dispatch("waitForDownload", [{ timeout: 5000 }], { signal: dlAc.signal });
+    setTimeout(() => dlAc.abort(new Error("Takeover interrupted")), 30);
+    await assert.rejects(() => dlPromise);
+    let lateSaveAs = false;
+    resolveLateDl?.({
+      suggestedFilename: () => "late.bin",
+      saveAs: async () => { lateSaveAs = true; },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(lateSaveAs, false, "aborted waitForDownload must never save a late download");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

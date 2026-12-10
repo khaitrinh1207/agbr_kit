@@ -406,17 +406,19 @@ func (b *Bridge) mcpEndpointForSessionName(sessionName string) string {
 	return b.baseURL + "/mcp?" + q.Encode()
 }
 
-// ensureNamedContextSession lazily initializes a dedicated remote Mcp-Session-Id for a named
-// subagent/swarm context over the existing yamux tunnel, serialized per-context via slot.initMu.
-func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlot) (string, error) {
+// ensureSlotSession lazily initializes a remote Mcp-Session-Id for either a named subagent/swarm
+// context or a TTL-expired default session over the existing yamux tunnel, serialized via slot.initMu.
+func (b *Bridge) ensureSlotSession(ctx context.Context, slot *contextSlot) (string, error) {
 	if slot == nil {
 		return "", errors.New("nil context slot")
 	}
-	if slot.key == "" {
-		return slot.getSessionID(), nil
-	}
 	if sid := slot.getSessionID(); sid != "" {
 		return sid, nil
+	}
+
+	slotLabel := slot.key
+	if slotLabel == "" {
+		slotLabel = "default"
 	}
 
 	slot.initMu.Lock()
@@ -425,7 +427,7 @@ func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlo
 		return "", protocol.NewError(protocol.ErrorParams{
 			Layer:       protocol.LayerPlaywrightMCP,
 			Code:        protocol.CodeSessionNotFound,
-			Message:     fmt.Sprintf("Context %q was closed", slot.key),
+			Message:     fmt.Sprintf("Context %q was closed", slotLabel),
 			Remediation: "Retry to open a fresh context with the same name",
 		})
 	}
@@ -439,11 +441,11 @@ func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlo
 	b.mu.Unlock()
 
 	if len(initRaw) == 0 {
-		return "", newUninitializedContextError(slot.key)
+		return "", newUninitializedContextError(slotLabel)
 	}
 
 	desiredName := slot.getSessionName()
-	if desiredName == "" {
+	if desiredName == "" && slot.key != "" {
 		desiredName = slot.key
 	}
 	endpoint := b.mcpEndpointForSessionName(desiredName)
@@ -460,6 +462,10 @@ func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlo
 			if reconnErr := b.reconnectAndReplay(ctx, epochBefore); reconnErr != nil {
 				return "", reconnErr
 			}
+			// If reconnectAndReplay already provisioned the default slot cleanly, reuse it immediately.
+			if sid := slot.getSessionID(); sid != "" {
+				return sid, nil
+			}
 			epochBefore = b.currentReconnectEpoch()
 		}
 
@@ -469,10 +475,13 @@ func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlo
 				return "", ctx.Err()
 			}
 			if attempt > 0 || b.reconnector == nil {
-				return "", wrapTunnelClosedErr(fmt.Sprintf("Failed initializing context %q over tunnel", slot.key), err)
+				return "", wrapTunnelClosedErr(fmt.Sprintf("Failed initializing context %q over tunnel", slotLabel), err)
 			}
 			if reconnErr := b.reconnectAndReplay(ctx, epochBefore); reconnErr != nil {
 				return "", reconnErr
+			}
+			if sid := slot.getSessionID(); sid != "" {
+				return sid, nil
 			}
 			continue
 		}
@@ -484,10 +493,13 @@ func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlo
 				return "", ctx.Err()
 			}
 			if attempt > 0 || b.reconnector == nil {
-				return "", wrapTunnelClosedErr(fmt.Sprintf("Failed reading initialize response for context %q", slot.key), readErr)
+				return "", wrapTunnelClosedErr(fmt.Sprintf("Failed reading initialize response for context %q", slotLabel), readErr)
 			}
 			if reconnErr := b.reconnectAndReplay(ctx, epochBefore); reconnErr != nil {
 				return "", reconnErr
+			}
+			if sid := slot.getSessionID(); sid != "" {
+				return sid, nil
 			}
 			continue
 		}
@@ -499,7 +511,7 @@ func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlo
 			return "", protocol.NewError(protocol.ErrorParams{
 				Layer:       protocol.LayerPlaywrightMCP,
 				Code:        protocol.CodeToolExecutionFailed,
-				Message:     fmt.Sprintf("Initializing context %q returned HTTP %d: %s", slot.key, resp.StatusCode, strings.TrimSpace(string(respBody))),
+				Message:     fmt.Sprintf("Initializing context %q returned HTTP %d: %s", slotLabel, resp.StatusCode, strings.TrimSpace(string(respBody))),
 				Remediation: "Verify server capacity via agbr doctor or close unused contexts",
 			})
 		}
@@ -509,7 +521,7 @@ func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlo
 			return "", protocol.NewError(protocol.ErrorParams{
 				Layer:       protocol.LayerPlaywrightMCP,
 				Code:        protocol.CodeSessionNotFound,
-				Message:     fmt.Sprintf("Server returned empty Mcp-Session-Id for context %q", slot.key),
+				Message:     fmt.Sprintf("Server returned empty Mcp-Session-Id for context %q", slotLabel),
 				Remediation: "Retry or verify server health via agbr doctor",
 			})
 		}
@@ -530,7 +542,7 @@ func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlo
 			if attempt == 0 {
 				continue
 			}
-			return "", wrapTunnelClosedErr(fmt.Sprintf("Tunnel reconnected while initializing context %q", slot.key), errors.New("stale tunnel epoch"))
+			return "", wrapTunnelClosedErr(fmt.Sprintf("Tunnel reconnected while initializing context %q", slotLabel), errors.New("stale tunnel epoch"))
 		}
 
 		if len(initializedRaw) > 0 {
@@ -542,7 +554,7 @@ func (b *Bridge) ensureNamedContextSession(ctx context.Context, slot *contextSlo
 		}
 		return newSID, nil
 	}
-	return "", wrapTunnelClosedErr(fmt.Sprintf("Failed initializing context %q over tunnel", slot.key), errors.New("max retries reached"))
+	return "", wrapTunnelClosedErr(fmt.Sprintf("Failed initializing context %q over tunnel", slotLabel), errors.New("max retries reached"))
 }
 
 func (b *Bridge) handleCloseContextSlot(ctx context.Context, id json.RawMessage, key string, slot *contextSlot) {
@@ -729,8 +741,8 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 	}
 
 	sid := slot.getSessionID()
-	if sid == "" && slot.key != "" {
-		// Synchronize against any concurrent out-of-band browser_live_view lazily initializing this named slot.
+	if sid == "" {
+		// Synchronize against any concurrent out-of-band browser_live_view lazily initializing this slot.
 		slot.initMu.Lock()
 		sid = slot.getSessionID()
 		slot.initMu.Unlock()
@@ -833,7 +845,7 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 					}))
 					return
 				}
-				if slot.key != "" && se.Code == protocol.CodeSessionNotFound {
+				if se.Code == protocol.CodeSessionNotFound {
 					slot.resetExpiredSession()
 				}
 				b.writeStructuredToolError(id, &se)
