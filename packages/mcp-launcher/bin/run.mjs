@@ -9,11 +9,11 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 
 const PLATFORM_PACKAGES = {
-  "darwin:arm64": { pkg: "agbr-kit-darwin-arm64", bin: "bin/agbr" },
-  "darwin:x64": { pkg: "agbr-kit-darwin-x64", bin: "bin/agbr" },
-  "linux:x64": { pkg: "agbr-kit-linux-x64", bin: "bin/agbr" },
-  "linux:arm64": { pkg: "agbr-kit-linux-arm64", bin: "bin/agbr" },
-  "win32:x64": { pkg: "agbr-kit-win32-x64", bin: "bin/agbr.exe" },
+  "darwin:arm64": { pkg: "@agbr-kit/darwin-arm64", bin: "bin/agbr" },
+  "darwin:x64": { pkg: "@agbr-kit/darwin-x64", bin: "bin/agbr" },
+  "linux:x64": { pkg: "@agbr-kit/linux-x64", bin: "bin/agbr" },
+  "linux:arm64": { pkg: "@agbr-kit/linux-arm64", bin: "bin/agbr" },
+  "win32:x64": { pkg: "@agbr-kit/win32-x64", bin: "bin/agbr.exe" },
 };
 
 const PASSTHROUGH_COMMANDS = new Set([

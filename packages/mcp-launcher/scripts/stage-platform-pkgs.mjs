@@ -32,7 +32,7 @@ const REPO_METADATA = {
 
 const TARGETS = [
   {
-    pkgName: "agbr-kit-darwin-arm64",
+    pkgName: "@agbr-kit/darwin-arm64",
     dirName: "darwin-arm64",
     srcFile: "agbr-kit-darwin-arm64",
     binName: "agbr",
@@ -41,7 +41,7 @@ const TARGETS = [
     unixExec: true,
   },
   {
-    pkgName: "agbr-kit-darwin-x64",
+    pkgName: "@agbr-kit/darwin-x64",
     dirName: "darwin-x64",
     srcFile: "agbr-kit-darwin-amd64",
     binName: "agbr",
@@ -50,7 +50,7 @@ const TARGETS = [
     unixExec: true,
   },
   {
-    pkgName: "agbr-kit-linux-x64",
+    pkgName: "@agbr-kit/linux-x64",
     dirName: "linux-x64",
     srcFile: "agbr-kit-linux-amd64",
     binName: "agbr",
@@ -59,7 +59,7 @@ const TARGETS = [
     unixExec: true,
   },
   {
-    pkgName: "agbr-kit-linux-arm64",
+    pkgName: "@agbr-kit/linux-arm64",
     dirName: "linux-arm64",
     srcFile: "agbr-kit-linux-arm64",
     binName: "agbr",
@@ -68,7 +68,7 @@ const TARGETS = [
     unixExec: true,
   },
   {
-    pkgName: "agbr-kit-win32-x64",
+    pkgName: "@agbr-kit/win32-x64",
     dirName: "win32-x64",
     srcFile: "agbr-kit-windows-amd64.exe",
     binName: "agbr.exe",
