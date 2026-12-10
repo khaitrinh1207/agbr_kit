@@ -140,7 +140,8 @@ jobs:
             npx --no-install agbr_kit version | grep -q '^agbr '
             npx --no-install agbr version | grep -q '^agbr '
             npx --no-install agbr --version | grep -q '^agbr '
-            npx --no-install agbr setup --help 2>&1 | grep -q 'Usage of setup:'
+            SETUP_HELP="$(npx --no-install agbr setup --help 2>&1 || true)"
+            printf '%s\n' "$SETUP_HELP" | grep -q 'Usage of setup:'
           )
 
       - name: Start two-container Compose stack and run E2E suite
