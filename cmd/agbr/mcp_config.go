@@ -1086,7 +1086,7 @@ func renderZeroInitMCPConfig(spec mcpConfigRenderSpec) (string, string, error) {
 	}
 	entry := map[string]any{
 		"mcpServers": map[string]any{
-			"agbr_kit": serverCfg,
+			"agbr-kit": serverCfg,
 		},
 	}
 	raw, err := json.MarshalIndent(entry, "", "  ")
@@ -1141,7 +1141,7 @@ func buildStdioMCPCommand(spec mcpConfigRenderSpec) (string, []string, map[strin
 
 func renderHTTPMCPConfig(clientKind, targetURL, connectKey string) string {
 	if clientKind == "codex" {
-		return fmt.Sprintf("[mcp_servers.agbr_kit]\nurl = %q\nbearer_token_env_var = %q\n", targetURL, client.EnvKey)
+		return fmt.Sprintf("[mcp_servers.agbr-kit]\nurl = %q\nbearer_token_env_var = %q\n", targetURL, client.EnvKey)
 	}
 	serverObj := map[string]any{
 		"headers": map[string]string{
@@ -1159,7 +1159,7 @@ func renderHTTPMCPConfig(clientKind, targetURL, connectKey string) string {
 	}
 	raw, _ := json.MarshalIndent(map[string]any{
 		"mcpServers": map[string]any{
-			"agbr_kit": serverObj,
+			"agbr-kit": serverObj,
 		},
 	}, "", "  ")
 	return string(raw)
@@ -1171,9 +1171,9 @@ func renderCodexStdioTOML(cmd string, cmdArgs []string, envMap map[string]string
 		quotedArgs[i] = strconv.Quote(a)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "[mcp_servers.agbr_kit]\ncommand = %q\nargs = [%s]\n", cmd, strings.Join(quotedArgs, ", "))
+	fmt.Fprintf(&b, "[mcp_servers.agbr-kit]\ncommand = %q\nargs = [%s]\n", cmd, strings.Join(quotedArgs, ", "))
 	if len(envMap) > 0 {
-		fmt.Fprintf(&b, "\n[mcp_servers.agbr_kit.env]\n")
+		fmt.Fprintf(&b, "\n[mcp_servers.agbr-kit.env]\n")
 		keys := []string{client.EnvKey, client.EnvLocalPorts, "NPM_CONFIG_UPDATE_NOTIFIER", "NPM_CONFIG_LOGLEVEL"}
 		for _, k := range keys {
 			if v, ok := envMap[k]; ok {

@@ -41,7 +41,7 @@ function startTestHTTPServer() {
 <html>
 <head><meta charset="utf-8"><title>E2E Fixture</title></head>
 <body>
-  <h1 id="title">agbr_kit E2E</h1>
+  <h1 id="title">agbr-kit E2E</h1>
   <input id="file-input" type="file" />
   <div id="upload-result"></div>
   <a id="dl-link" href="/download/report.csv" download="report.csv">Download Report</a>
@@ -510,8 +510,8 @@ test("E2E-8: Zero-init inline --ssh + AGBR_KEY + agbr-kit npx launcher stdout pu
     const jsonStart = snippetOut.indexOf("{");
     assert.ok(jsonStart >= 0, `expected JSON block in mcp-config output: ${snippetOut}`);
     const snippet = JSON.parse(snippetOut.slice(jsonStart));
-    assert.equal(snippet.mcpServers["agbr_kit"].command, "npx");
-    assert.ok(snippet.mcpServers["agbr_kit"].args.includes("agbr-kit"));
+    assert.equal(snippet.mcpServers["agbr-kit"].command, "npx");
+    assert.ok(snippet.mcpServers["agbr-kit"].args.includes("agbr-kit"));
     assert.ok(!snippetOut.includes("agbr_v1_"), "mcp-config must never print raw connect keys");
 
     // Verify ~/ key file expansion works without a shell when spawned via launcher
@@ -542,7 +542,7 @@ test("E2E-8: Zero-init inline --ssh + AGBR_KEY + agbr-kit npx launcher stdout pu
       assert.ok(!nav.error && !nav.result?.isError, `zero-init execute failed: ${JSON.stringify(nav)}`);
       const parsed = JSON.parse(nav.result.content[0].text);
       assert.equal(parsed.result.title, "E2E Fixture");
-      assert.equal(parsed.result.h1, "agbr_kit E2E");
+      assert.equal(parsed.result.h1, "agbr-kit E2E");
       assert.deepEqual(client.getNonJsonStdout(), [], "launcher stdout contained non-JSON-RPC lines");
     } finally {
       const exitInfo = await client.closeGraceful();
@@ -669,7 +669,7 @@ test("E2E-9: Direct Streamable HTTP /mcp (POST/DELETE/GET 405, Origin 403, cross
     });
     assert.equal(execResp.status, 200);
     const execJson = await execResp.json();
-    assert.equal(JSON.parse(execJson.result.content[0].text).result, "agbr_kit E2E");
+    assert.equal(JSON.parse(execJson.result.content[0].text).result, "agbr-kit E2E");
 
     // 5. Cross-client hijack with another valid key -> 403
     const crossResp = await fetch(`${baseUrl}/mcp`, {

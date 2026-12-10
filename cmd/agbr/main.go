@@ -105,7 +105,7 @@ func printUsage(w io.Writer) {
 
 Server commands (run on VPS or Docker host):
   setup      Configure Docker stack, auto-size RAM/shm, mint initial connect key, start services
-  start      Start agbr_kit containers and verify /health
+  start      Start agbr-kit containers and verify /health
   stop       Stop containers while preserving keys.json and config
   status     Show Compose container state and /health telemetry
   logs       Stream agbr-gateway / agbr-browser logs
@@ -626,7 +626,7 @@ func runUICmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	}()
 
 	liveURL := uiSrv.URL()
-	fmt.Fprintf(ioCfg.stdout, "agbr_kit Live View (one-time link):\n  %s\n", liveURL)
+	fmt.Fprintf(ioCfg.stdout, "agbr-kit Live View (one-time link):\n  %s\n", liveURL)
 	if !*noOpen {
 		if err := ui.OpenBrowser(liveURL); err != nil {
 			fmt.Fprintf(ioCfg.stderr, "[agbr ui] could not open OS browser automatically: %v\n", err)

@@ -1,4 +1,4 @@
-# Live View & Multi-Agent UI Design — agbr_kit
+# Live View & Multi-Agent UI Design — agbr-kit
 
 ## 1. Architecture & Lifecycle (`internal/ui/`)
 

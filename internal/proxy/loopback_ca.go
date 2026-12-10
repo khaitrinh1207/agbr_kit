@@ -70,8 +70,8 @@ func NewLoopbackCA() (*LoopbackCA, error) {
 	caTmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
-			CommonName:   "agbr_kit Ephemeral Loopback CA",
-			Organization: []string{"agbr_kit"},
+			CommonName:   "agbr-kit Ephemeral Loopback CA",
+			Organization: []string{"agbr-kit"},
 		},
 		NotBefore:                   now.Add(-5 * time.Minute),
 		NotAfter:                    now.Add(loopbackCAValidity),

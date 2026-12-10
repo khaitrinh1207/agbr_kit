@@ -17,7 +17,7 @@ Instead, report vulnerabilities privately through **GitHub Private Vulnerability
 https://github.com/khaitrinh1207/agbr_kit/security/advisories/new
 
 Include as much of the following as possible:
-- Affected component (`agbr-gateway`, `agbr-browser`, `agbr` CLI, `agbr_kit`, or `deploy/`).
+- Affected component (`agbr-gateway`, `agbr-browser`, `agbr` CLI, `agbr-kit`, or `deploy/`).
 - Exact version (`agbr version` / container image tag or digest) and reproduction steps.
 - Expected vs. observed security boundary behavior.
 
@@ -25,7 +25,7 @@ We aim to acknowledge reports within 72 hours and provide an assessment or remed
 
 ## Security Model & Scope
 
-agbr_kit is designed for **single-tenant trust boundaries** (deploy one agbr_kit stack per user or trust domain) with defense-in-depth across two isolated containers:
+agbr-kit is designed for **single-tenant trust boundaries** (deploy one agbr-kit stack per user or trust domain) with defense-in-depth across two isolated containers:
 
 - **In scope:**
   - Escapes from `agbr-internal` (`internal: true`) or SSRF bypasses in `agbr-gateway` Split-Proxy (`internal/proxy/split_proxy.go`, `ssrf.go`).

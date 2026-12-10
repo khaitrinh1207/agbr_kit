@@ -1,4 +1,4 @@
-name: agbr_kit-dev
+name: agbr-kit-dev
 
 networks:
   agbr-egress:

@@ -248,11 +248,11 @@ func resolveInitKey(fromStdin bool, keyFile string, ioCfg cliIO) (string, error)
 	if envKey := strings.TrimSpace(os.Getenv("AGBR_KEY")); envKey != "" {
 		return envKey, nil
 	}
-	return readSecretPrompt(ioCfg.stdin, ioCfg.stderr, "Enter agbr_kit connect key (agbr_v1_...): ")
+	return readSecretPrompt(ioCfg.stdin, ioCfg.stderr, "Enter agbr-kit connect key (agbr_v1_...): ")
 }
 
 func formatCodexTOMLBlock(profileName string) string {
-	return fmt.Sprintf("[mcp_servers.agbr_kit]\ncommand = \"agbr\"\nargs = [\"mcp\", \"--profile\", %q]\n", profileName)
+	return fmt.Sprintf("[mcp_servers.agbr-kit]\ncommand = \"agbr\"\nargs = [\"mcp\", \"--profile\", %q]\n", profileName)
 }
 
 func renderMCPClientConfig(clientKind, profileName string) (string, string, error) {
@@ -266,7 +266,7 @@ func renderMCPClientConfig(clientKind, profileName string) (string, string, erro
 	case "claude", "cursor", "antigravity":
 		entry := map[string]any{
 			"mcpServers": map[string]any{
-				"agbr_kit": map[string]any{
+				"agbr-kit": map[string]any{
 					"command": "agbr",
 					"args":    args,
 				},
@@ -298,8 +298,8 @@ func writeMCPClientConfig(clientKind, path, profileName string) error {
 			return err
 		}
 		content := string(existing)
-		if strings.Contains(content, "[mcp_servers.agbr_kit]") {
-			return fmt.Errorf("%s already contains [mcp_servers.agbr_kit]; edit it manually to update", path)
+		if strings.Contains(content, "[mcp_servers.agbr-kit]") {
+			return fmt.Errorf("%s already contains [mcp_servers.agbr-kit]; edit it manually to update", path)
 		}
 		return fileutil.WriteAtomic(path, []byte(content+"\n"+formatCodexTOMLBlock(profileName)), writeOpts)
 	}
@@ -314,7 +314,7 @@ func writeMCPClientConfig(clientKind, path, profileName string) error {
 	if !ok {
 		servers = make(map[string]any)
 	}
-	servers["agbr_kit"] = map[string]any{
+	servers["agbr-kit"] = map[string]any{
 		"command": "agbr",
 		"args":    []string{"mcp", "--profile", profileName},
 	}

@@ -34,7 +34,7 @@ const (
 	sharedProbeTimeout   = 1500 * time.Millisecond
 )
 
-// TargetFingerprint identifies the remote agbr_kit gateway targeted by a Live View server.
+// TargetFingerprint identifies the remote agbr-kit gateway targeted by a Live View server.
 // Only processes with an identical fingerprint (including hashed connect key) may share one UI port.
 type TargetFingerprint struct {
 	SSHHost      string
@@ -72,7 +72,7 @@ type RegistryEntry struct {
 }
 
 // Registry persists owner-only (0700/0600) discovery entries so multiple MCP sessions
-// targeting the same agbr_kit server reuse one local Live View port and tunnel.
+// targeting the same agbr-kit server reuse one local Live View port and tunnel.
 type Registry struct {
 	dir string
 }

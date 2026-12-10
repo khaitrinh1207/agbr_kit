@@ -411,7 +411,7 @@ func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (stri
 				Layer:       protocol.LayerTransport,
 				Code:        protocol.CodeProtocolMismatch,
 				Message:     fmt.Sprintf("Unexpected Upgrade header %q", resp.Header.Get("Upgrade")),
-				Remediation: "Ensure both client and server run matching agbr_kit versions",
+				Remediation: "Ensure both client and server run matching agbr-kit versions",
 			})}
 			return
 		}
@@ -421,7 +421,7 @@ func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (stri
 				Layer:       protocol.LayerTransport,
 				Code:        protocol.CodeProtocolMismatch,
 				Message:     "Server omitted X-AGBR-Tunnel-Id on 101 Switching Protocols",
-				Remediation: "Upgrade agbr-gateway to a matching agbr_kit version",
+				Remediation: "Upgrade agbr-gateway to a matching agbr-kit version",
 			})}
 			return
 		}
@@ -531,7 +531,7 @@ func terminateSSH(cmd *exec.Cmd, sshDone <-chan struct{}) {
 	_ = cmd.Wait()
 }
 
-// ScrubSensitiveEnv removes agbr_kit connect key env vars case-insensitively from child environments.
+// ScrubSensitiveEnv removes agbr-kit connect key env vars case-insensitively from child environments.
 func ScrubSensitiveEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {

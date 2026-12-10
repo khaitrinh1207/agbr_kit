@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.png">
-  <img alt="agbr_kit — Remote Browser Sandbox for AI Agents" src="docs/assets/banner-dark.png" width="100%">
+  <img alt="agbr-kit — Remote Browser Sandbox for AI Agents" src="docs/assets/banner-dark.png" width="100%">
 </picture>
 
 <br>
@@ -16,13 +16,13 @@ Give **Claude Code**, **Cursor**, **Antigravity**, and **Codex** isolated remote
   <a href="https://github.com/khaitrinh1207/agbr_kit/actions/workflows/ci.yml"><img src="https://github.com/khaitrinh1207/agbr_kit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/khaitrinh1207/agbr_kit/releases"><img src="https://img.shields.io/github/v/release/khaitrinh1207/agbr_kit?color=2563eb" alt="Release"></a>
   <a href="https://www.npmjs.com/package/agbr-kit"><img src="https://img.shields.io/npm/v/agbr-kit?color=cb3837" alt="npm"></a>
-  <a href="https://github.com/khaitrinh1207/agbr_kit/pkgs/container/agbr_kit-gateway"><img src="https://img.shields.io/badge/GHCR-multi--arch-0ea5e9" alt="GHCR"></a>
+  <a href="https://github.com/khaitrinh1207/agbr_kit/pkgs/container/agbr-kit-gateway"><img src="https://img.shields.io/badge/GHCR-multi--arch-0ea5e9" alt="GHCR"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-10b981" alt="License: Apache-2.0"></a>
 </p>
 
 <p>
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#why-agbr_kit">Why agbr_kit?</a> ·
+  <a href="#why-agbr-kit">Why agbr-kit?</a> ·
   <a href="#code-mode--parallel-subagents">Code Mode</a> ·
   <a href="#live-view--human-takeover">Live View</a> ·
   <a href="#security-isolation">Security</a> ·
@@ -35,14 +35,14 @@ Give **Claude Code**, **Cursor**, **Antigravity**, and **Codex** isolated remote
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.png">
-  <img alt="agbr_kit — Architecture & Security Isolation" src="docs/assets/architecture-dark.png" width="100%">
+  <img alt="agbr-kit — Architecture & Security Isolation" src="docs/assets/architecture-dark.png" width="100%">
 </picture>
 
 ---
 
-## Why agbr_kit?
+## Why agbr-kit?
 
-| Capability | **agbr_kit** | Local Playwright MCP | Cloud Browser SaaS |
+| Capability | **agbr-kit** | Local Playwright MCP | Cloud Browser SaaS |
 |---|---|---|---|
 | **MCP Context Footprint** | **~1,050 tokens** (6-tool QuickJS-NG **Code Mode**, or `--mode classic`) | ~12,000+ tokens (30+ tools) | ~12,000+ tokens |
 | **Workstation RAM / CPU** | **Offloaded to VPS** (elastic `WorkerPool` + cgroup v2 admission) | Heavy local Chromium instances | Offloaded |
@@ -70,7 +70,7 @@ Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP 
 ```json
 {
   "mcpServers": {
-    "agbr_kit": {
+    "agbr-kit": {
       "command": "npx",
       "args": ["-y", "-q", "agbr-kit", "--ssh", "user@your-vps", "--local-ports", "3000,5173"],
       "env": {
@@ -112,7 +112,7 @@ For **Direct Streamable HTTP `/mcp`** behind a TLS reverse proxy (Caddy/Nginx/Ta
 ```json
 {
   "mcpServers": {
-    "agbr_kit": {
+    "agbr-kit": {
       "type": "http",
       "url": "https://browser.example.com/mcp",
       "headers": { "Authorization": "Bearer ${AGBR_KEY}" }
@@ -147,7 +147,7 @@ For **Direct Streamable HTTP `/mcp`** behind a TLS reverse proxy (Caddy/Nginx/Ta
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/live-view-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/live-view-light.png">
-  <img alt="agbr_kit Live View — Multi-Agent Spotlight Grid, Exact Aspect Ratio & On-Demand Inspector" src="docs/assets/live-view-dark.png" width="100%">
+  <img alt="agbr-kit Live View — Multi-Agent Spotlight Grid, Exact Aspect Ratio & On-Demand Inspector" src="docs/assets/live-view-dark.png" width="100%">
 </picture>
 
 - **Zero-Terminal Multi-Agent Console**: Call `browser_live_view` in chat (or run `agbr ui`) to watch sessions at exact remote aspect ratio in **Focus** or **Grid** (`Spotlight`, `2×2`, `3×3`, `Auto`) with 0% idle streaming overhead. Live View defaults to fixed loopback port **`127.0.0.1:9333`** (`AGBR_UI_PORT` / `--ui-port`, `0`/`auto` for ephemeral, automatic fallback if busy) so theme/layout preferences persist, concurrent MCP sessions targeting the same server share that port, and MCP-hosted consoles auto-close after 5 minutes idle (`AGBR_UI_IDLE_TIMEOUT`).
@@ -273,7 +273,7 @@ AGBR_UI_PORT=9333                  # default 9333; 0/auto for ephemeral
 
 | Symptom / Error | Cause & Fix |
 |---|---|
-| `found existing agbr_kit stack at /var/lib/agbr` | Legacy `sudo` install detected — either keep using `sudo agbr ... --state-dir /var/lib/agbr` or migrate once to `~/.agbr/server` (see above). |
+| `found existing agbr-kit stack at /var/lib/agbr` | Legacy `sudo` install detected — either keep using `sudo agbr ... --state-dir /var/lib/agbr` or migrate once to `~/.agbr/server` (see above). |
 | `Docker daemon socket permission denied` | Add your user to `docker` (`sudo usermod -aG docker "$USER" && newgrp docker`) or install [Rootless Docker](https://docs.docker.com/engine/security/rootless/). |
 | `tunnel_closed` | Auto-reconnects (`1s -> 2s -> 4s -> 8s`) with a fresh session; if exhausted, check `ssh <target> true` and `agbr status`. |
 | `ssh_passphrase_locked` / `ssh_host_key_unknown` | Unlock via `ssh-add`, accept host key once with `ssh <target> true`, verify `~/.ssh/config`. |

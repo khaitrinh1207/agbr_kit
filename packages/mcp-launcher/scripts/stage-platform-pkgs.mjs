@@ -34,7 +34,7 @@ const TARGETS = [
   {
     pkgName: "agbr-kit-darwin-arm64",
     dirName: "darwin-arm64",
-    srcFile: "agbr_kit-darwin-arm64",
+    srcFile: "agbr-kit-darwin-arm64",
     binName: "agbr",
     os: "darwin",
     cpu: "arm64",
@@ -43,7 +43,7 @@ const TARGETS = [
   {
     pkgName: "agbr-kit-darwin-x64",
     dirName: "darwin-x64",
-    srcFile: "agbr_kit-darwin-amd64",
+    srcFile: "agbr-kit-darwin-amd64",
     binName: "agbr",
     os: "darwin",
     cpu: "x64",
@@ -52,7 +52,7 @@ const TARGETS = [
   {
     pkgName: "agbr-kit-linux-x64",
     dirName: "linux-x64",
-    srcFile: "agbr_kit-linux-amd64",
+    srcFile: "agbr-kit-linux-amd64",
     binName: "agbr",
     os: "linux",
     cpu: "x64",
@@ -61,7 +61,7 @@ const TARGETS = [
   {
     pkgName: "agbr-kit-linux-arm64",
     dirName: "linux-arm64",
-    srcFile: "agbr_kit-linux-arm64",
+    srcFile: "agbr-kit-linux-arm64",
     binName: "agbr",
     os: "linux",
     cpu: "arm64",
@@ -70,7 +70,7 @@ const TARGETS = [
   {
     pkgName: "agbr-kit-win32-x64",
     dirName: "win32-x64",
-    srcFile: "agbr_kit-windows-amd64.exe",
+    srcFile: "agbr-kit-windows-amd64.exe",
     binName: "agbr.exe",
     os: "win32",
     cpu: "x64",
@@ -156,7 +156,7 @@ for (const target of TARGETS) {
   const pkgJson = {
     name: target.pkgName,
     version,
-    description: `Prebuilt agbr_kit CLI binary for ${target.os}/${target.cpu}`,
+    description: `Prebuilt agbr-kit CLI binary for ${target.os}/${target.cpu}`,
     license: "Apache-2.0",
     os: [target.os],
     cpu: [target.cpu],

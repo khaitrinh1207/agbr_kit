@@ -66,7 +66,7 @@ func TestInitRejectsRawKeyFlagAndSavesProfile(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("expected exitOK for init --key-stdin, got %d stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), `[mcp_servers.agbr_kit]`) {
+	if !strings.Contains(stdout.String(), `[mcp_servers.agbr-kit]`) {
 		t.Fatalf("expected Codex TOML snippet, got:\n%s", stdout.String())
 	}
 

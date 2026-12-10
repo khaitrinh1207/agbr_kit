@@ -1,7 +1,7 @@
 {
   "name": "agbr-kit",
   "version": "1.0.0",
-  "description": "Zero-install npx MCP launcher for agbr_kit remote browser sandboxes",
+  "description": "Zero-install npx MCP launcher for agbr-kit remote browser sandboxes",
   "license": "Apache-2.0",
   "author": {
     "name": "Khai Trinh",
@@ -35,7 +35,6 @@
     "access": "public"
   },
   "bin": {
-    "agbr-kit": "bin/run.mjs",
     "agbr": "bin/run.mjs"
   },
   "files": [

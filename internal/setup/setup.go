@@ -135,7 +135,7 @@ func RunSetup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 	}
 
 	if checkIsRoot() && strings.TrimSpace(os.Getenv("SUDO_USER")) != "" {
-		fmt.Fprintf(stderr, "[setup] note: sudo is no longer required for agbr_kit (using root state dir %s; non-root users can run `agbr setup -a` without sudo using ~/.agbr/server).\n", stateDir)
+		fmt.Fprintf(stderr, "[setup] note: sudo is no longer required for agbr-kit (using root state dir %s; non-root users can run `agbr setup -a` without sudo using ~/.agbr/server).\n", stateDir)
 	}
 
 	hostRAM, warnings, err := runPreflight(ctx, stateDir, opts)
@@ -185,7 +185,7 @@ func RunSetup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 	}
 
 	if !opts.SkipComposeUp {
-		fmt.Fprintf(stdout, "[setup] Starting agbr_kit stack in %s...\n", stateDir)
+		fmt.Fprintf(stdout, "[setup] Starting agbr-kit stack in %s...\n", stateDir)
 		composeOpts := LifecycleOptions{StateDir: stateDir, Stdout: stdout, Stderr: stderr}
 		if err := runCompose(ctx, composeOpts, "up", "-d"); err != nil {
 			return nil, fmt.Errorf("docker compose up -d: %w", err)
@@ -224,7 +224,7 @@ func runPreflight(ctx context.Context, stateDir string, opts SetupOptions) (int6
 		}
 	}
 	if hostRAM < MinHostRAMMiB {
-		return 0, nil, fmt.Errorf("preflight failed: host has %d MiB RAM; agbr_kit requires at least %d MiB (4 GiB)", hostRAM, MinHostRAMMiB)
+		return 0, nil, fmt.Errorf("preflight failed: host has %d MiB RAM; agbr-kit requires at least %d MiB (4 GiB)", hostRAM, MinHostRAMMiB)
 	}
 
 	freeDisk := opts.FreeDiskOverride
@@ -236,7 +236,7 @@ func runPreflight(ctx context.Context, stateDir string, opts SetupOptions) (int6
 		}
 	}
 	if freeDisk < MinFreeDiskMiB {
-		return 0, nil, fmt.Errorf("preflight failed: %d MiB free disk at %s; agbr_kit requires at least %d MiB (12 GiB)", freeDisk, stateDir, MinFreeDiskMiB)
+		return 0, nil, fmt.Errorf("preflight failed: %d MiB free disk at %s; agbr-kit requires at least %d MiB (12 GiB)", freeDisk, stateDir, MinFreeDiskMiB)
 	}
 
 	warnings := CheckHostWarnings()
@@ -338,7 +338,7 @@ func checkExistingGatewayCollision(ctx context.Context, targetStateDir string) e
 	if checkIsRoot() {
 		if ownerUID, ok := lookupFileOwnerUID(existingDir); ok && ownerUID != 0 {
 			return fmt.Errorf(
-				"existing non-root agbr_kit stack is already configured at %s (owned by UID %d); re-run `agbr setup -a` without `sudo`, or stop it first before setting up %s",
+				"existing non-root agbr-kit stack is already configured at %s (owned by UID %d); re-run `agbr setup -a` without `sudo`, or stop it first before setting up %s",
 				existingDir,
 				ownerUID,
 				targetStateDir,
@@ -537,7 +537,7 @@ func WaitForHealth(ctx context.Context, port int, timeout time.Duration) error {
 }
 
 func printSetupSummary(out io.Writer, res *SetupResult) {
-	fmt.Fprintf(out, "\nagbr_kit server is configured (%s)\n", res.StateDir)
+	fmt.Fprintf(out, "\nagbr-kit server is configured (%s)\n", res.StateDir)
 	fmt.Fprintf(out, "  Gateway loopback port : 127.0.0.1:%d\n", res.GatewayPort)
 	fmt.Fprintf(out, "  Browser memory limit  : %d MiB (shm %d MiB)\n", res.Sizing.BrowserMemLimitMiB, res.Sizing.BrowserShmSizeMiB)
 	fmt.Fprintf(out, "  Workers               : warm=%d max=%d sessions/worker=%d\n", res.Sizing.WarmWorkers, res.Sizing.MaxWorkers, res.Sizing.TargetSessionsPerWorker)
@@ -555,7 +555,7 @@ func printSetupSummary(out io.Writer, res *SetupResult) {
 func formatNPXMCPConfigSnippet(gatewayPort int, rawKey string) string {
 	return fmt.Sprintf(`{
   "mcpServers": {
-    "agbr_kit": {
+    "agbr-kit": {
       "command": "npx",
       "args": ["-y", "-q", "agbr-kit", "--ssh", "<user@vps-host>"%s],
       "env": {

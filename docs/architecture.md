@@ -1,4 +1,4 @@
-# Architecture — agbr_kit
+# Architecture — agbr-kit
 
 ## 1. System Topology
 
@@ -78,4 +78,4 @@
 3. **Fail-Closed Mode B & Loopback Split-TLS:** Workstation re-validates `vpnDomains`, `vpnCidrs`, `allowPorts`, and `localPorts`. Loopback Split-TLS uses an ephemeral Name-Constrained CA (`127.0.0.1/32`, `::1/128`, `DNS:localhost`) strictly on allowlisted `localPorts`; public and corporate TLS are never intercepted. Project `.agbr.json` cannot widen `allowPorts`/`localPorts` or add TLD wildcards (`*.com`, `*`).
 4. **Upload Sandbox (`os.OpenRoot`):** Blocks `$HOME`, `/`, and drive roots (`upload_disabled_unsafe_root`), prevents TOCTOU/symlink escapes, and denies secret patterns (`.env*`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.git`, `.npmrc`, `.netrc`, `.agbr`, `*credentials*`).
 5. **Keystore Isolation & Hot Reload:** `keys.json` (`0600`) mounts read-only inside `agbr-gateway` only (never `agbr-browser`). Atomic rotation/revocation reloads within 2 s and immediately disconnects revoked tunnels and HTTP sessions.
-6. **Single-Tenant Trust Boundary:** Deploy one agbr_kit instance per trust boundary; `agbr-internal`, `cap_drop: [ALL]`, non-root `UID 1002`, and `chrome-seccomp.json` provide defense in depth.
+6. **Single-Tenant Trust Boundary:** Deploy one agbr-kit instance per trust boundary; `agbr-internal`, `cap_drop: [ALL]`, non-root `UID 1002`, and `chrome-seccomp.json` provide defense in depth.

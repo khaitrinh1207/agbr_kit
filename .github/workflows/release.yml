@@ -18,8 +18,8 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  GATEWAY_IMAGE: ghcr.io/khaitrinh1207/agbr_kit-gateway
-  BROWSER_IMAGE: ghcr.io/khaitrinh1207/agbr_kit-browser
+  GATEWAY_IMAGE: ghcr.io/khaitrinh1207/agbr-kit-gateway
+  BROWSER_IMAGE: ghcr.io/khaitrinh1207/agbr-kit-browser
 
 jobs:
   build-images:
@@ -178,16 +178,16 @@ jobs:
             ext=""
             [ "$os" = "windows" ] && ext=".exe"
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="$LDFLAGS" \
-              -o "dist/agbr_kit-${os}-${arch}${ext}" ./cmd/agbr
+              -o "dist/agbr-kit-${os}-${arch}${ext}" ./cmd/agbr
           done
-          (cd dist && sha256sum agbr_kit-* > SHA256SUMS.txt)
+          (cd dist && sha256sum agbr-kit-* > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Upload CLI binaries for npm packaging
         uses: actions/upload-artifact@v7
         with:
           name: cli-binaries
-          path: dist/agbr_kit-*
+          path: dist/agbr-kit-*
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -258,7 +258,7 @@ jobs:
           gh release download "${TARGET_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             --dir dist \
-            --pattern 'agbr_kit-*' \
+            --pattern 'agbr-kit-*' \
             --pattern 'SHA256SUMS.txt'
           (cd dist && sha256sum -c SHA256SUMS.txt)
 

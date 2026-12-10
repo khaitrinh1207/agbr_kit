@@ -916,7 +916,7 @@ func TestResolveExistingStateDirPrecedenceAndDiscovery(t *testing.T) {
 		if err := os.MkdirAll(repoDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(repoDir, "docker-compose.yml"), []byte("name: agbr_kit-dev\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(repoDir, "docker-compose.yml"), []byte("name: agbr-kit-dev\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		lookupFileOwnerUID = func(_ string) (int, bool) { return 1000, true }
@@ -1482,7 +1482,7 @@ func TestKeysCreateAutoDiscoveredDirRequiresKeysDir(t *testing.T) {
 		if err := os.MkdirAll(repoDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(repoDir, "docker-compose.yml"), []byte("name: agbr_kit-dev\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(repoDir, "docker-compose.yml"), []byte("name: agbr-kit-dev\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 

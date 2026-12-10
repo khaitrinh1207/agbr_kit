@@ -193,7 +193,7 @@ func (sp *SplitProxy) UnregisterTunnel(tunnelID string) {
 func (sp *SplitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	policy, ok := sp.authenticateProxy(r)
 	if !ok {
-		w.Header().Set("Proxy-Authenticate", `Basic realm="agbr_kit"`)
+		w.Header().Set("Proxy-Authenticate", `Basic realm="agbr-kit"`)
 		protocol.WriteHTTPError(w, http.StatusProxyAuthRequired, protocol.NewError(protocol.ErrorParams{
 			Layer:       protocol.LayerAuth,
 			Code:        protocol.CodeKeyInvalid,

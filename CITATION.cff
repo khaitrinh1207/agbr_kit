@@ -1,6 +1,6 @@
 cff-version: 1.2.0
-title: "agbr_kit"
-message: "If you use or build upon agbr_kit, please cite it using the metadata from this file."
+title: "agbr-kit"
+message: "If you use or build upon agbr-kit, please cite it using the metadata from this file."
 type: software
 authors:
   - family-names: "Trinh"

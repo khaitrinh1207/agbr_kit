@@ -1,13 +1,13 @@
 ---
 name: agbr-kit-setup
-description: Use when installing, deploying, configuring, upgrading, or troubleshooting agbr_kit (`agbr`, `agbr-kit`) — VPS or local Docker stack setup, `sudo` state-dir issues, connect keys (`agbr keys`), MCP client JSON/TOML (`mcp-config`, `init`, Direct HTTP `/mcp`), `--local-ports` / Split-TLS, Mode B VPN (`agbr vpn`), or `agbr doctor`. Not for driving web pages over an active MCP session — use agbr-kit-mcp.
+description: Use when installing, deploying, configuring, upgrading, or troubleshooting agbr-kit (`agbr`, `agbr-kit`) — VPS or local Docker stack setup, `sudo` state-dir issues, connect keys (`agbr keys`), MCP client JSON/TOML (`mcp-config`, `init`, Direct HTTP `/mcp`), `--local-ports` / Split-TLS, Mode B VPN (`agbr vpn`), or `agbr doctor`. Not for driving web pages over an active MCP session — use agbr-kit-mcp.
 ---
 
-# agbr_kit Setup & Operations
+# agbr-kit Setup & Operations
 
 ## Overview
 
-Deploy, wire, secure, upgrade, and diagnose agbr_kit (`agbr-gateway` + `agbr-browser`) on a Linux VPS or local Docker host without violating network isolation or secret hygiene.
+Deploy, wire, secure, upgrade, and diagnose agbr-kit (`agbr-gateway` + `agbr-browser`) on a Linux VPS or local Docker host without violating network isolation or secret hygiene.
 
 For controlling the remote browser after MCP is connected, use `agbr-kit-mcp`.
 
@@ -81,7 +81,7 @@ Save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key
 ```json
 {
   "mcpServers": {
-    "agbr_kit": {
+    "agbr-kit": {
       "command": "npx",
       "args": ["-y", "-q", "agbr-kit", "--ssh", "user@your-vps", "--local-ports", "3000,5173"],
       "env": {
@@ -157,7 +157,7 @@ agbr doctor --ssh user@your-vps --local-ports 3000 --test-url https://127.0.0.1:
 
 | Symptom / Error Code | Cause & Fix |
 |---|---|
-| `found existing agbr_kit stack at /var/lib/agbr` | Legacy `sudo` install detected — either keep running with `sudo agbr ... --state-dir /var/lib/agbr` or migrate once to `~/.agbr/server` (see §1). |
+| `found existing agbr-kit stack at /var/lib/agbr` | Legacy `sudo` install detected — either keep running with `sudo agbr ... --state-dir /var/lib/agbr` or migrate once to `~/.agbr/server` (see §1). |
 | `Docker daemon socket permission denied` | Add user to `docker` (`sudo usermod -aG docker "$USER" && newgrp docker`) or install Rootless Docker (`https://docs.docker.com/engine/security/rootless/`). |
 | `tunnel_closed` | Transient drops auto-reconnect (`1s -> 2s -> 4s -> 8s`, max 4 attempts) and establish a fresh browser session (re-navigate and retry). If backoff exhausts repeatedly, check SSH reachability (`ssh <target> true`), VPS `agbr status`, or key status (`agbr keys list`). |
 | `ssh_passphrase_locked` / `ssh_host_key_unknown` / `ssh_auth_denied` | Permanent SSH error (fail-fast, no retry) — load key via `ssh-add`, accept host key once with `ssh <target> true`, verify `~/.ssh/config`. |
@@ -170,4 +170,4 @@ agbr doctor --ssh user@your-vps --local-ports 3000 --test-url https://127.0.0.1:
 1. **Never expose `agbr-gateway:9300` directly to the internet** — keep `127.0.0.1` binding with `ssh -W` or a TLS reverse proxy enforcing `GATEWAY_ALLOWED_HOSTS` / `GATEWAY_ALLOWED_ORIGINS`.
 2. **Never commit or log secrets** — never commit `.run/`, `.env*`, `keys.json`, `~/.agbr/profiles.json`, or raw connect keys; **never pass raw keys via `--key` CLI flags**; **never log or share single-use Live View `?nonce=` URLs** in persistent transcripts or tickets.
 3. **Never add `--disable-dev-shm-usage`** to Chromium flags; keep `shm_size` configured and `memswap_limit = mem_limit`.
-4. **Single-tenant boundary**: Deploy one agbr_kit instance per trust boundary.
+4. **Single-tenant boundary**: Deploy one agbr-kit instance per trust boundary.

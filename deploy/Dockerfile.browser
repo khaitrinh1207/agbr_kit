@@ -1,7 +1,7 @@
 FROM mcr.microsoft.com/playwright:v1.65.2-noble
 
-LABEL org.opencontainers.image.title="agbr_kit Browser Core" \
-      org.opencontainers.image.description="Isolated Chromium MCP and Code Mode sandbox container for agbr_kit" \
+LABEL org.opencontainers.image.title="agbr-kit Browser Core" \
+      org.opencontainers.image.description="Isolated Chromium MCP and Code Mode sandbox container for agbr-kit" \
       org.opencontainers.image.url="https://github.com/khaitrinh1207/agbr_kit" \
       org.opencontainers.image.source="https://github.com/khaitrinh1207/agbr_kit" \
       org.opencontainers.image.authors="Khai Trinh <https://github.com/khaitrinh1207>" \

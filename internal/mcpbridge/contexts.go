@@ -828,7 +828,7 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 					b.writeStructuredToolError(id, protocol.NewError(protocol.ErrorParams{
 						Layer:       protocol.LayerPlaywrightMCP,
 						Code:        protocol.CodeToolExecutionFailed,
-						Message:     "Remote agbr_kit server does not support /api/live/takeover-wait",
+						Message:     "Remote agbr-kit server does not support /api/live/takeover-wait",
 						Remediation: "Upgrade agbr-browser and agbr-gateway on the VPS (agbr upgrade)",
 					}))
 					return

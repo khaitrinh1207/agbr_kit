@@ -1,13 +1,13 @@
 ---
 name: agbr-kit-mcp
-description: Use when automating or inspecting web pages through a connected agbr_kit MCP server (`browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, `browser_close_context`, or agbr_kit Classic Mode), isolating parallel subagents/swarms via `context`, handling `409 human_takeover_active` / automatic release handoff, or debugging remote page failures. Not for installing, deploying, configuring MCP JSON, VPN rules, or connect keys — use agbr-kit-setup.
+description: Use when automating or inspecting web pages through a connected agbr-kit MCP server (`browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, `browser_close_context`, or agbr-kit Classic Mode), isolating parallel subagents/swarms via `context`, handling `409 human_takeover_active` / automatic release handoff, or debugging remote page failures. Not for installing, deploying, configuring MCP JSON, VPN rules, or connect keys — use agbr-kit-setup.
 ---
 
-# agbr_kit MCP — Remote Browser Control
+# agbr-kit MCP — Remote Browser Control
 
 ## Overview
 
-Control an already-connected agbr_kit remote Chromium browser with minimal round-trips, compact structured return values, jailed file transfers, automatic transient-drop recovery, and clean human takeover handoff.
+Control an already-connected agbr-kit remote Chromium browser with minimal round-trips, compact structured return values, jailed file transfers, automatic transient-drop recovery, and clean human takeover handoff.
 
 **REQUIRED FOR SETUP OR NETWORK CHANGES:** If startup fails, a connect key is revoked/invalid, or a target fails with `ssrf_ip_blocked` / `vpn_not_allowlisted`, use `agbr-kit-setup`.
 
@@ -106,7 +106,7 @@ return intl;
 
 - **Default — Send a Live View link when starting browser work:**
   - On the first browser turn of a session (once per session, before or alongside the first `browser_execute`), call `browser_live_view({ open: false, session_name: "<short-task-label>" })` (passing `context: "<worker-id>"` as well when running as a subagent/swarm worker) and share the returned link directly with the user in chat so they can monitor live progress or click **Take Control** inside the screen frame anytime.
-- **Automatic cross-session reuse & fixed port (zero duplicate host/port load):** `browser_live_view` defaults to fixed loopback port `127.0.0.1:9333` (`AGBR_UI_PORT` / `--ui-port`, automatic fallback to an ephemeral port if occupied) and automatically discovers and reuses any already-running local Live View console for the same agbr_kit server target (including a console started by another concurrent MCP session or `agbr ui`). Other sessions mint a fresh `#session=<id>` link on the **same local port & tunnel** instead of spawning a new HTTP server or SSH tunnel. Do **not** start extra `agbr ui` processes manually when running over MCP.
+- **Automatic cross-session reuse & fixed port (zero duplicate host/port load):** `browser_live_view` defaults to fixed loopback port `127.0.0.1:9333` (`AGBR_UI_PORT` / `--ui-port`, automatic fallback to an ephemeral port if occupied) and automatically discovers and reuses any already-running local Live View console for the same agbr-kit server target (including a console started by another concurrent MCP session or `agbr ui`). Other sessions mint a fresh `#session=<id>` link on the **same local port & tunnel** instead of spawning a new HTTP server or SSH tunnel. Do **not** start extra `agbr ui` processes manually when running over MCP.
 - **Interactive Takeover handoff (`open: true`):** Pass `open: true` only when the user explicitly asks to pop open the browser window or when immediate human input is required:
   - CAPTCHA, 2FA/MFA, or private credentials the agent must not read or type
   - Native Vietnamese / CJK IME text input

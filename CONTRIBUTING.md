@@ -1,6 +1,6 @@
-# Contributing to agbr_kit
+# Contributing to agbr-kit
 
-Thank you for contributing to **agbr_kit**!
+Thank you for contributing to **agbr-kit**!
 
 ## Core Principles
 

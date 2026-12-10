@@ -49,7 +49,7 @@ jobs:
             os="${pair%/*}"; arch="${pair#*/}"
             ext=""
             [ "$os" = "windows" ] && ext=".exe"
-            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "/tmp/agbr_kit-${os}-${arch}${ext}" ./cmd/agbr
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "/tmp/agbr-kit-${os}-${arch}${ext}" ./cmd/agbr
           done
           for arch in amd64 arm64; do
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "/tmp/agbr-gateway-linux-${arch}" ./cmd/agbr-gateway
@@ -119,8 +119,8 @@ jobs:
           TMP_NPM="$(mktemp -d)"
           trap 'rm -rf "$TMP_NPM"' EXIT
           mkdir -p "$TMP_NPM/dist" "$TMP_NPM/tarballs" "$TMP_NPM/install"
-          cp bin/agbr "$TMP_NPM/dist/agbr_kit-linux-amd64"
-          for f in agbr_kit-darwin-arm64 agbr_kit-darwin-amd64 agbr_kit-linux-arm64 agbr_kit-windows-amd64.exe; do
+          cp bin/agbr "$TMP_NPM/dist/agbr-kit-linux-amd64"
+          for f in agbr-kit-darwin-arm64 agbr-kit-darwin-amd64 agbr-kit-linux-arm64 agbr-kit-windows-amd64.exe; do
             printf 'placeholder' > "$TMP_NPM/dist/$f"
           done
           node packages/mcp-launcher/scripts/stage-platform-pkgs.mjs \
@@ -195,10 +195,10 @@ jobs:
           # Use a real HTTP/1.1 server (waits for request before replying); `printf ... | nc -l`
           # writes immediately on TCP accept and triggers Go net/http readLoopPeekFailLocked races.
           docker run -d --name agbr-ci-priv-one --network agbr-ci-private --ip 10.99.0.10 \
-            -u 0 agbr_kit-dev-agbr-browser:latest \
+            -u 0 agbr-kit-dev-agbr-browser:latest \
             node --input-type=module -e 'import http from "node:http"; http.createServer((_, res) => { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end("<h1>PRIVATE-ONE</h1>"); }).listen(80, "0.0.0.0");' >/dev/null
           docker run -d --name agbr-ci-priv-two --network agbr-ci-private --ip 10.99.0.11 \
-            -u 0 agbr_kit-dev-agbr-browser:latest \
+            -u 0 agbr-kit-dev-agbr-browser:latest \
             node --input-type=module -e 'import http from "node:http"; http.createServer((_, res) => { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end("<h1>PRIVATE-TWO</h1>"); }).listen(80, "0.0.0.0");' >/dev/null
 
           cleanup() {
@@ -232,10 +232,10 @@ jobs:
             -e AGBR_RUN_CHROMIUM_TESTS=1 \
             -v "$PWD/server/test:/app/test:ro" \
             -v "$PWD/contracts:/contracts:ro" \
-            agbr_kit-dev-agbr-browser:latest \
+            agbr-kit-dev-agbr-browser:latest \
             node --test '/app/test/*.test.mjs'
 
-          BRIDGE_GW="$(docker network inspect agbr_kit-dev_agbr-egress --format '{{(index .IPAM.Config 0).Gateway}}')"
+          BRIDGE_GW="$(docker network inspect agbr-kit-dev_agbr-egress --format '{{(index .IPAM.Config 0).Gateway}}')"
           export AGBR_BIN="$PWD/bin/agbr"
           export AGBR_E2E_STATE_DIR="$PWD/.run"
           export AGBR_E2E_PROFILES_FILE="$PWD/.run/profiles.json"
@@ -259,5 +259,5 @@ jobs:
             -e AGBR_E2E_FIXTURE_HOST="$BRIDGE_GW" \
             -e AGBR_E2E_FIXTURE_PORT="18080" \
             -v "$PWD:/work" \
-            agbr_kit-dev-agbr-browser:latest \
+            agbr-kit-dev-agbr-browser:latest \
             node --test /work/e2e/live-ui.test.mjs /work/e2e/live-ui-studio.test.mjs

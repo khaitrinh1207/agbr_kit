@@ -374,7 +374,7 @@ export function createCodeModeServer({
   }
 
   const server = new Server(
-    { name: "agbr_kit-codemode", version: CODE_MODE_VERSION },
+    { name: "agbr-kit-codemode", version: CODE_MODE_VERSION },
     { capabilities: { tools: {} } }
   );
 

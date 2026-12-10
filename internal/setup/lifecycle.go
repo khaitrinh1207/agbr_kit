@@ -90,7 +90,7 @@ type revertHint struct {
 	PriorBrowser string
 }
 
-// Start brings up the configured two-container agbr_kit stack and verifies health.
+// Start brings up the configured two-container agbr-kit stack and verifies health.
 func Start(ctx context.Context, opts LifecycleOptions) error {
 	_, stderr := defaultWriters(opts.Stdout, opts.Stderr)
 	dir, err := resolveExistingStateDir(ctx, stateDirResolveRequest{
@@ -168,7 +168,7 @@ func Status(ctx context.Context, opts LifecycleOptions) error {
 	return nil
 }
 
-// Logs streams container logs from the agbr_kit Compose project.
+// Logs streams container logs from the agbr-kit Compose project.
 func Logs(ctx context.Context, opts LogsOptions) error {
 	_, stderr := defaultWriters(opts.Stdout, opts.Stderr)
 	dir, err := resolveExistingStateDir(ctx, stateDirResolveRequest{
@@ -240,7 +240,7 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) error {
 		printRevertHint(stderr, hint)
 		return fmt.Errorf("upgrade health check failed: %w", err)
 	}
-	fmt.Fprintf(stdout, "[upgrade] agbr_kit upgraded and healthy on 127.0.0.1:%d\n", port)
+	fmt.Fprintf(stdout, "[upgrade] agbr-kit upgraded and healthy on 127.0.0.1:%d\n", port)
 	return nil
 }
 
@@ -445,7 +445,7 @@ func resolveExistingStateDir(ctx context.Context, req stateDirResolveRequest) (s
 	hasKeys := pathExists(KeysPath(defaultDir))
 	if hasCompose || hasKeys {
 		if (req.Mode == accessReadCompose || req.Mode == accessWriteState) && !hasCompose {
-			return "", fmt.Errorf("agbr_kit is not set up yet in %s (missing docker-compose.yml); run `agbr setup -a` first", defaultDir)
+			return "", fmt.Errorf("agbr-kit is not set up yet in %s (missing docker-compose.yml); run `agbr setup -a` first", defaultDir)
 		}
 		return defaultDir, nil
 	}
@@ -455,7 +455,7 @@ func resolveExistingStateDir(ctx context.Context, req stateDirResolveRequest) (s
 		if checkIsRoot() {
 			if ownerUID, ok := lookupFileOwnerUID(discoveredDir); ok && ownerUID != 0 {
 				return "", fmt.Errorf(
-					"found non-root agbr_kit stack at %s (owned by UID %d); re-run without `sudo`, or pass `--state-dir %s` explicitly",
+					"found non-root agbr-kit stack at %s (owned by UID %d); re-run without `sudo`, or pass `--state-dir %s` explicitly",
 					discoveredDir,
 					ownerUID,
 					formatShellPath(discoveredDir),
@@ -485,7 +485,7 @@ func resolveExistingStateDir(ctx context.Context, req stateDirResolveRequest) (s
 	if req.Mode == accessKeysCreate {
 		return defaultDir, nil
 	}
-	return "", fmt.Errorf("agbr_kit is not set up yet (checked %s); run `agbr setup -a` first", defaultDir)
+	return "", fmt.Errorf("agbr-kit is not set up yet (checked %s); run `agbr setup -a` first", defaultDir)
 }
 
 func incompleteDiscoveredStateDirError(discoveredDir string, mode stateDirAccessMode) error {
@@ -612,7 +612,7 @@ func defaultCheckStateDirAccess(dir string, mode stateDirAccessMode) stateDirAcc
 
 func legacyRootInstallError(legacyDir, targetDir string) error {
 	return fmt.Errorf(
-		"found existing agbr_kit stack at %s owned by another user (typically installed with `sudo`).\n%s",
+		"found existing agbr-kit stack at %s owned by another user (typically installed with `sudo`).\n%s",
 		legacyDir,
 		formatLegacyMigrationGuidance(legacyDir, targetDir),
 	)

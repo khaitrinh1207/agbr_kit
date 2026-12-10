@@ -26,8 +26,8 @@ RUN mkdir -p /rootfs/run/agbr-ipc && \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-LABEL org.opencontainers.image.title="agbr_kit Gateway" \
-      org.opencontainers.image.description="Loopback-locked tunnel gateway and split-proxy for agbr_kit" \
+LABEL org.opencontainers.image.title="agbr-kit Gateway" \
+      org.opencontainers.image.description="Loopback-locked tunnel gateway and split-proxy for agbr-kit" \
       org.opencontainers.image.url="https://github.com/khaitrinh1207/agbr_kit" \
       org.opencontainers.image.source="https://github.com/khaitrinh1207/agbr_kit" \
       org.opencontainers.image.authors="Khai Trinh <https://github.com/khaitrinh1207>" \
@@ -35,7 +35,7 @@ LABEL org.opencontainers.image.title="agbr_kit Gateway" \
 
 COPY --from=builder /rootfs/run /run
 COPY --from=builder /out/agbr-gateway /agbr-gateway
-COPY LICENSE NOTICE /usr/share/licenses/agbr_kit/
+COPY LICENSE NOTICE /usr/share/licenses/agbr-kit/
 
 USER 1001:10000
 EXPOSE 9300 3128

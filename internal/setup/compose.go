@@ -27,8 +27,8 @@ const (
 	DefaultSessionsPerWorker = 4
 	DefaultDirectAllowPorts  = "80,443"
 	DefaultMCPToolMode       = "code"
-	DefaultGatewayImageRepo  = "ghcr.io/khaitrinh1207/agbr_kit-gateway"
-	DefaultBrowserImageRepo  = "ghcr.io/khaitrinh1207/agbr_kit-browser"
+	DefaultGatewayImageRepo  = "ghcr.io/khaitrinh1207/agbr-kit-gateway"
+	DefaultBrowserImageRepo  = "ghcr.io/khaitrinh1207/agbr-kit-browser"
 	DefaultGatewayImageTag   = "v1"
 	DefaultBrowserImageTag   = "v1"
 )

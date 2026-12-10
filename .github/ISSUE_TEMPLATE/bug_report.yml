@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug in agbr CLI, agbr_kit, agbr-gateway, or agbr-browser
+description: Report a bug in agbr CLI, agbr-kit, agbr-gateway, or agbr-browser
 labels: ["bug"]
 body:
   - type: markdown
@@ -19,7 +19,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: agbr_kit Version
+      label: agbr-kit Version
       description: Output of `npx -y -q agbr-kit version` or `agbr version`
       placeholder: "agbr 1.0.0 (protocol v1)"
     validations:

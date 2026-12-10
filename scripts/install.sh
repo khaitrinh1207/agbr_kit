@@ -2,7 +2,7 @@
 # Copyright 2026 Khai Trinh
 # SPDX-License-Identifier: Apache-2.0
 
-# Universal one-line installer for agbr_kit CLI (Linux & macOS, amd64 & arm64).
+# Universal one-line installer for agbr-kit CLI (Linux & macOS, amd64 & arm64).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | sh
 #   AGBR_VERSION=v1.0.0 curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | sh
@@ -87,7 +87,7 @@ check_dir_writable() {
 
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
-ASSET="agbr_kit-${OS}-${ARCH}"
+ASSET="agbr-kit-${OS}-${ARCH}"
 
 TARGET_DIR="${INSTALL_DIR:-}"
 if [ -z "$TARGET_DIR" ]; then
