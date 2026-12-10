@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a bug in agbr CLI, agbr_kit, agbr-gateway, or agbr-browser
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please scrub any connect keys (`agbr_v1_*`), internal hostnames, or credentials before submitting.
+        For security vulnerabilities, use [GitHub Private Vulnerability Reporting](https://github.com/khaitrinh1207/agbr_kit/security/advisories/new).
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: agbr_kit Version
+      description: Output of `npx -y -q agbr_kit version` or `agbr version`
+      placeholder: "agbr 1.0.0 (protocol v1)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: MCP Tool Mode & Transport
+      options:
+        - Code Mode (npx / stdio over SSH)
+        - Classic Mode (--mode classic / stdio over SSH)
+        - Local Docker (--ssh local)
+        - Direct Streamable HTTP (/mcp)
+        - Server CLI (setup / upgrade / keys / status)
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: Workstation & Server OS / Client
+      placeholder: "macOS arm64 (Claude Code) -> Ubuntu 24.04 amd64 VPS"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run ...
+        2. Call tool ...
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (`agbr doctor` / logs, scrubbed)
+      description: Paste relevant scrubbed output from `doctor` or `agbr logs`.
+      render: shell

@@ -1,0 +1,69 @@
+name: PR Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  conventional-pr-title:
+    name: Conventional Commits
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR title follows Conventional Commits
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          node -e '
+            const title = (process.env.PR_TITLE || "").trim();
+            const pattern = /^(feat|fix|docs|ci|test|refactor|chore|build|perf|style|revert)(\([a-zA-Z0-9._/,-]+\))?!?: \S/;
+            if (/[\r\n]/.test(title) || !pattern.test(title)) {
+              console.error(`Invalid PR title: "${title}"`);
+              console.error("Expected Conventional Commit format: <type>(<optional-scope>): <description>");
+              console.error("Allowed types: feat, fix, docs, ci, test, refactor, chore, build, perf, style, revert");
+              console.error("Example: feat(ui): add keyboard shortcut for takeover");
+              process.exit(1);
+            }
+            console.log(`Conventional Commit PR title verified: ${title}`);
+          '
+
+  spdx-headers:
+    name: SPDX License Headers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify LICENSE, NOTICE, and SPDX headers
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+
+            for (const required of ["LICENSE", "NOTICE"]) {
+              if (!fs.existsSync(required)) {
+                console.error(`Missing required attribution file: ${required}`);
+                process.exit(1);
+              }
+            }
+
+            const files = execFileSync("git", ["ls-files", "*.go", "*.mjs", "*.sh"], { encoding: "utf8" })
+              .split("\n")
+              .filter(Boolean);
+
+            const missing = [];
+            for (const file of files) {
+              const head = fs.readFileSync(file, "utf8").split("\n").slice(0, 6).join("\n");
+              if (!head.includes("SPDX-License-Identifier: Apache-2.0") || !/Copyright\s+(\(c\)\s+)?\d{4}/.test(head)) {
+                missing.push(file);
+              }
+            }
+
+            if (missing.length > 0) {
+              console.error("Missing SPDX Apache-2.0 copyright header in:");
+              for (const f of missing) console.error(`  - ${f}`);
+              console.error("Add:\n  // Copyright 2026 Khai Trinh\n  // SPDX-License-Identifier: Apache-2.0");
+              process.exit(1);
+            }
+            console.log(`SPDX Apache-2.0 headers verified across ${files.length} source files.`);
+          '

@@ -1,0 +1,57 @@
+{
+  "name": "agbr_kit",
+  "version": "1.0.0",
+  "description": "Zero-install npx MCP launcher for agbr_kit remote browser sandboxes",
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Khai Trinh",
+    "url": "https://github.com/khaitrinh1207"
+  },
+  "type": "module",
+  "homepage": "https://github.com/khaitrinh1207/agbr_kit#readme",
+  "bugs": {
+    "url": "https://github.com/khaitrinh1207/agbr_kit/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/khaitrinh1207/agbr_kit.git",
+    "directory": "packages/mcp-launcher"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "playwright",
+    "browser-automation",
+    "remote-browser",
+    "sandbox",
+    "claude-code",
+    "cursor",
+    "codex",
+    "ai-agents",
+    "code-mode"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "agbr_kit": "bin/run.mjs",
+    "agbr": "bin/run.mjs"
+  },
+  "files": [
+    "bin/run.mjs",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "agbr_kit-darwin-arm64": "1.0.0",
+    "agbr_kit-darwin-x64": "1.0.0",
+    "agbr_kit-linux-x64": "1.0.0",
+    "agbr_kit-linux-arm64": "1.0.0",
+    "agbr_kit-win32-x64": "1.0.0"
+  }
+}

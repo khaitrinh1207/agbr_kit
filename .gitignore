@@ -1,0 +1,27 @@
+# Runtime state, secrets & credentials
+.run/
+.agbr/
+.agbr.local.json
+runtime/
+.env
+.env.*
+keys.json
+*.token
+*.secret
+*.p12
+*.pfx
+*.key
+*.pem
+password.txt
+vpn_pass
+
+# Build outputs & dependencies
+/bin/
+/dist/
+node_modules/
+server/node_modules/
+*.log
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db

@@ -1,0 +1,1198 @@
+// Copyright 2026 Khai Trinh
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/khaitrinh1207/agbr_kit/internal/client"
+	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
+	"github.com/khaitrinh1207/agbr_kit/internal/ui"
+)
+
+const (
+	defaultNPXPackage = "agbr_kit"
+	toolModeCode      = "code"
+	toolModeClassic   = "classic"
+)
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed != "" {
+		*s = append(*s, trimmed)
+	}
+	return nil
+}
+
+func rejectRawKeyFlag(args []string, stderr io.Writer) bool {
+	for _, a := range args {
+		if a == "--key" || strings.HasPrefix(a, "--key=") || a == "-key" || strings.HasPrefix(a, "-key=") {
+			fmt.Fprintln(stderr, "error: passing raw secrets via --key is forbidden (leaks in process list and shell history).")
+			fmt.Fprintln(stderr, "Use AGBR_KEY, --key-file <path>, or an interactive prompt.")
+			return true
+		}
+	}
+	return false
+}
+
+type inlineClientFlags struct {
+	profileName           *string
+	profilesPath          *string
+	sshTarget             *string
+	remotePort            *int
+	keyFile               *string
+	localPorts            *string
+	localCA               *string
+	localTLSSPKI          *string
+	localTLSInsecurePorts *string
+	sshOpts               stringSliceFlag
+	envFiles              stringSliceFlag
+	loadedEnv             *client.EnvFileResult
+}
+
+func registerInlineClientFlags(fs *flag.FlagSet, gatewayPortFlag string) *inlineClientFlags {
+	f := &inlineClientFlags{
+		profileName:           fs.String("profile", "", "Profile name from profiles.json"),
+		profilesPath:          fs.String("profiles-file", "", "Override profiles.json path"),
+		sshTarget:             fs.String("ssh", "", "Inline zero-init SSH target alias/user@host or 'local' (env: AGBR_SSH)"),
+		remotePort:            fs.Int(gatewayPortFlag, 0, "Remote agbr-gateway loopback port (default: 9300, env: AGBR_PORT)"),
+		keyFile:               fs.String("key-file", "", "Connect key file path for inline --ssh mode (env: AGBR_KEY_FILE)"),
+		localPorts:            fs.String("local-ports", "", "Comma-separated workstation localhost ports exposed to remote browser (env: AGBR_LOCAL_PORTS)"),
+		localCA:               fs.String("local-ca", "", "Comma-separated workstation PEM CA bundle paths for local HTTPS/WSS services (env: AGBR_LOCAL_CA)"),
+		localTLSSPKI:          fs.String("local-tls-spki", "", "Comma-separated leaf certificate SPKI SHA-256 pins for local HTTPS/WSS services (env: AGBR_LOCAL_TLS_SPKI)"),
+		localTLSInsecurePorts: fs.String("local-tls-insecure-ports", "", "Comma-separated opt-in loopback ports skipping TLS verification (env: AGBR_LOCAL_TLS_INSECURE_PORTS)"),
+	}
+	fs.Var(&f.sshOpts, "ssh-opt", "Extra OpenSSH -o option (repeatable, e.g. --ssh-opt ProxyJump=bastion)")
+	fs.Var(&f.envFiles, "env-file", "Load AGBR_* variables from a .env file (repeatable; process env and CLI flags take precedence)")
+	return f
+}
+
+func (f *inlineClientFlags) ensureEnvLoaded() (*client.EnvFileResult, error) {
+	if f.loadedEnv != nil {
+		return f.loadedEnv, nil
+	}
+	res, err := client.LoadEnvFiles(f.envFiles)
+	if err != nil {
+		return nil, err
+	}
+	f.loadedEnv = res
+	return res, nil
+}
+
+func (f *inlineClientFlags) envLookup(key string) string {
+	if f.loadedEnv != nil {
+		return f.loadedEnv.Lookup(key)
+	}
+	return strings.TrimSpace(os.Getenv(key))
+}
+
+func (f *inlineClientFlags) resolveOptions(workDir string) (client.ResolveOptions, error) {
+	envRes, err := f.ensureEnvLoaded()
+	if err != nil {
+		return client.ResolveOptions{}, err
+	}
+
+	opts := client.ResolveOptions{
+		ProfilesPath:     strings.TrimSpace(*f.profilesPath),
+		ProfileName:      strings.TrimSpace(*f.profileName),
+		WorkDir:          strings.TrimSpace(workDir),
+		FallbackWorkDirs: envRes.FallbackDirs,
+	}
+
+	localPortsRaw := strings.TrimSpace(*f.localPorts)
+	if localPortsRaw == "" {
+		localPortsRaw = envRes.Lookup(client.EnvLocalPorts)
+	}
+	localPorts, err := client.ParsePortCSV(localPortsRaw)
+	if err != nil {
+		return client.ResolveOptions{}, fmt.Errorf("parse local ports: %w", err)
+	}
+	opts.InlineLocalPorts = localPorts
+
+	localCARaw := strings.TrimSpace(*f.localCA)
+	if localCARaw == "" {
+		localCARaw = envRes.Lookup(client.EnvLocalCA)
+	}
+	opts.InlineLocalCA = client.ParseCSVList(localCARaw)
+
+	localSPKIRaw := strings.TrimSpace(*f.localTLSSPKI)
+	if localSPKIRaw == "" {
+		localSPKIRaw = envRes.Lookup(client.EnvLocalTLSSPKI)
+	}
+	opts.InlineLocalTLSSPKI = client.ParseCSVList(localSPKIRaw)
+
+	localInsecureRaw := strings.TrimSpace(*f.localTLSInsecurePorts)
+	if localInsecureRaw == "" {
+		localInsecureRaw = envRes.Lookup(client.EnvLocalTLSInsecurePorts)
+	}
+	localInsecurePorts, err := client.ParsePortCSV(localInsecureRaw)
+	if err != nil {
+		return client.ResolveOptions{}, fmt.Errorf("parse local TLS insecure ports: %w", err)
+	}
+	opts.InlineLocalTLSInsecurePorts = localInsecurePorts
+
+	sshTarget := strings.TrimSpace(*f.sshTarget)
+	if sshTarget == "" && opts.ProfileName == "" && opts.ProfilesPath == "" {
+		sshTarget = envRes.Lookup(client.EnvSSH)
+	}
+	if sshTarget == "" {
+		if opts.ProfilesPath == "" {
+			if envProfiles := envRes.Lookup(client.EnvProfilesFile); envProfiles != "" {
+				opts.ProfilesPath = envProfiles
+			}
+		}
+		return opts, nil
+	}
+
+	port := *f.remotePort
+	if port < 0 || port > 65535 {
+		return client.ResolveOptions{}, fmt.Errorf("invalid port %d (expected 1..65535)", port)
+	}
+	if port == 0 {
+		if envPort := envRes.Lookup(client.EnvPort); envPort != "" {
+			parsed, err := strconv.Atoi(envPort)
+			if err != nil || parsed < 1 || parsed > 65535 {
+				return client.ResolveOptions{}, fmt.Errorf("invalid %s %q", client.EnvPort, envPort)
+			}
+			port = parsed
+		} else {
+			port = client.DefaultRemotePort
+		}
+	}
+
+	keyFile := strings.TrimSpace(*f.keyFile)
+	if keyFile == "" {
+		keyFile = envRes.Lookup(client.EnvKeyFile)
+	}
+
+	allowPorts, err := client.ParsePortCSV(envRes.Lookup(client.EnvAllowPorts))
+	if err != nil {
+		return client.ResolveOptions{}, fmt.Errorf("parse %s: %w", client.EnvAllowPorts, err)
+	}
+
+	opts.InlineSSH = sshTarget
+	opts.InlinePort = port
+	opts.InlineKey = envRes.Lookup(client.EnvKey)
+	opts.InlineKeyFile = keyFile
+	opts.InlineVPNDomains = client.ParseCSVList(envRes.Lookup(client.EnvVPNDomains))
+	opts.InlineVPNCIDRs = client.ParseCSVList(envRes.Lookup(client.EnvVPNCIDRs))
+	opts.InlineAllowPorts = allowPorts
+	return opts, nil
+}
+
+func (f *inlineClientFlags) sshDialArgs() (string, []string) {
+	sshBin := f.envLookup(client.EnvSSHBin)
+	var extra []string
+	for _, opt := range client.ParseCSVList(f.envLookup(client.EnvSSHOpts)) {
+		extra = append(extra, "-o", opt)
+	}
+	for _, opt := range f.sshOpts {
+		extra = append(extra, "-o", opt)
+	}
+	return sshBin, extra
+}
+
+var defaultTunnelBackoff = []time.Duration{
+	1 * time.Second,
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+}
+
+func stripProfileForUI(eff *client.EffectiveProfile) *client.EffectiveProfile {
+	if eff == nil {
+		return nil
+	}
+	// Strip Mode B, localPorts, and local TLS overrides from UI/Live View tunnels (least privilege).
+	uiProfile := *eff
+	uiProfile.VPNDomains = nil
+	uiProfile.VPNCIDRs = nil
+	uiProfile.VPNCIDRStrings = nil
+	uiProfile.LocalPorts = nil
+	uiProfile.LocalCA = nil
+	uiProfile.LocalTLSSPKI = nil
+	uiProfile.LocalTLSInsecurePorts = nil
+	uiProfile.Profile.VPNDomains = nil
+	uiProfile.Profile.VPNCIDRs = nil
+	uiProfile.Profile.LocalPorts = nil
+	uiProfile.Profile.LocalCA = nil
+	uiProfile.Profile.LocalTLSSPKI = nil
+	uiProfile.Profile.LocalTLSInsecurePorts = nil
+	return &uiProfile
+}
+
+type liveViewManager struct {
+	parentCtx        context.Context
+	profile          *client.EffectiveProfile
+	resolveOpts      *client.ResolveOptions
+	sshBin           string
+	sshExtraArgs     []string
+	uiPort           int
+	nonceTTL         time.Duration
+	idleTimeout      time.Duration
+	idlePollInterval time.Duration
+	idleGracePeriod  time.Duration
+	registryDir      string
+	dialFn           func(context.Context, client.DialOptions) (*client.Tunnel, error)
+	stderr           io.Writer
+
+	mu             sync.Mutex
+	uiMgr          *reconnectingTunnelTransport
+	uiSrv          *ui.Server
+	reg            *ui.Registry
+	targetHash     string
+	registeredPort int
+}
+
+type liveViewConfig struct {
+	ParentCtx   context.Context
+	ResolveOpts *client.ResolveOptions
+	UIPort      int
+	NonceTTL    time.Duration
+	IdleTimeout time.Duration
+}
+
+func resolveUIPort(flagVal int, flagSet bool, rawEnv string) (int, error) {
+	if flagSet {
+		if flagVal < 0 || flagVal > 65535 {
+			return 0, fmt.Errorf("invalid UI port %d (expected 0 or 1..65535)", flagVal)
+		}
+		return flagVal, nil
+	}
+	return ui.ParsePort(rawEnv, ui.DefaultPort)
+}
+
+func newLiveViewManager(eff *client.EffectiveProfile, sshBin string, sshExtraArgs []string, stderr io.Writer) *liveViewManager {
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	return &liveViewManager{
+		parentCtx:    context.Background(),
+		profile:      stripProfileForUI(eff),
+		sshBin:       sshBin,
+		sshExtraArgs: append([]string(nil), sshExtraArgs...),
+		uiPort:       ui.DefaultPort,
+		idleTimeout:  ui.DefaultIdleTimeout,
+		stderr:       stderr,
+	}
+}
+
+func targetFingerprintForUI(eff *client.EffectiveProfile, sshBin string, sshExtraArgs []string) ui.TargetFingerprint {
+	if eff == nil {
+		return ui.TargetFingerprint{}
+	}
+	host := strings.TrimSpace(eff.Profile.SSHTarget)
+	if strings.EqualFold(strings.TrimSpace(eff.Profile.Transport), client.TransportLocal) || host == "" {
+		host = "local"
+	}
+	return ui.TargetFingerprint{
+		SSHHost:      host,
+		GatewayPort:  eff.Profile.RemotePort,
+		SSHBinary:    sshBin,
+		SSHExtraArgs: sshExtraArgs,
+		ConnectKey:   eff.Profile.ConnectKey,
+	}
+}
+
+func (m *liveViewManager) configure(cfg liveViewConfig) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cfg.ParentCtx != nil {
+		m.parentCtx = cfg.ParentCtx
+	}
+	if cfg.ResolveOpts != nil {
+		cp := *cfg.ResolveOpts
+		m.resolveOpts = &cp
+	}
+	m.uiPort = cfg.UIPort
+	m.nonceTTL = cfg.NonceTTL
+	m.idleTimeout = cfg.IdleTimeout
+}
+
+func (m *liveViewManager) StartOrRefresh(ctx context.Context, sessionID string, openBrowser bool) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.uiSrv != nil {
+		if m.uiSrv.IsIdleClosing() || (m.uiMgr != nil && m.uiMgr.PermanentError() != nil) {
+			m.closeLocked()
+		} else if liveURL, err := m.uiSrv.RefreshNonce(sessionID); err == nil {
+			if openBrowser {
+				if err := ui.OpenBrowser(liveURL); err != nil {
+					fmt.Fprintf(m.stderr, "[agbr mcp] could not open OS browser automatically: %v\n", err)
+				}
+			}
+			return liveURL, nil
+		} else if m.uiSrv.IsIdleClosing() {
+			m.closeLocked()
+		} else {
+			return "", err
+		}
+	}
+
+	if m.uiSrv == nil {
+		dialProfile := m.profile
+		if m.resolveOpts != nil {
+			if fresh, err := client.ResolveEffectiveProfile(*m.resolveOpts); err == nil {
+				dialProfile = stripProfileForUI(fresh)
+				m.profile = dialProfile
+			}
+		}
+
+		targetHash := ui.ComputeTargetHash(targetFingerprintForUI(dialProfile, m.sshBin, m.sshExtraArgs))
+		reg, regErr := ui.NewRegistry(m.registryDir)
+		var sharedURL string
+		var sharedPort int
+
+		startOwnServer := func() error {
+			dialFn := m.dialFn
+			if dialFn == nil {
+				dialFn = client.DialTunnel
+			}
+			tun, err := dialFn(ctx, client.DialOptions{
+				Profile:        dialProfile,
+				SSHBinary:      m.sshBin,
+				SSHExtraArgs:   m.sshExtraArgs,
+				YamuxLogOutput: m.stderr,
+			})
+			if err != nil {
+				return fmt.Errorf("dial live view tunnel: %w", err)
+			}
+			mgr := newTunnelManager(m.parentCtx, tunnelManagerOptions{
+				Label:          "live-view",
+				InitialTunnel:  tun,
+				Profile:        dialProfile,
+				ResolveOpts:    m.resolveOpts,
+				StripForUI:     true,
+				SSHBinary:      m.sshBin,
+				SSHExtraArgs:   m.sshExtraArgs,
+				Stderr:         m.stderr,
+				DialFn:         dialFn,
+				AutoMonitor:    true,
+				RetryGetOnDrop: true,
+			})
+			var srv *ui.Server
+			srv, err = ui.NewServer(ui.ServerOptions{
+				Transport:         mgr,
+				UpstreamHost:      protocol.GatewayVirtualHost,
+				Port:              m.uiPort,
+				FallbackEphemeral: m.uiPort > 0,
+				OnPortFallback: func(requested, actual int, cause error) {
+					fmt.Fprintf(m.stderr, "[agbr mcp] warning: Live View port 127.0.0.1:%d unavailable (%v); falling back to 127.0.0.1:%d\n", requested, cause, actual)
+				},
+				NonceTTL:         m.nonceTTL,
+				IdleTimeout:      m.idleTimeout,
+				IdlePollInterval: m.idlePollInterval,
+				IdleGracePeriod:  m.idleGracePeriod,
+				OnIdleStarting:   func() { m.unregisterIfSame(srv) },
+				OnIdle:           func() { m.closeIdleIfSame(srv) },
+				HealthCheck:      mgr.PermanentError,
+			})
+			if err != nil {
+				mgr.Close()
+				return fmt.Errorf("init live view server: %w", err)
+			}
+			if err := srv.Start(); err != nil {
+				mgr.Close()
+				return fmt.Errorf("start live view server: %w", err)
+			}
+			m.uiMgr = mgr
+			m.uiSrv = srv
+			if reg != nil {
+				entry := ui.RegistryEntry{
+					TargetHash:   targetHash,
+					PID:          os.Getpid(),
+					Port:         srv.Port(),
+					ControlToken: srv.ControlToken(),
+				}
+				if err := reg.Write(entry); err != nil {
+					fmt.Fprintf(m.stderr, "[agbr mcp] warning: could not persist shared live-view registry: %v\n", err)
+				} else {
+					m.reg = reg
+					m.targetHash = targetHash
+					m.registeredPort = srv.Port()
+				}
+			}
+			return nil
+		}
+
+		if regErr == nil && reg != nil {
+			lockErr := reg.WithLock(ctx, targetHash, func() error {
+				if entry, _ := reg.Read(targetHash); entry != nil {
+					if reusedURL, port, err := ui.RequestSharedNonce(ctx, entry, sessionID); err == nil {
+						sharedURL = reusedURL
+						sharedPort = port
+						return nil
+					}
+					reg.DeleteIfOwned(targetHash, entry.PID, entry.Port)
+				}
+				return startOwnServer()
+			})
+			if lockErr != nil {
+				return "", lockErr
+			}
+		} else {
+			if err := startOwnServer(); err != nil {
+				return "", err
+			}
+		}
+
+		if sharedURL != "" {
+			fmt.Fprintf(m.stderr, "[agbr mcp] reusing active Live View console on 127.0.0.1:%d\n", sharedPort)
+			if openBrowser {
+				if err := ui.OpenBrowser(sharedURL); err != nil {
+					fmt.Fprintf(m.stderr, "[agbr mcp] could not open OS browser automatically: %v\n", err)
+				}
+			}
+			return sharedURL, nil
+		}
+	}
+
+	liveURL, err := m.uiSrv.RefreshNonce(sessionID)
+	if err != nil {
+		return "", err
+	}
+	if openBrowser {
+		if err := ui.OpenBrowser(liveURL); err != nil {
+			fmt.Fprintf(m.stderr, "[agbr mcp] could not open OS browser automatically: %v\n", err)
+		}
+	}
+	return liveURL, nil
+}
+
+func (m *liveViewManager) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closeLocked()
+}
+
+func (m *liveViewManager) unregisterIfSame(target *ui.Server) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.uiSrv != target {
+		return
+	}
+	if m.reg != nil && m.targetHash != "" && m.registeredPort > 0 {
+		m.reg.DeleteIfOwned(m.targetHash, os.Getpid(), m.registeredPort)
+		m.reg = nil
+		m.targetHash = ""
+		m.registeredPort = 0
+	}
+}
+
+func (m *liveViewManager) closeIdleIfSame(target *ui.Server) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.uiSrv != target {
+		return
+	}
+	port := target.Port()
+	idleFor := m.idleTimeout
+	m.closeLocked()
+	fmt.Fprintf(m.stderr, "[agbr mcp] Live View idle for %s with no active sessions — closed 127.0.0.1:%d (call browser_live_view to reopen)\n", idleFor, port)
+}
+
+func (m *liveViewManager) closeLocked() {
+	if m.reg != nil && m.targetHash != "" && m.registeredPort > 0 {
+		m.reg.DeleteIfOwned(m.targetHash, os.Getpid(), m.registeredPort)
+		m.reg = nil
+		m.targetHash = ""
+		m.registeredPort = 0
+	}
+	if m.uiSrv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = m.uiSrv.Close(shutCtx)
+		cancel()
+		m.uiSrv = nil
+	}
+	if m.uiMgr != nil {
+		m.uiMgr.Close()
+		m.uiMgr = nil
+	}
+}
+
+type tunnelManagerOptions struct {
+	Label          string
+	InitialTunnel  *client.Tunnel
+	Profile        *client.EffectiveProfile
+	ResolveOpts    *client.ResolveOptions
+	StripForUI     bool
+	SSHBinary      string
+	SSHExtraArgs   []string
+	Stderr         io.Writer
+	DialFn         func(context.Context, client.DialOptions) (*client.Tunnel, error)
+	AutoMonitor    bool
+	RetryGetOnDrop bool
+	Backoff        []time.Duration
+}
+
+// reconnectingTunnelTransport is the unified tunnel lifecycle manager shared across
+// `agbr mcp`, `agbr ui`, and the embedded Live View server (`liveViewManager`).
+// It fails fast on permanent auth/SSH/protocol errors, applies bounded exponential backoff
+// on transient drops, and re-resolves latest VPN/profile rules on every redial.
+type reconnectingTunnelTransport struct {
+	ctx            context.Context
+	cancel         context.CancelFunc
+	label          string
+	resolveOpts    *client.ResolveOptions
+	stripForUI     bool
+	sshBin         string
+	sshExtraArgs   []string
+	stderr         io.Writer
+	dialFn         func(context.Context, client.DialOptions) (*client.Tunnel, error)
+	autoMonitor    bool
+	retryGetOnDrop bool
+	backoff        []time.Duration
+
+	mu      sync.RWMutex
+	profile *client.EffectiveProfile
+	closed  bool
+	tun     *client.Tunnel
+	permErr error
+
+	dialMu sync.Mutex
+	wakeCh chan struct{}
+	done   chan struct{}
+}
+
+func newTunnelManager(parentCtx context.Context, opts tunnelManagerOptions) *reconnectingTunnelTransport {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	dialFn := opts.DialFn
+	if dialFn == nil {
+		dialFn = client.DialTunnel
+	}
+	label := strings.TrimSpace(opts.Label)
+	if label == "" {
+		label = "ui"
+	}
+	stderr := opts.Stderr
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	backoff := defaultTunnelBackoff
+	if len(opts.Backoff) > 0 {
+		backoff = append([]time.Duration(nil), opts.Backoff...)
+	}
+	var resolveCopy *client.ResolveOptions
+	if opts.ResolveOpts != nil {
+		cp := *opts.ResolveOpts
+		resolveCopy = &cp
+	}
+	prof := opts.Profile
+	if opts.StripForUI && prof != nil {
+		prof = stripProfileForUI(prof)
+	}
+
+	rt := &reconnectingTunnelTransport{
+		ctx:            ctx,
+		cancel:         cancel,
+		label:          label,
+		profile:        prof,
+		resolveOpts:    resolveCopy,
+		stripForUI:     opts.StripForUI,
+		sshBin:         opts.SSHBinary,
+		sshExtraArgs:   append([]string(nil), opts.SSHExtraArgs...),
+		stderr:         stderr,
+		dialFn:         dialFn,
+		autoMonitor:    opts.AutoMonitor,
+		retryGetOnDrop: opts.RetryGetOnDrop,
+		backoff:        backoff,
+		tun:            opts.InitialTunnel,
+		wakeCh:         make(chan struct{}, 1),
+		done:           make(chan struct{}),
+	}
+	if opts.AutoMonitor {
+		go rt.monitorLoop()
+	} else {
+		close(rt.done)
+	}
+	return rt
+}
+
+func newReconnectingTunnelTransportWithDial(
+	parentCtx context.Context,
+	initialTun *client.Tunnel,
+	profile *client.EffectiveProfile,
+	sshBin string,
+	sshExtraArgs []string,
+	stderr io.Writer,
+	dialFn func(context.Context, client.DialOptions) (*client.Tunnel, error),
+) *reconnectingTunnelTransport {
+	return newTunnelManager(parentCtx, tunnelManagerOptions{
+		Label:          "ui",
+		InitialTunnel:  initialTun,
+		Profile:        profile,
+		StripForUI:     true,
+		SSHBinary:      sshBin,
+		SSHExtraArgs:   sshExtraArgs,
+		Stderr:         stderr,
+		DialFn:         dialFn,
+		AutoMonitor:    true,
+		RetryGetOnDrop: true,
+	})
+}
+
+func (rt *reconnectingTunnelTransport) signalWake() {
+	select {
+	case rt.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (rt *reconnectingTunnelTransport) resolveLatestProfile() *client.EffectiveProfile {
+	rt.mu.RLock()
+	fallback := rt.profile
+	rt.mu.RUnlock()
+	if rt.resolveOpts == nil {
+		return fallback
+	}
+	fresh, err := client.ResolveEffectiveProfile(*rt.resolveOpts)
+	if err != nil {
+		fmt.Fprintf(rt.stderr, "[agbr %s] warning: failed re-resolving profile before reconnect (using cached rules): %v\n", rt.label, err)
+		return fallback
+	}
+	if rt.stripForUI {
+		fresh = stripProfileForUI(fresh)
+	}
+	rt.mu.Lock()
+	rt.profile = fresh
+	rt.mu.Unlock()
+	return fresh
+}
+
+func (rt *reconnectingTunnelTransport) PermanentError() error {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.closed {
+		return errors.New("tunnel closed")
+	}
+	return rt.permErr
+}
+
+func (rt *reconnectingTunnelTransport) monitorLoop() {
+	defer close(rt.done)
+	attempt := 0
+	for {
+		rt.mu.RLock()
+		cur := rt.tun
+		closed := rt.closed
+		perm := rt.permErr
+		rt.mu.RUnlock()
+		if closed || perm != nil || rt.ctx.Err() != nil {
+			return
+		}
+		if cur != nil {
+			attempt = 0
+			select {
+			case <-rt.ctx.Done():
+				return
+			case <-cur.Done():
+				fmt.Fprintf(rt.stderr, "[agbr %s] tunnel disconnected; reconnecting...\n", rt.label)
+				rt.dropTunnel(cur)
+			}
+		}
+
+		if attempt >= len(rt.backoff) {
+			fmt.Fprintf(rt.stderr, "[agbr %s] reconnect backoff exhausted (%d attempts); waiting for next request\n", rt.label, len(rt.backoff))
+			select {
+			case <-rt.ctx.Done():
+				return
+			case <-rt.wakeCh:
+				attempt = 0
+				continue
+			}
+		}
+
+		delay := rt.backoff[attempt]
+		timer := time.NewTimer(delay)
+		select {
+		case <-rt.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if _, err := rt.ensureTunnel(rt.ctx); err != nil {
+			if rt.ctx.Err() != nil {
+				return
+			}
+			if protocol.IsPermanentTunnelError(err) {
+				fmt.Fprintf(rt.stderr, "[agbr %s] permanent tunnel error (not retrying): %v\n", rt.label, err)
+				return
+			}
+			attempt++
+			fmt.Fprintf(rt.stderr, "[agbr %s] reconnect attempt %d/%d failed: %v\n", rt.label, attempt, len(rt.backoff), err)
+			continue
+		}
+		fmt.Fprintf(rt.stderr, "[agbr %s] tunnel reconnected\n", rt.label)
+		attempt = 0
+	}
+}
+
+func (rt *reconnectingTunnelTransport) dropTunnel(target *client.Tunnel) {
+	rt.mu.Lock()
+	if target == nil || rt.tun == target {
+		target = rt.tun
+		rt.tun = nil
+	}
+	rt.mu.Unlock()
+	if target != nil {
+		_ = target.Close()
+	}
+}
+
+func (rt *reconnectingTunnelTransport) dialFreshLocked(ctx context.Context) (*client.Tunnel, error) {
+	rt.mu.RLock()
+	closed := rt.closed
+	perm := rt.permErr
+	rt.mu.RUnlock()
+	if closed {
+		return nil, context.Canceled
+	}
+	if perm != nil {
+		return nil, perm
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	stopCancel := context.AfterFunc(rt.ctx, cancel)
+	defer func() {
+		stopCancel()
+		cancel()
+	}()
+
+	prof := rt.resolveLatestProfile()
+	nextTun, err := rt.dialFn(dialCtx, client.DialOptions{
+		Profile:        prof,
+		SSHBinary:      rt.sshBin,
+		SSHExtraArgs:   rt.sshExtraArgs,
+		YamuxLogOutput: rt.stderr,
+	})
+	if err != nil {
+		if protocol.IsPermanentTunnelError(err) {
+			rt.mu.Lock()
+			rt.permErr = err
+			rt.mu.Unlock()
+		}
+		return nil, err
+	}
+
+	rt.mu.Lock()
+	if rt.closed {
+		rt.mu.Unlock()
+		_ = nextTun.Close()
+		return nil, context.Canceled
+	}
+	old := rt.tun
+	rt.tun = nextTun
+	rt.mu.Unlock()
+	if old != nil && old != nextTun {
+		_ = old.Close()
+	}
+	rt.signalWake()
+	return nextTun, nil
+}
+
+func (rt *reconnectingTunnelTransport) ensureTunnel(ctx context.Context) (*client.Tunnel, error) {
+	rt.mu.RLock()
+	cur := rt.tun
+	closed := rt.closed
+	perm := rt.permErr
+	rt.mu.RUnlock()
+	if closed {
+		return nil, context.Canceled
+	}
+	if perm != nil {
+		return nil, perm
+	}
+	if cur != nil && cur.Session != nil && !cur.Session.IsClosed() {
+		return cur, nil
+	}
+
+	rt.dialMu.Lock()
+	defer rt.dialMu.Unlock()
+
+	rt.mu.RLock()
+	cur = rt.tun
+	closed = rt.closed
+	perm = rt.permErr
+	rt.mu.RUnlock()
+	if closed {
+		return nil, context.Canceled
+	}
+	if perm != nil {
+		return nil, perm
+	}
+	if cur != nil && cur.Session != nil && !cur.Session.IsClosed() {
+		return cur, nil
+	}
+	return rt.dialFreshLocked(ctx)
+}
+
+// ReconnectOnce drops the broken tunnel and dials a single fresh tunnel with re-resolved rules.
+// Used by mcpbridge.Bridge as its TunnelReconnector so Bridge coordinates backoff and session replay.
+func (rt *reconnectingTunnelTransport) ReconnectOnce(ctx context.Context) error {
+	rt.dialMu.Lock()
+	defer rt.dialMu.Unlock()
+
+	rt.mu.RLock()
+	closed := rt.closed
+	perm := rt.permErr
+	old := rt.tun
+	rt.mu.RUnlock()
+	if closed {
+		return context.Canceled
+	}
+	if perm != nil {
+		return perm
+	}
+	if old != nil {
+		rt.dropTunnel(old)
+	}
+	_, err := rt.dialFreshLocked(ctx)
+	return err
+}
+
+// UpdateVPNRules pushes updated Mode B / localPorts rules over the currently active tunnel.
+func (rt *reconnectingTunnelTransport) UpdateVPNRules(ctx context.Context, rules client.VPNRuleSet) error {
+	rt.mu.RLock()
+	cur := rt.tun
+	rt.mu.RUnlock()
+	if cur == nil || cur.Session == nil || cur.Session.IsClosed() {
+		// Next reconnect will automatically re-resolve and push the latest VPNRuleSet.
+		return nil
+	}
+	return cur.UpdateVPNRules(ctx, rules)
+}
+
+func (rt *reconnectingTunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !rt.retryGetOnDrop {
+		rt.mu.RLock()
+		cur := rt.tun
+		closed := rt.closed
+		perm := rt.permErr
+		rt.mu.RUnlock()
+		if closed {
+			return nil, context.Canceled
+		}
+		if perm != nil {
+			return nil, perm
+		}
+		if cur == nil || cur.Session == nil || cur.Session.IsClosed() {
+			return nil, protocol.NewError(protocol.ErrorParams{
+				Layer:       protocol.LayerTransport,
+				Code:        protocol.CodeTunnelClosed,
+				Message:     "Tunnel session is closed",
+				Remediation: "Verify tunnel connectivity via agbr doctor",
+			})
+		}
+		return cur.Transport.RoundTrip(req)
+	}
+
+	tun, err := rt.ensureTunnel(req.Context())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := tun.Transport.RoundTrip(req)
+	retryableBody := req.Body == nil || req.Body == http.NoBody
+	if err != nil && req.Method == http.MethodGet && retryableBody && req.Context().Err() == nil && (tun.Session == nil || tun.Session.IsClosed()) {
+		rt.dropTunnel(tun)
+		if nextTun, dialErr := rt.ensureTunnel(req.Context()); dialErr == nil {
+			retryReq := req.Clone(req.Context())
+			return nextTun.Transport.RoundTrip(retryReq)
+		}
+	}
+	return resp, err
+}
+
+func (rt *reconnectingTunnelTransport) Close() {
+	rt.cancel()
+	rt.mu.Lock()
+	rt.closed = true
+	cur := rt.tun
+	rt.tun = nil
+	rt.mu.Unlock()
+	if cur != nil {
+		_ = cur.Close()
+	}
+	<-rt.done
+}
+
+type mcpConfigRenderSpec struct {
+	Client      string
+	Transport   string
+	SSHTarget   string
+	SSHExplicit bool
+	EnvFile     string
+	RemotePort  int
+	HTTPURL     string
+	OS          string
+	Mode        string
+	LocalPorts  string
+	ConnectKey  string
+	NPXPackage  string
+}
+
+func runMCPConfigCmd(args []string, ioCfg cliIO) int {
+	if rejectRawKeyFlag(args, ioCfg.stderr) {
+		return exitUsage
+	}
+
+	fs := flag.NewFlagSet("mcp-config", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.stderr)
+	aiClient := fs.String("client", "claude", "Target MCP client: claude | cursor | antigravity | codex")
+	transport := fs.String("transport", "npx", "MCP launch mode: npx | http | binary")
+	sshTarget := fs.String("ssh", "<user@vps-host>", "SSH host alias/user@host or 'local' (for npx/binary)")
+	envFile := fs.String("env-file", "", "Optional .env file path passed via --env-file (keeps secrets & SSH target out of MCP config)")
+	port := fs.Int("port", client.DefaultRemotePort, "Gateway loopback port on target host")
+	httpURL := fs.String("url", "", "Direct Streamable HTTP URL (e.g. https://browser.example.com/mcp or http://127.0.0.1:9300/mcp)")
+	targetOS := fs.String("os", "unix", "Target workstation OS: unix | windows")
+	mode := fs.String("mode", "", "Optional MCP tool mode override: code | classic")
+	localPorts := fs.String("local-ports", "", "Optional comma-separated FE dev localhost ports (e.g. 3000,5173)")
+	npxPkg := fs.String("npx-package", defaultNPXPackage, "npm package name for npx transport")
+
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+	sshExplicit := false
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "ssh" {
+			sshExplicit = true
+		}
+	})
+
+	keyVal := strings.TrimSpace(os.Getenv(client.EnvKey))
+	if keyVal == "" {
+		keyVal = "<your-agbr_v1-connect-key>"
+	}
+
+	snippet, cfgPath, err := renderZeroInitMCPConfig(mcpConfigRenderSpec{
+		Client:      strings.ToLower(strings.TrimSpace(*aiClient)),
+		Transport:   strings.ToLower(strings.TrimSpace(*transport)),
+		SSHTarget:   strings.TrimSpace(*sshTarget),
+		SSHExplicit: sshExplicit,
+		EnvFile:     strings.TrimSpace(*envFile),
+		RemotePort:  *port,
+		HTTPURL:     strings.TrimSpace(*httpURL),
+		OS:          strings.ToLower(strings.TrimSpace(*targetOS)),
+		Mode:        strings.ToLower(strings.TrimSpace(*mode)),
+		LocalPorts:  strings.TrimSpace(*localPorts),
+		ConnectKey:  keyVal,
+		NPXPackage:  strings.TrimSpace(*npxPkg),
+	})
+	if err != nil {
+		fmt.Fprintf(ioCfg.stderr, "error: %v\n", err)
+		return exitUsage
+	}
+
+	fmt.Fprintf(ioCfg.stdout, "# Target user config: %s\n", cfgPath)
+	if strings.EqualFold(strings.TrimSpace(*aiClient), "antigravity") {
+		fmt.Fprintln(ioCfg.stdout, "# Note: Antigravity CLI / headless ACP workers read ~/.gemini/config/mcp_config.json (prefer user-global config over workspace plugin MCP config for headless workers).")
+	}
+	fmt.Fprintf(ioCfg.stdout, "# Security: paste raw keys only in user-level config (never commit keys to repo .mcp.json).\n\n%s\n", snippet)
+	return exitOK
+}
+
+func renderZeroInitMCPConfig(spec mcpConfigRenderSpec) (string, string, error) {
+	if spec.Client != "claude" && spec.Client != "cursor" && spec.Client != "antigravity" && spec.Client != "codex" {
+		return "", "", fmt.Errorf("unsupported --client %q (expected claude, cursor, antigravity, or codex)", spec.Client)
+	}
+	if spec.Transport != "npx" && spec.Transport != "http" && spec.Transport != "binary" {
+		return "", "", fmt.Errorf("unsupported --transport %q (expected npx, http, or binary)", spec.Transport)
+	}
+	if spec.OS != "" && spec.OS != "unix" && spec.OS != "windows" {
+		return "", "", fmt.Errorf("unsupported --os %q (expected unix or windows)", spec.OS)
+	}
+	if spec.Mode != "" && spec.Mode != toolModeCode && spec.Mode != toolModeClassic {
+		return "", "", fmt.Errorf("unsupported --mode %q (expected code or classic)", spec.Mode)
+	}
+	if spec.RemotePort < 0 || spec.RemotePort > 65535 {
+		return "", "", fmt.Errorf("invalid --port %d (expected 1..65535)", spec.RemotePort)
+	}
+	if spec.EnvFile != "" && spec.Transport == "http" {
+		return "", "", fmt.Errorf("--env-file is only supported with npx or binary transport")
+	}
+	if spec.LocalPorts != "" {
+		if spec.Transport == "http" {
+			return "", "", fmt.Errorf("--local-ports is not supported with --transport http (use npx or binary transport for localhost forwarding)")
+		}
+		parsedPorts, err := client.ParsePortCSV(spec.LocalPorts)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid --local-ports: %w", err)
+		}
+		parts := make([]string, len(parsedPorts))
+		for i, p := range parsedPorts {
+			parts[i] = strconv.Itoa(p)
+		}
+		spec.LocalPorts = strings.Join(parts, ",")
+	}
+	if spec.NPXPackage == "" {
+		spec.NPXPackage = defaultNPXPackage
+	}
+	if spec.RemotePort == 0 {
+		spec.RemotePort = client.DefaultRemotePort
+	}
+	if spec.SSHTarget == "" && spec.EnvFile == "" {
+		spec.SSHTarget = "<user@vps-host>"
+	}
+
+	defaultPath := defaultClientConfigHint(spec.Client)
+
+	if spec.Transport == "http" {
+		targetURL := spec.HTTPURL
+		if targetURL == "" {
+			targetURL = fmt.Sprintf("http://127.0.0.1:%d/mcp", spec.RemotePort)
+		}
+		if spec.Mode != "" && !strings.Contains(targetURL, "mode=") {
+			sep := "?"
+			if strings.Contains(targetURL, "?") {
+				sep = "&"
+			}
+			targetURL += sep + "mode=" + spec.Mode
+		}
+		return renderHTTPMCPConfig(spec.Client, targetURL, spec.ConnectKey), defaultPath, nil
+	}
+
+	cmd, cmdArgs, envMap := buildStdioMCPCommand(spec)
+	if spec.Client == "codex" {
+		return renderCodexStdioTOML(cmd, cmdArgs, envMap), defaultPath, nil
+	}
+
+	serverCfg := map[string]any{
+		"command": cmd,
+		"args":    cmdArgs,
+	}
+	if len(envMap) > 0 {
+		serverCfg["env"] = envMap
+	}
+	entry := map[string]any{
+		"mcpServers": map[string]any{
+			"agbr_kit": serverCfg,
+		},
+	}
+	raw, err := json.MarshalIndent(entry, "", "  ")
+	if err != nil {
+		return "", "", err
+	}
+	return string(raw), defaultPath, nil
+}
+
+func buildStdioMCPCommand(spec mcpConfigRenderSpec) (string, []string, map[string]string) {
+	var cmd string
+	var cmdArgs []string
+	envMap := map[string]string{}
+	if spec.EnvFile == "" {
+		envMap[client.EnvKey] = spec.ConnectKey
+	}
+	if spec.LocalPorts != "" {
+		envMap[client.EnvLocalPorts] = spec.LocalPorts
+	}
+
+	switch spec.Transport {
+	case "npx":
+		if spec.OS == "windows" {
+			cmd = "cmd"
+			cmdArgs = []string{"/c", "npx", "-y", "-q", spec.NPXPackage}
+		} else {
+			cmd = "npx"
+			cmdArgs = []string{"-y", "-q", spec.NPXPackage}
+		}
+		envMap["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
+		envMap["NPM_CONFIG_LOGLEVEL"] = "error"
+	default:
+		cmd = "agbr"
+		cmdArgs = []string{"mcp"}
+	}
+	if spec.EnvFile != "" {
+		cmdArgs = append(cmdArgs, "--env-file", spec.EnvFile)
+		if spec.SSHExplicit && spec.SSHTarget != "" {
+			cmdArgs = append(cmdArgs, "--ssh", spec.SSHTarget)
+		}
+	} else {
+		cmdArgs = append(cmdArgs, "--ssh", spec.SSHTarget)
+	}
+	if spec.RemotePort != client.DefaultRemotePort {
+		cmdArgs = append(cmdArgs, "--port", strconv.Itoa(spec.RemotePort))
+	}
+	if spec.Mode != "" {
+		cmdArgs = append(cmdArgs, "--mode", spec.Mode)
+	}
+	return cmd, cmdArgs, envMap
+}
+
+func renderHTTPMCPConfig(clientKind, targetURL, connectKey string) string {
+	if clientKind == "codex" {
+		return fmt.Sprintf("[mcp_servers.agbr_kit]\nurl = %q\nbearer_token_env_var = %q\n", targetURL, client.EnvKey)
+	}
+	serverObj := map[string]any{
+		"headers": map[string]string{
+			"Authorization": "Bearer " + connectKey,
+		},
+	}
+	switch clientKind {
+	case "antigravity":
+		serverObj["serverUrl"] = targetURL
+	case "claude":
+		serverObj["type"] = "http"
+		serverObj["url"] = targetURL
+	default:
+		serverObj["url"] = targetURL
+	}
+	raw, _ := json.MarshalIndent(map[string]any{
+		"mcpServers": map[string]any{
+			"agbr_kit": serverObj,
+		},
+	}, "", "  ")
+	return string(raw)
+}
+
+func renderCodexStdioTOML(cmd string, cmdArgs []string, envMap map[string]string) string {
+	quotedArgs := make([]string, len(cmdArgs))
+	for i, a := range cmdArgs {
+		quotedArgs[i] = strconv.Quote(a)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[mcp_servers.agbr_kit]\ncommand = %q\nargs = [%s]\n", cmd, strings.Join(quotedArgs, ", "))
+	if len(envMap) > 0 {
+		fmt.Fprintf(&b, "\n[mcp_servers.agbr_kit.env]\n")
+		keys := []string{client.EnvKey, client.EnvLocalPorts, "NPM_CONFIG_UPDATE_NOTIFIER", "NPM_CONFIG_LOGLEVEL"}
+		for _, k := range keys {
+			if v, ok := envMap[k]; ok {
+				fmt.Fprintf(&b, "%s = %q\n", k, v)
+			}
+		}
+	}
+	return b.String()
+}
+
+func defaultClientConfigHint(clientKind string) string {
+	switch clientKind {
+	case "cursor":
+		return "~/.cursor/mcp.json"
+	case "antigravity":
+		return "~/.gemini/antigravity/mcp_config.json"
+	case "codex":
+		return "~/.codex/config.toml"
+	default:
+		return "~/.claude.json"
+	}
+}

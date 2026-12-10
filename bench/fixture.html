@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>agbr_kit Heavy SPA Benchmark Fixture</title>
+<style>
+  body {
+    margin: 0;
+    padding: 20px;
+    background: #10131b;
+    color: #e7ebf4;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 16px;
+    padding: 12px 16px;
+    background: #181d29;
+    border-radius: 8px;
+    border: 1px solid #2b3347;
+  }
+  button {
+    background: #4f8cff;
+    color: #fff;
+    border: none;
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    max-width: 960px;
+    height: auto;
+    background: #141824;
+    border-radius: 8px;
+    border: 1px solid #2b3347;
+    margin-bottom: 16px;
+  }
+  #cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 8px;
+  }
+  .card {
+    background: #181d29;
+    border: 1px solid #262d3f;
+    border-radius: 6px;
+    padding: 8px;
+    font-size: 12px;
+  }
+  .card img {
+    width: 100%;
+    height: 48px;
+    object-fit: cover;
+    border-radius: 4px;
+    display: block;
+    margin-bottom: 6px;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>SPA Benchmark Dashboard</h1>
+      <div id="status">Initializing...</div>
+    </div>
+    <div>
+      <button id="action-btn" type="button">Run Action</button>
+      <span id="click-count" style="margin-left: 10px;">0</span>
+    </div>
+  </header>
+  <canvas id="bench-canvas" width="1280" height="720"></canvas>
+  <section id="cards" aria-label="Dashboard items"></section>
+
+  <script>
+    (() => {
+      // Allocate realistic SPA heap + image/canvas buffers (~80-120 MiB renderer footprint)
+      const heapBlocks = [];
+      for (let b = 0; b < 8; b++) {
+        const arr = new Uint8Array(4 * 1024 * 1024);
+        for (let i = 0; i < arr.length; i += 4096) arr[i] = (b + i) & 0xff;
+        heapBlocks.push(arr);
+      }
+      window.__agbrBenchHeap = heapBlocks;
+
+      const canvas = document.getElementById("bench-canvas");
+      const ctx = canvas.getContext("2d");
+      const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+      grad.addColorStop(0, "#1d2b53");
+      grad.addColorStop(0.5, "#3b5998");
+      grad.addColorStop(1, "#1b4332");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      for (let i = 0; i < 160; i++) {
+        ctx.fillStyle = `hsl(${(i * 19) % 360}, 65%, 55%)`;
+        const x = (i * 47) % (canvas.width - 60);
+        const y = (i * 31) % (canvas.height - 60);
+        ctx.fillRect(x, y, 48, 36);
+      }
+
+      // Create an offscreen raster data URL reused across SPA cards
+      const thumbCanvas = document.createElement("canvas");
+      thumbCanvas.width = 256;
+      thumbCanvas.height = 96;
+      const tctx = thumbCanvas.getContext("2d");
+      tctx.fillStyle = "#264653";
+      tctx.fillRect(0, 0, 256, 96);
+      tctx.fillStyle = "#e9c46a";
+      tctx.fillRect(16, 16, 224, 64);
+      const thumbUrl = thumbCanvas.toDataURL("image/png");
+
+      const cardsEl = document.getElementById("cards");
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < 300; i++) {
+        const card = document.createElement("article");
+        card.className = "card";
+        card.dataset.index = String(i);
+        const img = document.createElement("img");
+        img.src = thumbUrl;
+        img.alt = `Widget ${i}`;
+        const title = document.createElement("div");
+        title.textContent = `Metric Card #${i} — value ${(i * 137) % 1000}`;
+        card.appendChild(img);
+        card.appendChild(title);
+        frag.appendChild(card);
+      }
+      cardsEl.appendChild(frag);
+
+      let clicks = 0;
+      const btn = document.getElementById("action-btn");
+      const counter = document.getElementById("click-count");
+      btn.addEventListener("click", () => {
+        clicks += 1;
+        counter.textContent = String(clicks);
+        ctx.fillStyle = "#2ecc71";
+        ctx.fillRect(20 + clicks * 14, 20, 10, 10);
+      });
+
+      document.getElementById("status").textContent = "Ready";
+    })();
+  </script>
+</body>
+</html>

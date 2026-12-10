@@ -1,0 +1,117 @@
+{
+  "layers": [
+    "transport",
+    "auth",
+    "routing",
+    "sandbox",
+    "admission",
+    "playwright-mcp",
+    "browser"
+  ],
+  "codesByLayer": {
+    "transport": [
+      "ssh_passphrase_locked",
+      "ssh_host_key_unknown",
+      "ssh_auth_denied",
+      "ssh_connect_failed",
+      "local_connect_failed",
+      "protocol_mismatch",
+      "tunnel_closed"
+    ],
+    "auth": [
+      "key_missing",
+      "key_invalid",
+      "key_revoked",
+      "session_forbidden"
+    ],
+    "routing": [
+      "vpn_not_allowlisted",
+      "vpn_port_denied",
+      "vpn_domain_in_local_subnet",
+      "ssrf_ip_blocked",
+      "direct_port_denied",
+      "modeb_dial_failed"
+    ],
+    "sandbox": [
+      "upload_disabled_unsafe_root",
+      "upload_outside_root",
+      "upload_symlink_escape",
+      "upload_secret_denied",
+      "upload_not_regular_file",
+      "file_too_large",
+      "session_quota_exceeded",
+      "staging_disk_full"
+    ],
+    "admission": [
+      "memory_limit_reached",
+      "shm_limit_reached",
+      "disk_limit_reached",
+      "queue_full",
+      "queue_timeout"
+    ],
+    "playwright-mcp": [
+      "session_not_found",
+      "human_takeover_active",
+      "response_too_large",
+      "run_code_timeout",
+      "tool_execution_failed"
+    ],
+    "browser": [
+      "worker_launch_failed",
+      "seccomp_rejected",
+      "context_closed",
+      "max_pages_exceeded"
+    ]
+  },
+  "examples": [
+    {
+      "layer": "transport",
+      "code": "ssh_passphrase_locked",
+      "message": "SSH private key requires a passphrase under BatchMode=yes",
+      "correlationId": "corr-transport-1",
+      "remediation": "Run: ssh-add"
+    },
+    {
+      "layer": "auth",
+      "code": "key_revoked",
+      "message": "Connect key abcd2345 has been revoked",
+      "correlationId": "corr-auth-1",
+      "remediation": "Request a new connect key via agbr keys create and re-run agbr init"
+    },
+    {
+      "layer": "routing",
+      "code": "vpn_domain_in_local_subnet",
+      "message": "Target staging.internal.corp resolved to 10.20.5.14 inside connected subnet 10.20.0.0/16",
+      "correlationId": "corr-routing-1",
+      "remediation": "Run: agbr vpn add 10.20.0.0/16"
+    },
+    {
+      "layer": "sandbox",
+      "code": "upload_secret_denied",
+      "message": "Upload blocked by secret denylist rule (.env*): .env.local",
+      "correlationId": "corr-sandbox-1",
+      "remediation": "Move non-secret test fixtures outside denied filenames and retry"
+    },
+    {
+      "layer": "admission",
+      "code": "queue_timeout",
+      "message": "Timed out waiting 30000ms for a browser session slot",
+      "correlationId": "corr-admission-1",
+      "remediation": "Close idle sessions or increase server RAM budget"
+    },
+    {
+      "layer": "playwright-mcp",
+      "code": "human_takeover_active",
+      "message": "Interactive takeover is active on this session",
+      "correlationId": "corr-mcp-1",
+      "remediation": "Human took control of this session. Immediately call browser_wait_for_release to wait until the user releases control and receive a summary of what they did, then resume automatically."
+    },
+    {
+      "layer": "browser",
+      "code": "max_pages_exceeded",
+      "message": "Session reached MAX_PAGES_PER_SESSION limit (8)",
+      "correlationId": "corr-browser-1",
+      "remediation": "Close unused tabs before opening new pages"
+    }
+  ]
+}

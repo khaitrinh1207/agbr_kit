@@ -1,0 +1,301 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.png">
+  <img alt="agbr_kit — Remote Browser Sandbox for AI Agents" src="docs/assets/banner-dark.png" width="100%">
+</picture>
+
+<br>
+
+**Self-hosted remote Chromium browser sandbox for AI coding agents over MCP.**
+
+Give **Claude Code**, **Cursor**, **Antigravity**, and **Codex** isolated remote browsers on any Linux VPS or Docker host — with **zero-install `npx agbr_kit`**, **~1,050-token QuickJS-NG Code Mode**, **fail-closed `--local-ports` & corporate VPN forwarding**, and **zero-terminal Live View & Human Takeover**.
+
+<p>
+  <a href="https://github.com/khaitrinh1207/agbr_kit/actions/workflows/ci.yml"><img src="https://github.com/khaitrinh1207/agbr_kit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/khaitrinh1207/agbr_kit/releases"><img src="https://img.shields.io/github/v/release/khaitrinh1207/agbr_kit?color=2563eb" alt="Release"></a>
+  <a href="https://www.npmjs.com/package/agbr_kit"><img src="https://img.shields.io/npm/v/agbr_kit?color=cb3837" alt="npm"></a>
+  <a href="https://github.com/khaitrinh1207/agbr_kit/pkgs/container/agbr_kit-gateway"><img src="https://img.shields.io/badge/GHCR-multi--arch-0ea5e9" alt="GHCR"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-10b981" alt="License: Apache-2.0"></a>
+</p>
+
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#why-agbr_kit">Why agbr_kit?</a> ·
+  <a href="#code-mode--parallel-subagents">Code Mode</a> ·
+  <a href="#live-view--human-takeover">Live View</a> ·
+  <a href="#security-isolation">Security</a> ·
+  <a href="#server-operations">Operations</a> ·
+  <a href="#documentation">Docs</a>
+</p>
+
+</div>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.png">
+  <img alt="agbr_kit — Architecture & Security Isolation" src="docs/assets/architecture-dark.png" width="100%">
+</picture>
+
+---
+
+## Why agbr_kit?
+
+| Capability | **agbr_kit** | Local Playwright MCP | Cloud Browser SaaS |
+|---|---|---|---|
+| **MCP Context Footprint** | **~1,050 tokens** (6-tool QuickJS-NG **Code Mode**, or `--mode classic`) | ~12,000+ tokens (30+ tools) | ~12,000+ tokens |
+| **Workstation RAM / CPU** | **Offloaded to VPS** (elastic `WorkerPool` + cgroup v2 admission) | Heavy local Chromium instances | Offloaded |
+| **Localhost & Internal VPN** | **Built-in & fail-closed** (`--local-ports` Split-TLS + Mode B VPN) | Direct local access | Blocked or requires tunnel agent |
+| **CAPTCHA / 2FA / IME Takeover** | **Zero-terminal `browser_live_view`** (1-click Takeover + IME + automatic redacted resume) | Manual local window | Web dashboard |
+| **Security & Cost** | **Self-hosted Apache-2.0**, kernel-isolated `agbr-internal` (zero IMDS/internet route) | Shares host network & filesystem | Paid per minute; third-party data |
+
+---
+
+## Quick Start
+
+### 1. Deploy on a Linux VPS (or Local Docker Host)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | sh
+agbr setup -a
+```
+
+`install.sh` installs the CLI into `~/.local/bin` (or `/usr/local/bin` if already writable) without `sudo`. `agbr setup -a` runs non-root by default using `~/.agbr/server` — working seamlessly with `docker`-group users, macOS Docker Desktop/OrbStack/Colima, and Linux **Rootless Docker** (`AGBR_GATEWAY_UID=0`). On a blank Linux VPS without Docker yet, `setup -a` invokes `sudo` **once** to install Docker Engine + Compose v2 and add your user to `docker`, then completes in the same run (no re-login required). *(Root / cloud-init deployments continue to use `/var/lib/agbr`.)*
+
+### 2. Connect Your AI Coding Agent (No Client Install Required)
+
+Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP JSON block to **Claude Code**, **Cursor**, **Antigravity**, or **Codex**:
+
+```json
+{
+  "mcpServers": {
+    "agbr_kit": {
+      "command": "npx",
+      "args": ["-y", "-q", "agbr_kit", "--ssh", "user@your-vps", "--local-ports", "3000,5173"],
+      "env": {
+        "AGBR_KEY_FILE": "~/.agbr/vps.key",
+        "NPM_CONFIG_UPDATE_NOTIFIER": "false",
+        "NPM_CONFIG_LOGLEVEL": "error"
+      }
+    }
+  }
+}
+```
+
+- **Workspace `.env` file (optional):** replace flags with `["-y", "-q", "agbr_kit", "--env-file", "/path/to/.env"]` to load `AGBR_*` variables cleanly (unrelated secrets are ignored; see the [full `.env` & environment variable reference](#server-operations) below).
+- **Local Docker (no SSH):** use `"--ssh", "local"` (or `AGBR_SSH=local`) to dial `127.0.0.1:9300` directly.
+- **Classic Playwright toolset:** add `"--mode", "classic"` if an agent requires individual `@playwright/mcp` tools.
+- Remove `--local-ports 3000,5173` if remote Chromium does not need access to local frontend dev servers.
+
+<details>
+<summary><strong>Client config paths, CLI generator &amp; Direct Streamable HTTP <code>/mcp</code></strong></summary>
+
+Generate exact client snippets or test connectivity directly via `npx`:
+
+```bash
+npx -y -q agbr_kit mcp-config --ssh user@your-vps --client claude --local-ports 3000,5173
+npx -y -q agbr_kit mcp-config --transport http --url https://browser.example.com/mcp --client antigravity
+npx -y -q agbr_kit doctor --ssh user@your-vps
+```
+
+| Client | User Config Path | Generator Flag |
+|---|---|---|
+| **Claude Code** | `~/.claude.json` | `--client claude` |
+| **Cursor** | `~/.cursor/mcp.json` | `--client cursor` |
+| **Antigravity** | `~/.gemini/antigravity/mcp_config.json` *(CLI / headless workers: `~/.gemini/config/mcp_config.json`)* | `--client antigravity` |
+| **Codex** | `~/.codex/config.toml` | `--client codex` |
+| **Windows (`npx`)** | Same path under `%USERPROFILE%` | `--os windows` |
+
+For **Direct Streamable HTTP `/mcp`** behind a TLS reverse proxy (Caddy/Nginx/Tailscale Serve → `127.0.0.1:9300`, with `GATEWAY_ALLOWED_HOSTS` and `GATEWAY_ALLOWED_ORIGINS` set in `<stateDir>/.env`):
+
+```json
+{
+  "mcpServers": {
+    "agbr_kit": {
+      "type": "http",
+      "url": "https://browser.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${AGBR_KEY}" }
+    }
+  }
+}
+```
+
+> [!NOTE]
+> Direct HTTP `/mcp` does not support `--local-ports`, Mode B VPN routing, `browser_live_view`, or automatic local download staging. Use stdio `agbr_kit` over `yamux` for those capabilities.
+
+</details>
+
+---
+
+## Code Mode & Parallel Subagents
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/codemode-flow-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/codemode-flow-light.png">
+  <img alt="Code Mode, --local-ports Split-TLS & Human Takeover Sequence" src="docs/assets/codemode-flow-dark.png" width="100%">
+</picture>
+
+- **6 Compact Tools by Default**: `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, and `browser_close_context` run multi-step flows inside an isolated **QuickJS-NG WASM** sandbox (32 MiB heap, 2 s guest CPU budget, 200 ops/call) with `eval(fn)`, `RegExp` locators, cross-iframe ARIA refs, per-tab `console()` / `network()` / `websockets()`, `saveResponseBody()`, and `resetContext({ timezoneId, locale })`.
+- **Parallel Subagent & Swarm Isolation (`context`)**: Pass an optional `context: "<worker-id>"` on any tool call to multiplex isolated remote `BrowserContext`s, queues, uploads/downloads, and Live View tiles over one shared `yamux` tunnel (`browser_close_context` frees resources immediately).
+- **Localhost Split-TLS & Resilient Tunneling**: `--local-ports` exposes workstation HTTP/HTTPS/WSS dev servers fail-closed via an ephemeral Name-Constrained loopback CA without intercepting public or corporate TLS; transient SSH drops auto-reconnect (`1s -> 2s -> 4s -> 8s`) while permanent auth errors fail fast.
+
+---
+
+## Live View & Human Takeover
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/live-view-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/live-view-light.png">
+  <img alt="agbr_kit Live View — Multi-Agent Spotlight Grid, Exact Aspect Ratio & On-Demand Inspector" src="docs/assets/live-view-dark.png" width="100%">
+</picture>
+
+- **Zero-Terminal Multi-Agent Console**: Call `browser_live_view` in chat (or run `agbr ui`) to watch sessions at exact remote aspect ratio in **Focus** or **Grid** (`Spotlight`, `2×2`, `3×3`, `Auto`) with 0% idle streaming overhead. Live View defaults to fixed loopback port **`127.0.0.1:9333`** (`AGBR_UI_PORT` / `--ui-port`, `0`/`auto` for ephemeral, automatic fallback if busy) so theme/layout preferences persist, concurrent MCP sessions targeting the same server share that port, and MCP-hosted consoles auto-close after 5 minutes idle (`AGBR_UI_IDLE_TIMEOUT`).
+- **1-Click Takeover, IME & Automatic Resume**: Clicking **Take Control** pauses agent scripts immediately (`409 human_takeover_active`) with full mouse, keyboard, and Vietnamese/CJK IME input. Calling `browser_wait_for_release` pauses the agent cleanly and resumes automatically on release with a privacy-safe summary of human actions (passwords/OTPs strictly redacted).
+- **On-Demand Inspector & VPS Telemetry**: Expand **Inspect** anytime for Console, masked Network headers/bodies, and redacted Storage/Cookies, or click the topbar telemetry pill for live cgroup RAM, `/dev/shm`, CPU, worker capacity, and per-screen `HD` controls.
+
+---
+
+## Security Isolation
+
+| Layer | Enforcement |
+|---|---|
+| **Kernel Network Isolation** | `agbr-browser` (`UID 1002`, `cap_drop: [ALL]`, `chrome-seccomp.json`) attaches **only** to `agbr-internal` (`internal: true`) — zero direct internet or cloud IMDS (`169.254.169.254`) route. |
+| **Loopback-Locked Gateway** | `agbr-gateway` (~15 MB Go distroless) binds `127.0.0.1:9300`, rejects non-loopback `Host` headers (`403`), and keeps `keys.json` mounted read-only away from `agbr-browser`. |
+| **Per-Tunnel Split-Proxy & SSRF Pinning** | All Chromium egress exits via `agbr-gateway:3128` authenticated per `tunnelId`, with `net.Dialer.Control` SSRF IP pinning and default allowlist ports `80, 443`. |
+| **Workstation Upload Jail** | Go 1.24 `os.OpenRoot` jails `--upload-dir`, refuses `$HOME` / `/`, blocks secret patterns (`.env*`, `*.key`, `*.pem`, `.git`, `*credentials*`), and stops escaping symlinks. |
+| **Fail-Closed Rule Merging** | Committed `.agbr.json` can narrow `localPorts` or list internal domains, but can **never** widen `allowPorts`/`localPorts`, inject TLD wildcards (`*.com`, `*`), or set local TLS overrides. |
+
+---
+
+## Server Operations
+
+All day-2 lifecycle and key commands run **without `sudo`** against `~/.agbr/server` by default (root/cloud-init uses `/var/lib/agbr`; override via `--state-dir` or `AGBR_STATE_DIR`):
+
+```bash
+agbr status                   # Container state + live /health telemetry
+agbr logs -f                  # Stream agbr-gateway / agbr-browser logs
+agbr stop && agbr start
+agbr upgrade --version v1.0.0 # Pulls pinned images and verifies /health
+agbr destroy [--purge]        # Tear down stack (--purge removes state dir)
+
+# Zero-downtime connect keys (reloaded live within 2 s)
+agbr keys create --label ci-bot --print-config
+agbr keys list
+agbr keys rotate <kid>
+agbr keys revoke <kid>        # Immediately drops active tunnels & HTTP sessions
+```
+
+<details>
+<summary><strong>Migrating a legacy <code>sudo</code> install (<code>/var/lib/agbr</code>) to non-root</strong></summary>
+
+If you previously deployed with `sudo agbr setup -a`, commands auto-detect `/var/lib/agbr` and guide you. To migrate once to `~/.agbr/server` while **preserving all existing connect keys** (no workstation reconfiguration required):
+
+```bash
+sudo agbr stop --state-dir /var/lib/agbr
+mkdir -p ~/.agbr/server/keys && chmod 700 ~/.agbr/server/keys
+sudo cp /var/lib/agbr/keys/keys.json ~/.agbr/server/keys/keys.json
+sudo chown "$(id -u):$(id -g)" ~/.agbr/server/keys/keys.json && chmod 600 ~/.agbr/server/keys/keys.json
+agbr setup -a
+```
+
+After verifying `agbr status`, you can optionally remove the old directory (`sudo rm -rf /var/lib/agbr`) and any legacy `/usr/local/bin/agbr` binary if shadowing `~/.local/bin/agbr`.
+
+</details>
+
+<details>
+<summary><strong>Optional Configuration (<code>--env-file</code>, Environment Variables, Mode B VPN, Local TLS &amp; FIDO2 SSH)</strong></summary>
+
+#### 1. Shared Workspace `.env` File (`--env-file`)
+
+Pass `--env-file /path/to/.env` (repeatable) to `mcp`, `doctor`, `ui`, or `mcp-config` to keep connection details, VPN rules, and secrets out of MCP JSON configs. Only `AGBR_*` keys are parsed (unrelated variables are ignored and never injected into child processes), with precedence **CLI flags > process env > `--env-file` > `.agbr.json` / `profiles.json` > defaults**:
+
+```dotenv
+# Connection & authentication (never commit this file — chmod 600)
+AGBR_SSH=user@your-vps             # or "local" for same-host Docker
+AGBR_KEY=agbr_v1_<kid>_<secret>     # or set AGBR_KEY_FILE=~/.agbr/vps.key
+
+# Optional: private VPN routing (Mode B) & local FE dev forwarding
+AGBR_VPN_DOMAINS=staging.internal.corp,*.internal.corp
+AGBR_VPN_CIDRS=10.20.0.0/16
+AGBR_LOCAL_PORTS=3000,5173
+
+# Optional: browser persona, downloads & Live View tuning
+AGBR_DOWNLOAD_DIR=~/Downloads/agbr
+AGBR_TIMEZONE=UTC
+AGBR_LOCALE=en-US
+AGBR_UI_PORT=9333                  # default 9333; 0/auto for ephemeral
+```
+
+#### 2. Complete Client Environment Variable Reference
+
+| Variable | CLI Flag | Default | Description |
+|---|---|---|---|
+| `AGBR_SSH` | `--ssh` | — | SSH alias / `user@host`, or `local` (direct loopback without SSH) |
+| `AGBR_PORT` | `--port` (`--gateway-port` on `ui`) | `9300` | Remote `agbr-gateway` loopback port |
+| `AGBR_KEY` | *(env / `--env-file` only)* | — | Raw `agbr_v1_<kid>_<secret>` connect key (never passed via CLI `--key`) |
+| `AGBR_KEY_FILE` | `--key-file` | — | Path to `0600` connect key file (`~/` expanded) |
+| `AGBR_SSH_BIN` | — | `ssh` | Override OpenSSH executable path |
+| `AGBR_SSH_OPTS` | `--ssh-opt` *(repeatable)* | — | Comma-separated OpenSSH `-o Key=Value` options (e.g. `ProxyJump=bastion`) |
+| `AGBR_PROFILES_FILE` | `--profiles-file` | `~/.agbr/profiles.json` | Override saved profiles path (when using `--profile`) |
+| `AGBR_MODE` | `--mode` | `code` | MCP tool mode: `code` (6-tool QuickJS-NG) or `classic` (`@playwright/mcp`) |
+| `AGBR_SESSION_NAME` | `--session-name` | — | Default human-readable session label displayed in Live View |
+| `AGBR_TIMEZONE` | `--timezone` | Server default | Browser IANA `timezoneId` (e.g. `Asia/Ho_Chi_Minh`, `America/New_York`) |
+| `AGBR_LOCALE` | `--locale` | Server default | Browser BCP-47 `locale` (e.g. `vi-VN`, `en-US`) |
+| `AGBR_UPLOAD_DIR` | `--upload-dir` | Working dir | Root directory jailed via Go `os.OpenRoot` for `browser_file_upload` (`$HOME`/`/` refused) |
+| `AGBR_DOWNLOAD_DIR` | `--download-dir` | OS cache dir | Local directory where remote browser downloads are saved (`0600`, `~/` expanded) |
+| `AGBR_VPN_DOMAINS` | `.agbr.json` | `[]` | Comma-separated Mode B private domains / wildcards (`staging.internal.corp,*.internal.corp`) |
+| `AGBR_VPN_CIDRS` | `.agbr.json` | `[]` | Comma-separated Mode B private CIDRs (`10.20.0.0/16`) |
+| `AGBR_ALLOW_PORTS` | — | `80,443` | Comma-separated TCP ports allowed for Mode B VPN egress |
+| `AGBR_LOCAL_PORTS` | `--local-ports` | `[]` | Comma-separated workstation localhost ports (`3000,5173`) exposed over HTTP/HTTPS/WSS |
+| `AGBR_LOCAL_CA` | `--local-ca` | OS trust store | Comma-separated PEM CA bundle paths for local HTTPS/WSS (workstation-only) |
+| `AGBR_LOCAL_TLS_SPKI` | `--local-tls-spki` | — | Comma-separated leaf SPKI SHA-256 pins (`sha256/<base64>`) for local TLS (workstation-only) |
+| `AGBR_LOCAL_TLS_INSECURE_PORTS` | `--local-tls-insecure-ports` | `[]` | Comma-separated opt-in loopback ports skipping local TLS verify (workstation-only) |
+| `AGBR_UI_PORT` | `--ui-port` (`--port` on `ui`) | `9333` | Preferred Live View loopback port (`0`/`auto` = ephemeral; auto-falls back if busy) |
+| `AGBR_UI_IDLE_TIMEOUT` | — | `5m` | Auto-close MCP-hosted Live View after inactivity (`0`/`off` to disable) |
+| `AGBR_UI_NONCE_TTL_SEC` | — | `300` | Single-use Live View `?nonce=` link lifetime in seconds (`10..3600`) |
+| `AGBR_UI_REGISTRY_DIR` | — | OS cache dir | Owner-only (`0700`) discovery directory for cross-session Live View port sharing |
+
+#### 3. Mode B `.agbr.json` &amp; FIDO2 SSH
+
+- **Mode B Corporate / Staging Routing (`.agbr.json`):** alternatively manage project-scoped rules via CLI (live-reloaded within 2 s):
+  ```bash
+  npx -y -q agbr_kit vpn add staging.internal.corp
+  npx -y -q agbr_kit vpn add "*.internal.corp"
+  npx -y -q agbr_kit vpn add 10.20.0.0/16
+  ```
+- **FIDO2 / YubiKey SSH:** set `ControlMaster auto`, `ControlPath ~/.ssh/cm-%r@%h:%p`, and `ControlPersist 10m` in `~/.ssh/config` so MCP and Live View tunnels prompt once.
+
+</details>
+
+<details>
+<summary><strong>Troubleshooting Quick Reference</strong></summary>
+
+| Symptom / Error | Cause & Fix |
+|---|---|
+| `found existing agbr_kit stack at /var/lib/agbr` | Legacy `sudo` install detected — either keep using `sudo agbr ... --state-dir /var/lib/agbr` or migrate once to `~/.agbr/server` (see above). |
+| `Docker daemon socket permission denied` | Add your user to `docker` (`sudo usermod -aG docker "$USER" && newgrp docker`) or install [Rootless Docker](https://docs.docker.com/engine/security/rootless/). |
+| `tunnel_closed` | Auto-reconnects (`1s -> 2s -> 4s -> 8s`) with a fresh session; if exhausted, check `ssh <target> true` and `agbr status`. |
+| `ssh_passphrase_locked` / `ssh_host_key_unknown` | Unlock via `ssh-add`, accept host key once with `ssh <target> true`, verify `~/.ssh/config`. |
+| `key_missing` / `key_invalid` / `key_revoked` | Verify `AGBR_KEY_FILE` (`chmod 600`) and active keys via `agbr keys list`. |
+| `ssrf_ip_blocked` / `vpn_not_allowlisted` | Add port to `--local-ports`, add rule via `vpn add`, or run `npx -y -q agbr_kit doctor --ssh <target>`. |
+
+</details>
+
+---
+
+## Documentation
+
+- **Architecture & Security Boundaries:** [docs/architecture.md](docs/architecture.md)
+- **Live View UI & Streaming Design:** [docs/ui-design.md](docs/ui-design.md)
+- **Portable Agent Skills:** [skills/agbr-kit-mcp/SKILL.md](skills/agbr-kit-mcp/SKILL.md) (remote browser control) · [skills/agbr-kit-setup/SKILL.md](skills/agbr-kit-setup/SKILL.md) (deployment & ops)
+- **npm Launcher Package:** [agbr_kit](https://www.npmjs.com/package/agbr_kit) ([packages/mcp-launcher/README.md](packages/mcp-launcher/README.md))
+- **Contributing, Local Dev & Security:** [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+
+---
+
+## License & Attribution
+
+Licensed under the [Apache License, Version 2.0](LICENSE) — Copyright 2026 **Khai Trinh** ([github.com/khaitrinh1207/agbr_kit](https://github.com/khaitrinh1207/agbr_kit)).
+
+Redistributions, forks, and derivative works **must** retain [LICENSE](LICENSE) and [NOTICE](NOTICE), credit the original author and repository, and clearly indicate any modifications made to the original source (Apache-2.0 §4). For formal citations, see [CITATION.cff](CITATION.cff).

@@ -1,0 +1,326 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      npm_only_tag:
+        description: "Optional existing release tag (e.g. v1.0.0) to publish only agbr_kit packages to npm"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  GATEWAY_IMAGE: ghcr.io/khaitrinh1207/agbr_kit-gateway
+  BROWSER_IMAGE: ghcr.io/khaitrinh1207/agbr_kit-browser
+
+jobs:
+  build-images:
+    name: Build & Smoke-Test Images (${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || inputs.npm_only_tag == ''
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute release version
+        id: ver
+        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push agbr-gateway (${{ matrix.arch }})
+        id: gw
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile.gateway
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.GATEWAY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            VERSION=${{ steps.ver.outputs.value }}
+
+      - name: Build agbr-browser locally for native Chromium smoke test (${{ matrix.arch }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile.browser
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: agbr-browser:smoke-${{ matrix.arch }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.value }}
+
+      - name: Run native Chromium smoke test (${{ matrix.arch }})
+        run: |
+          docker run --rm --shm-size=1024m \
+            --security-opt seccomp=./deploy/chrome-seccomp.json \
+            -e AGBR_RUN_CHROMIUM_TESTS=1 \
+            -v "$PWD/server/test:/app/test:ro" \
+            -v "$PWD/contracts:/contracts:ro" \
+            agbr-browser:smoke-${{ matrix.arch }} \
+            node --test '/app/test/*.test.mjs'
+
+      - name: Push agbr-browser (${{ matrix.arch }})
+        id: br
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile.browser
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.BROWSER_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            VERSION=${{ steps.ver.outputs.value }}
+
+      - name: Export per-arch digests
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s\n' "${{ steps.gw.outputs.digest }}" > "/tmp/digests/gateway-${{ matrix.arch }}.digest"
+          printf '%s\n' "${{ steps.br.outputs.digest }}" > "/tmp/digests/browser-${{ matrix.arch }}.digest"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*.digest
+
+  merge-manifests:
+    name: Create Multi-Arch Manifest Lists
+    runs-on: ubuntu-24.04
+    needs: [build-images]
+    outputs:
+      gateway_digest: ${{ steps.merge.outputs.gateway_digest }}
+      browser_digest: ${{ steps.merge.outputs.browser_digest }}
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Merge multi-arch manifests and capture manifest-list digests
+        id: merge
+        run: |
+          set -euo pipefail
+          GW_AMD64="$(cat /tmp/digests/gateway-amd64.digest)"
+          GW_ARM64="$(cat /tmp/digests/gateway-arm64.digest)"
+          BR_AMD64="$(cat /tmp/digests/browser-amd64.digest)"
+          BR_ARM64="$(cat /tmp/digests/browser-arm64.digest)"
+          TAG="${GITHUB_REF_NAME}"
+
+          GW_TAG_ARGS=(-t "${GATEWAY_IMAGE}:${TAG}")
+          BR_TAG_ARGS=(-t "${BROWSER_IMAGE}:${TAG}")
+          if [[ "${GITHUB_REF}" == refs/tags/v* && "${TAG}" != *-* ]]; then
+            GW_TAG_ARGS+=(-t "${GATEWAY_IMAGE}:v1")
+            BR_TAG_ARGS+=(-t "${BROWSER_IMAGE}:v1")
+          fi
+
+          docker buildx imagetools create \
+            "${GW_TAG_ARGS[@]}" \
+            "${GATEWAY_IMAGE}@${GW_AMD64}" \
+            "${GATEWAY_IMAGE}@${GW_ARM64}"
+
+          docker buildx imagetools create \
+            "${BR_TAG_ARGS[@]}" \
+            "${BROWSER_IMAGE}@${BR_AMD64}" \
+            "${BROWSER_IMAGE}@${BR_ARM64}"
+
+          GW_LIST_DIGEST="$(docker buildx imagetools inspect "${GATEWAY_IMAGE}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          BR_LIST_DIGEST="$(docker buildx imagetools inspect "${BROWSER_IMAGE}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "gateway_digest=${GW_LIST_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "browser_digest=${BR_LIST_DIGEST}" >> "$GITHUB_OUTPUT"
+
+  build-cli:
+    name: Cross-Compile Static CLI & Publish Release
+    runs-on: ubuntu-24.04
+    needs: [merge-manifests]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Build 5-platform agbr binaries with pinned image digests
+        env:
+          GW_DIGEST: ${{ needs.merge-manifests.outputs.gateway_digest }}
+          BR_DIGEST: ${{ needs.merge-manifests.outputs.browser_digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VER="${GITHUB_REF_NAME#v}"
+          LDFLAGS="-s -w -X main.version=${VER} -X github.com/khaitrinh1207/agbr_kit/internal/setup.GatewayImageDigest=${GW_DIGEST} -X github.com/khaitrinh1207/agbr_kit/internal/setup.BrowserImageDigest=${BR_DIGEST}"
+          for pair in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do
+            os="${pair%/*}"; arch="${pair#*/}"
+            ext=""
+            [ "$os" = "windows" ] && ext=".exe"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="$LDFLAGS" \
+              -o "dist/agbr_kit-${os}-${arch}${ext}" ./cmd/agbr
+          done
+          (cd dist && sha256sum agbr_kit-* > SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Upload CLI binaries for npm packaging
+        uses: actions/upload-artifact@v7
+        with:
+          name: cli-binaries
+          path: dist/agbr_kit-*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+
+  publish-npm:
+    name: Publish agbr_kit Launcher to npm
+    runs-on: ubuntu-24.04
+    needs: [build-cli]
+    if: >-
+      !cancelled() &&
+      github.repository == 'khaitrinh1207/agbr_kit' &&
+      vars.DISABLE_NPM_PUBLISH != 'true' &&
+      (
+        (startsWith(github.ref, 'refs/tags/v') && needs.build-cli.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.npm_only_tag != '' && needs.build-cli.result == 'skipped')
+      )
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Resolve and validate release tag
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_NPM_ONLY_TAG: ${{ inputs.npm_only_tag }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_NPM_ONLY_TAG}" ]; then
+            TAG="${INPUT_NPM_ONLY_TAG}"
+            SOURCE="release"
+          else
+            TAG="${REF_NAME}"
+            SOURCE="artifact"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format (expected vX.Y.Z or vX.Y.Z-prerelease): ${TAG}"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "source=${SOURCE}" >> "$GITHUB_OUTPUT"
+
+      - name: Download CLI binaries from workflow artifact
+        if: steps.target.outputs.source == 'artifact'
+        uses: actions/download-artifact@v8
+        with:
+          name: cli-binaries
+          path: dist
+
+      - name: Download and verify CLI binaries from GitHub Release
+        if: steps.target.outputs.source == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "${TARGET_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir dist \
+            --pattern 'agbr_kit-*' \
+            --pattern 'SHA256SUMS.txt'
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Stage and audit agbr_kit and 5 platform packages
+        env:
+          TARGET_VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          node packages/mcp-launcher/scripts/stage-platform-pkgs.mjs \
+            --dist dist \
+            --out dist-npm \
+            --version "${TARGET_VERSION}"
+          for dir in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 root; do
+            npm pack "./dist-npm/${dir}" --dry-run
+          done
+
+      - name: Publish platform packages then root launcher
+        env:
+          TARGET_TAG: ${{ steps.target.outputs.tag }}
+          TARGET_VERSION: ${{ steps.target.outputs.version }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "Using Node $(node -v) and npm $(npm -v)"
+
+          AUTH_RC=""
+          cleanup() {
+            if [ -n "${AUTH_RC}" ]; then
+              rm -f "${AUTH_RC}"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "Authenticating with NPM_TOKEN secret (bootstrap/token mode)."
+            AUTH_RC="$(mktemp)"
+            chmod 600 "${AUTH_RC}"
+            printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "${AUTH_RC}"
+            export NPM_CONFIG_USERCONFIG="${AUTH_RC}"
+          else
+            echo "NPM_TOKEN not set; authenticating with npm Trusted Publishing (GitHub OIDC)."
+            unset NODE_AUTH_TOKEN
+            if ! node -e 'const [maj,min,pat]=process.argv[1].split(".").map(Number); process.exit((maj>11||(maj===11&&min>5)||(maj===11&&min===5&&pat>=1))?0:1)' "$(npm -v)"; then
+              echo "::error::npm >= 11.5.1 is required for OIDC Trusted Publishing"
+              exit 1
+            fi
+          fi
+
+          DIST_TAG="latest"
+          if [[ "${TARGET_TAG}" == *-* ]]; then
+            DIST_TAG="next"
+          fi
+
+          for dir in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 root; do
+            PKG_NAME="$(node -p "JSON.parse(require('node:fs').readFileSync('dist-npm/${dir}/package.json', 'utf8')).name")"
+            if npm view "${PKG_NAME}@${TARGET_VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+              echo "Skipping ${PKG_NAME}@${TARGET_VERSION} (already published)"
+              continue
+            fi
+            npm publish "./dist-npm/${dir}" \
+              --registry=https://registry.npmjs.org \
+              --access public \
+              --provenance \
+              --tag "${DIST_TAG}"
+          done

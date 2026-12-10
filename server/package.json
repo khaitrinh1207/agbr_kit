@@ -1,0 +1,29 @@
+{
+  "name": "agbr_kit-server",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Khai Trinh",
+    "url": "https://github.com/khaitrinh1207"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@playwright/mcp": "0.0.84",
+    "playwright-core": "1.65.2",
+    "quickjs-emscripten-core": "0.32.0"
+  },
+  "overrides": {
+    "playwright": "1.65.2",
+    "playwright-core": "1.65.2"
+  }
+}

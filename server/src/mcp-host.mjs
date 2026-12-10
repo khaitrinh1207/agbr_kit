@@ -1,0 +1,1999 @@
+// Copyright 2026 Khai Trinh
+// SPDX-License-Identifier: Apache-2.0
+
+import { AsyncLocalStorage } from "node:async_hooks";
+import crypto from "node:crypto";
+import EventEmitter from "node:events";
+import path from "node:path";
+import playwrightMcp from "@playwright/mcp";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { CodeModeExecutor } from "./codemode/executor.mjs";
+import { createCodeModeServer } from "./codemode/server.mjs";
+import { ERROR_CODES, LAYERS, StructuredError, sendJsonResponse } from "./errors.mjs";
+import { TakeoverJournal, captureSessionPageSnapshot } from "./takeover-journal.mjs";
+import {
+  BROWSER_VIRTUAL_ORIGIN,
+  MAX_AGENT_FIELD_LEN,
+  parsePositiveInt,
+  readJsonBody,
+  sanitizeLabel,
+  sanitizeSessionName,
+  validateLocale,
+  validateTimezoneId,
+} from "./utils.mjs";
+
+const { createConnection: defaultCreateConnection } = playwrightMcp;
+
+export const MAX_MCP_REQUEST_BYTES = 2 * 1024 * 1024;
+export const MAX_MCP_RESPONSE_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
+export const DEFAULT_VIEWER_PIN_MAX_MS = 4 * 60 * 60_000;
+export const DEFAULT_VIEWER_DECAY_GRACE_MS = 5 * 60_000;
+export const DEFAULT_RUN_CODE_TIMEOUT_MS = 60_000;
+export const DEFAULT_TAKEOVER_IDLE_MS = 5 * 60_000;
+export const TAKEOVER_DRAIN_WAIT_MS = 5_000;
+export const DEFAULT_TOOL_MODE = "code";
+const PAGE_TITLE_TIMEOUT_MS = 200;
+const MAX_HEARTBEAT_BATCH = 64;
+const JSON_RPC_SERVER_ERROR = -32000;
+const DEFAULT_TAKEOVER_WAIT_MS = 45_000;
+const MIN_TAKEOVER_WAIT_MS = 250;
+const MAX_TAKEOVER_WAIT_MS = 300_000;
+const CLOSE_FINALIZE_WAIT_MS = 300;
+const TAKEOVER_REMEDIATION =
+  "Human took control of this session. Immediately call browser_wait_for_release to wait until the user releases control and receive a summary of what they did, then resume automatically.";
+
+function toPublicTakeoverRecord(rec) {
+  if (!rec) return null;
+  return {
+    takeoverId: rec.takeoverId,
+    reason: rec.reason,
+    startedAt: rec.startedAt,
+    releasedAt: rec.releasedAt,
+    durationMs: rec.durationMs,
+    before: rec.before,
+    after: rec.after,
+    humanActions: rec.humanActions,
+  };
+}
+
+function normalizeToolMode(raw, fallback = DEFAULT_TOOL_MODE) {
+  const mode = String(raw || "").trim().toLowerCase();
+  if (mode === "code" || mode === "classic") return mode;
+  return fallback;
+}
+
+class BufferedHttpResponse extends EventEmitter {
+  constructor() {
+    super();
+    this.statusCode = 200;
+    this.headers = new Map();
+    this.headersSent = false;
+    this.writableEnded = false;
+    this.chunks = [];
+    this.totalBytes = 0;
+    this.donePromise = new Promise((resolve) => {
+      this._resolveDone = resolve;
+    });
+  }
+
+  setHeader(name, value) {
+    this.headers.set(String(name).toLowerCase(), value);
+  }
+
+  getHeader(name) {
+    return this.headers.get(String(name).toLowerCase());
+  }
+
+  hasHeader(name) {
+    return this.headers.has(String(name).toLowerCase());
+  }
+
+  removeHeader(name) {
+    this.headers.delete(String(name).toLowerCase());
+  }
+
+  writeHead(statusCode, reasonOrHeaders, maybeHeaders) {
+    this.statusCode = statusCode;
+    const hdrs = typeof reasonOrHeaders === "object" && reasonOrHeaders !== null ? reasonOrHeaders : maybeHeaders;
+    if (hdrs) {
+      for (const [k, v] of Object.entries(hdrs)) {
+        this.setHeader(k, v);
+      }
+    }
+    this.headersSent = true;
+    return this;
+  }
+
+  flushHeaders() {
+    this.headersSent = true;
+  }
+
+  write(chunk, encoding) {
+    if (this.writableEnded) return false;
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : chunk instanceof Uint8Array
+      ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+      : Buffer.from(String(chunk), encoding || "utf8");
+    this.chunks.push(buf);
+    this.totalBytes += buf.length;
+    return true;
+  }
+
+  end(chunk, encoding, cb) {
+    if (typeof chunk === "function") {
+      cb = chunk;
+      chunk = undefined;
+    } else if (typeof encoding === "function") {
+      cb = encoding;
+      encoding = undefined;
+    }
+    if (chunk !== undefined && chunk !== null) {
+      this.write(chunk, encoding);
+    }
+    this.headersSent = true;
+    this.writableEnded = true;
+    this.emit("finish");
+    this.emit("close");
+    this._resolveDone();
+    cb?.();
+    return this;
+  }
+
+  bodyBuffer() {
+    return Buffer.concat(this.chunks, this.totalBytes);
+  }
+}
+
+function runCodeTimeoutForCall(body, baseTimeoutMs) {
+  if (!body || body.method !== "tools/call") return 0;
+  const name = body.params?.name;
+  // Give browser_execute a +15s backstop so internal wall timeout + post-script flushDownloads(10s) settle cleanly.
+  if (name === "browser_execute") return baseTimeoutMs + 15_000;
+  if (name === "browser_run_code_unsafe" || name === "browser_run_code") return baseTimeoutMs;
+  return 0;
+}
+
+function parseBoolEnv(raw, fallback) {
+  const val = String(raw ?? "").trim().toLowerCase();
+  if (!val) return fallback;
+  if (val === "false" || val === "0" || val === "no") return false;
+  if (val === "true" || val === "1" || val === "yes") return true;
+  return fallback;
+}
+
+function formatSafeToolCallAction(toolName, args, nowIso) {
+  const name = sanitizeLabel(toolName, 64);
+  let detail = "";
+  if (args && typeof args === "object") {
+    if (toolName === "browser_navigate" && typeof args.url === "string") {
+      try {
+        const u = new URL(args.url.trim());
+        if (u.protocol === "http:" || u.protocol === "https:") {
+          detail = sanitizeLabel(`${u.origin}${u.pathname}`, 96);
+        }
+      } catch {
+        /* ignore */
+      }
+    } else if (toolName === "browser_click") {
+      if (typeof args.element === "string" && args.element.trim()) {
+        detail = sanitizeLabel(args.element, 64);
+      } else if (typeof args.ref === "string" && args.ref.trim()) {
+        detail = sanitizeLabel(`ref:${args.ref}`, 32);
+      }
+    }
+  }
+  return {
+    name,
+    ...(detail ? { detail } : {}),
+    at: nowIso,
+  };
+}
+
+function makeJsonRpcError(id, structuredErr) {
+  return {
+    jsonrpc: "2.0",
+    id: id ?? null,
+    error: {
+      code: JSON_RPC_SERVER_ERROR,
+      message: structuredErr.message,
+      data: structuredErr.toJSON(),
+    },
+  };
+}
+
+export class McpHost {
+  constructor({
+    admission,
+    pool,
+    files,
+    createConnection = defaultCreateConnection,
+    createTransport = null,
+    toolMode = normalizeToolMode(process.env.MCP_TOOL_MODE, DEFAULT_TOOL_MODE),
+    allowModeOverride = parseBoolEnv(process.env.MCP_ALLOW_MODE_OVERRIDE, true),
+    codeExecutor = null,
+    sessionTtlMs = parsePositiveInt(process.env.SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS),
+    viewerPinMaxMs = parsePositiveInt(process.env.VIEWER_PIN_MAX_MS, DEFAULT_VIEWER_PIN_MAX_MS),
+    viewerDecayGraceMs = parsePositiveInt(process.env.VIEWER_DECAY_GRACE_MS, DEFAULT_VIEWER_DECAY_GRACE_MS),
+    runCodeTimeoutMs = parsePositiveInt(process.env.RUN_CODE_TIMEOUT_MS, DEFAULT_RUN_CODE_TIMEOUT_MS),
+    takeoverIdleMs = parsePositiveInt(process.env.TAKEOVER_IDLE_MS, DEFAULT_TAKEOVER_IDLE_MS),
+    maxResponseBytes = parsePositiveInt(process.env.MAX_MCP_RESPONSE_BYTES, MAX_MCP_RESPONSE_BYTES),
+    defaultTimezoneId = process.env.DEFAULT_TIMEZONE || "",
+    defaultLocale = process.env.DEFAULT_LOCALE || "",
+  }) {
+    this.admission = admission;
+    this.pool = pool;
+    this.files = files;
+    this.createConnection = createConnection;
+    this.toolMode = normalizeToolMode(toolMode, DEFAULT_TOOL_MODE);
+    this.allowModeOverride = Boolean(allowModeOverride);
+    this.codeExecutor = codeExecutor;
+    this.ownsCodeExecutor = !codeExecutor;
+    this.requestSignalStore = new AsyncLocalStorage();
+    this.createTransport =
+      createTransport ||
+      ((sessionId) =>
+        new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => sessionId,
+          enableJsonResponse: true,
+        }));
+    this.sessionTtlMs = sessionTtlMs;
+    this.viewerPinMaxMs = viewerPinMaxMs;
+    this.viewerDecayGraceMs = viewerDecayGraceMs;
+    this.runCodeTimeoutMs = runCodeTimeoutMs;
+    this.takeoverIdleMs = takeoverIdleMs;
+    this.maxResponseBytes = maxResponseBytes;
+    this.defaultTimezoneId = "";
+    this.defaultLocale = "";
+    if (String(defaultTimezoneId || "").trim()) {
+      try {
+        this.defaultTimezoneId = validateTimezoneId(defaultTimezoneId);
+      } catch (err) {
+        process.stderr.write(`[mcp-host] warning: ignoring invalid DEFAULT_TIMEZONE: ${err.message}\n`);
+      }
+    }
+    if (String(defaultLocale || "").trim()) {
+      try {
+        this.defaultLocale = validateLocale(defaultLocale);
+      } catch (err) {
+        process.stderr.write(`[mcp-host] warning: ignoring invalid DEFAULT_LOCALE: ${err.message}\n`);
+      }
+    }
+
+    this.sessions = new Map();
+    this.tunnelLocalPorts = new Map();
+    this.initializingTunnels = new Map();
+    this.pageTitleCache = new WeakMap();
+    this.ttlTimer = setInterval(() => {
+      void this.reapExpiredSessions();
+    }, 15_000);
+    this.ttlTimer.unref?.();
+  }
+
+  getSessionForClient(sessionId, clientId) {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.closed) {
+      throw new StructuredError({
+        layer: LAYERS.PLAYWRIGHT_MCP,
+        code: "session_not_found",
+        message: `MCP session not found: ${sessionId}`,
+        httpStatus: 404,
+      });
+    }
+    if (!clientId || session.clientId !== clientId) {
+      throw new StructuredError({
+        layer: LAYERS.AUTH,
+        code: "session_forbidden",
+        message: "Session does not belong to caller clientId",
+        httpStatus: 403,
+      });
+    }
+    return session;
+  }
+
+  #enqueueLoopbackPermission(session, enabled) {
+    const run = async () => {
+      if (session.closed || !session.setLoopbackPermission) return;
+      try {
+        await session.setLoopbackPermission(Boolean(enabled));
+      } catch (firstErr) {
+        if (session.closed || !session.setLoopbackPermission) return;
+        try {
+          // WorkerPool resets stale worker.cdpSession on send error; one retry recovers cleanly.
+          await session.setLoopbackPermission(Boolean(enabled));
+        } catch (retryErr) {
+          console.error(
+            `[agbr-browser] warning: failed setting loopback-network=${Boolean(enabled)} for session ${session.id}:`,
+            retryErr || firstErr
+          );
+        }
+      }
+    };
+    const next = session.permChain.then(run, run);
+    session.permChain = next.catch(() => {});
+    return next;
+  }
+
+  #getRequestContext() {
+    const store = this.requestSignalStore.getStore();
+    return store && typeof store === "object" && "signal" in store ? store : null;
+  }
+
+  #getRequestSignal() {
+    const store = this.requestSignalStore.getStore();
+    if (!store) return null;
+    return typeof store === "object" && "signal" in store ? store.signal : store;
+  }
+
+  #recordRequestAckedTakeover(takeoverId) {
+    const ctx = this.#getRequestContext();
+    if (ctx && takeoverId !== undefined && takeoverId !== null) {
+      ctx.ackedTakeoverId = takeoverId;
+    }
+  }
+
+  restoreUnacknowledgedTakeover(session, takeoverId) {
+    if (!session || takeoverId === undefined || takeoverId === null) return false;
+    const rec = session.lastCompletedTakeover;
+    if (!rec || rec.takeoverId !== takeoverId || !rec.acknowledged) return false;
+    if (typeof rec._waiterConsumers === "number" && rec._waiterConsumers > 1) {
+      rec._waiterConsumers -= 1;
+      return false;
+    }
+    rec._waiterConsumers = 0;
+    rec.acknowledged = false;
+    session.pendingTakeoverDownloads = null;
+    return true;
+  }
+
+  restoreUnacknowledgedTakeoverForClient(sessionId, clientId, takeoverId) {
+    try {
+      const session = this.getSessionForClient(sessionId, clientId);
+      return this.restoreUnacknowledgedTakeover(session, takeoverId);
+    } catch {
+      return false;
+    }
+  }
+
+  async #ensureContext(session) {
+    if (session.closed) {
+      throw new StructuredError({
+        layer: LAYERS.BROWSER,
+        code: ERROR_CODES.CONTEXT_CLOSED,
+        message: "Session is already closed",
+        httpStatus: 404,
+      });
+    }
+    if (session.context) return session.context;
+    if (session.contextPromise) return session.contextPromise;
+
+    const reqSignal = this.#getRequestSignal();
+    const signal = reqSignal
+      ? AbortSignal.any([session.abortController.signal, reqSignal])
+      : session.abortController.signal;
+
+    session.contextPromise = (async () => {
+      const releaseSlot = await this.admission.acquireSlot(signal);
+      if (session.closed) {
+        releaseSlot();
+        throw new StructuredError({
+          layer: LAYERS.BROWSER,
+          code: ERROR_CODES.CONTEXT_CLOSED,
+          message: "Session closed while waiting for admission slot",
+          httpStatus: 404,
+        });
+      }
+      try {
+        const allowLoopback = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
+        const acquired = await this.pool.acquireContext({
+          proxyUrl: session.proxyUrl,
+          allowLoopbackNetwork: allowLoopback,
+          timezoneId: session.timezoneId || "",
+          locale: session.locale || "",
+        });
+        if (session.closed) {
+          await acquired.release();
+          releaseSlot();
+          throw new StructuredError({
+            layer: LAYERS.BROWSER,
+            code: ERROR_CODES.CONTEXT_CLOSED,
+            message: "Session closed during context acquisition",
+            httpStatus: 404,
+          });
+        }
+        session.releaseSlot = releaseSlot;
+        session.releaseContext = acquired.release;
+        session.setLoopbackPermission = acquired.setLoopbackPermission || null;
+        session.context = acquired.context;
+        const latestAllow = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
+        if (latestAllow !== allowLoopback && session.setLoopbackPermission) {
+          await this.#enqueueLoopbackPermission(session, latestAllow);
+        }
+        return session.context;
+      } catch (err) {
+        releaseSlot();
+        throw err;
+      }
+    })();
+
+    try {
+      return await session.contextPromise;
+    } catch (err) {
+      session.contextPromise = null;
+      throw err;
+    }
+  }
+
+  async resetSessionContext(
+    session,
+    { timezoneId = "", locale = "", flushDownloads = null, onContextReplaced = null, ensureInitialPage = null } = {}
+  ) {
+    const resolvedTimezoneId = timezoneId || this.defaultTimezoneId || "";
+    const resolvedLocale = locale || this.defaultLocale || "";
+    // Serialize concurrent resetSessionContext calls so two resets never race on context/slot teardown.
+    while (session.resetInFlight) {
+      await session.resetInFlight.catch(() => {});
+    }
+    if (session.closed) {
+      throw new StructuredError({
+        layer: LAYERS.BROWSER,
+        code: ERROR_CODES.CONTEXT_CLOSED,
+        message: "Browser session is closed",
+        httpStatus: 404,
+      });
+    }
+    if (session.contextPromise && !session.context) {
+      await session.contextPromise.catch(() => {});
+    }
+    if (session.closed) {
+      throw new StructuredError({
+        layer: LAYERS.BROWSER,
+        code: ERROR_CODES.CONTEXT_CLOSED,
+        message: "Browser session is closed",
+        httpStatus: 404,
+      });
+    }
+    if (!session.context) {
+      session.timezoneId = resolvedTimezoneId;
+      session.locale = resolvedLocale;
+      return {
+        ok: true,
+        reset: false,
+        timezoneId: resolvedTimezoneId || null,
+        locale: resolvedLocale || null,
+      };
+    }
+
+    let resolveGate;
+    let rejectGate;
+    const resetGate = new Promise((resolve, reject) => {
+      resolveGate = resolve;
+      rejectGate = reject;
+    });
+    // Prevent unhandled rejection if no concurrent caller awaits session.contextPromise during a failed reset.
+    resetGate.catch(() => {});
+
+    const runReset = async () => {
+      if (flushDownloads) {
+        await flushDownloads();
+      }
+      await session.permChain;
+
+      // Suspend active Live View stream BEFORE closing the old BrowserContext so clientWs stays open.
+      const activeStream = session.activeStream;
+      if (activeStream?.suspendForContextReset) {
+        await activeStream.suspendForContextReset();
+      }
+
+      // Install resetGate as session.contextPromise BEFORE clearing session.context so concurrent
+      // #ensureContext() callers wait for the reset instead of acquiring a duplicate slot/context.
+      const oldRelease = session.releaseContext;
+      session.contextPromise = resetGate;
+      session.context = null;
+      session.releaseContext = null;
+      session.setLoopbackPermission = null;
+      if (oldRelease) {
+        await oldRelease().catch(() => {});
+      }
+
+      session.timezoneId = resolvedTimezoneId;
+      session.locale = resolvedLocale;
+
+      if (session.closed) {
+        session.contextPromise = null;
+        if (session.releaseSlot) {
+          session.releaseSlot();
+          session.releaseSlot = null;
+        }
+        activeStream?.cleanup?.("Session closed");
+        const closedErr = new StructuredError({
+          layer: LAYERS.BROWSER,
+          code: ERROR_CODES.CONTEXT_CLOSED,
+          message: "Session closed during context reset",
+          httpStatus: 404,
+        });
+        rejectGate(closedErr);
+        throw closedErr;
+      }
+
+      const allowLoopback = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
+      let acquired;
+      try {
+        acquired = await this.pool.acquireContext({
+          proxyUrl: session.proxyUrl,
+          allowLoopbackNetwork: allowLoopback,
+          timezoneId: session.timezoneId || "",
+          locale: session.locale || "",
+        });
+      } catch (err) {
+        // Release the admission slot on failure because session.context is now null; next ensureContext acquires cleanly.
+        session.contextPromise = null;
+        if (session.releaseSlot) {
+          session.releaseSlot();
+          session.releaseSlot = null;
+        }
+        if (session.activeStream === activeStream && activeStream) {
+          activeStream.cleanup("Context reset failed");
+        }
+        rejectGate(err);
+        throw err;
+      }
+
+      if (session.closed) {
+        session.contextPromise = null;
+        await acquired.release().catch(() => {});
+        if (session.releaseSlot) {
+          session.releaseSlot();
+          session.releaseSlot = null;
+        }
+        activeStream?.cleanup?.("Session closed");
+        const closedErr = new StructuredError({
+          layer: LAYERS.BROWSER,
+          code: ERROR_CODES.CONTEXT_CLOSED,
+          message: "Session closed during context reset",
+          httpStatus: 404,
+        });
+        rejectGate(closedErr);
+        throw closedErr;
+      }
+
+      session.context = acquired.context;
+      session.releaseContext = acquired.release;
+      session.setLoopbackPermission = acquired.setLoopbackPermission || null;
+
+      const latestAllow = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
+      if (latestAllow !== allowLoopback && session.setLoopbackPermission) {
+        await this.#enqueueLoopbackPermission(session, latestAllow);
+      }
+
+      onContextReplaced?.();
+      try {
+        if (ensureInitialPage) {
+          await ensureInitialPage();
+        }
+        if (!session.closed && session.activeStream === activeStream && activeStream?.rebindContext) {
+          await activeStream.rebindContext(session.context);
+        }
+      } catch (err) {
+        if (session.activeStream === activeStream && activeStream) {
+          activeStream.cleanup("Context reset failed");
+        }
+        session.contextPromise = Promise.resolve(session.context);
+        resolveGate(session.context);
+        throw err;
+      }
+
+      session.contextPromise = Promise.resolve(session.context);
+      resolveGate(session.context);
+
+      return {
+        ok: true,
+        reset: true,
+        timezoneId: session.timezoneId || null,
+        locale: session.locale || null,
+      };
+    };
+
+    const p = runReset();
+    session.resetInFlight = p;
+    try {
+      return await p;
+    } finally {
+      if (session.resetInFlight === p) {
+        session.resetInFlight = null;
+      }
+    }
+  }
+
+  #getCodeExecutor() {
+    if (!this.codeExecutor) {
+      this.codeExecutor = new CodeModeExecutor();
+      this.ownsCodeExecutor = true;
+    }
+    return this.codeExecutor;
+  }
+
+  async #createSession({
+    clientId,
+    tunnelId,
+    proxyUrl,
+    hasLocalPorts = false,
+    toolMode = this.toolMode,
+    sessionName = "",
+    agentName = "",
+    agentVersion = "",
+    timezoneId = "",
+    locale = "",
+  }) {
+    if (!clientId || !tunnelId) {
+      throw new StructuredError({
+        layer: LAYERS.AUTH,
+        code: "key_missing",
+        message: "Missing trusted X-AGBR-Client-Id or X-AGBR-Tunnel-Id header",
+        httpStatus: 401,
+      });
+    }
+
+    const initialHasLocalPorts = Boolean(hasLocalPorts);
+    if (initialHasLocalPorts) {
+      this.tunnelLocalPorts.set(tunnelId, true);
+    } else {
+      this.tunnelLocalPorts.delete(tunnelId);
+    }
+
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    this.files.initSessionDir(id);
+    const resolvedMode = normalizeToolMode(toolMode, this.toolMode);
+
+    const session = {
+      id,
+      clientId,
+      tunnelId,
+      proxyUrl: proxyUrl || "",
+      hasLocalPorts: initialHasLocalPorts,
+      toolMode: resolvedMode,
+      sessionName: sanitizeSessionName(sessionName),
+      agentName: sanitizeLabel(agentName, MAX_AGENT_FIELD_LEN) || "unknown",
+      agentVersion: sanitizeLabel(agentVersion, MAX_AGENT_FIELD_LEN),
+      timezoneId: timezoneId || "",
+      locale: locale || "",
+      createdAt: new Date(now).toISOString(),
+      lastActiveAt: new Date(now).toISOString(),
+      lastAgentActivityAt: now,
+      lastAction: null,
+      expiresAt: now + this.sessionTtlMs,
+      viewerPinStartedAt: 0,
+      lastViewerHeartbeatAt: 0,
+      viewerPinned: false,
+      closed: false,
+      context: null,
+      contextPromise: null,
+      resetInFlight: null,
+      releaseSlot: null,
+      releaseContext: null,
+      setLoopbackPermission: null,
+      permChain: Promise.resolve(),
+      abortController: new AbortController(),
+      takeoverAbort: new AbortController(),
+      activePageIndex: 0,
+      inFlightCalls: new Set(),
+      activeStream: null,
+      takeover: {
+        active: false,
+        viewerId: null,
+        expiresAt: 0,
+        timer: null,
+        seq: 0,
+        journal: null,
+        finalizingPromise: null,
+        releaseWaiters: new Set(),
+        acquireWaiters: new Set(),
+      },
+      lastCompletedTakeover: null,
+      pendingTakeoverDownloads: null,
+      flushDownloads: null,
+      transport: null,
+      mcpServer: null,
+    };
+
+    const userConfig = {
+      browser: { isolated: false },
+      outputDir: this.files.downloadsDir(id),
+      filePaths: "absolute",
+      allowUnrestrictedFileAccess: true,
+      ignoreRoots: true,
+      timeouts: {
+        action: 15_000,
+        navigation: 60_000,
+        idle: 0,
+      },
+    };
+
+    const transport = this.createTransport(id);
+    this.initializingTunnels.set(tunnelId, (this.initializingTunnels.get(tunnelId) || 0) + 1);
+    try {
+      const mcpServer =
+        resolvedMode === "code"
+          ? createCodeModeServer({
+              session,
+              ensureContext: () => this.#ensureContext(session),
+              resetContext: (opts) => this.resetSessionContext(session, opts),
+              files: this.files,
+              executor: this.#getCodeExecutor(),
+              getRequestSignal: () => this.#getRequestSignal(),
+              runCodeTimeoutMs: this.runCodeTimeoutMs,
+              defaultTimezoneId: this.defaultTimezoneId,
+              defaultLocale: this.defaultLocale,
+              waitForTakeoverRelease: (opts) =>
+                this.waitForTakeoverRelease(session.id, session.clientId, {
+                  ...opts,
+                  signal: this.#getRequestSignal(),
+                  stageDownloadsForMcp: true,
+                }),
+              peekPendingTakeoverSummary: () => this.peekPendingTakeoverSummary(session),
+              ackPendingTakeoverSummary: (takeoverId) =>
+                this.acknowledgePendingTakeoverSummary(session, takeoverId, { stageDownloadsForNextMcp: true }),
+              consumePendingTakeoverSummary: () => this.consumePendingTakeoverSummary(session),
+            })
+          : await this.createConnection(userConfig, () => this.#ensureContext(session));
+      await mcpServer.connect(transport);
+
+      if (this.tunnelLocalPorts.has(tunnelId)) {
+        session.hasLocalPorts = Boolean(this.tunnelLocalPorts.get(tunnelId));
+      }
+      session.transport = transport;
+      session.mcpServer = mcpServer;
+      this.sessions.set(id, session);
+      return session;
+    } finally {
+      const remaining = (this.initializingTunnels.get(tunnelId) || 1) - 1;
+      if (remaining <= 0) {
+        this.initializingTunnels.delete(tunnelId);
+      } else {
+        this.initializingTunnels.set(tunnelId, remaining);
+      }
+    }
+  }
+
+  async #resolveSessionForPost(req, body) {
+    const clientId = String(req.headers["x-agbr-client-id"] || "").trim();
+    const tunnelId = String(req.headers["x-agbr-tunnel-id"] || "").trim();
+    const proxyUrl = String(req.headers["x-agbr-proxy-url"] || "").trim();
+    const hasLocalPorts = String(req.headers["x-agbr-has-local-ports"] || "").trim() === "1";
+    const incomingSessionId = String(req.headers["mcp-session-id"] || "").trim();
+
+    if (!incomingSessionId) {
+      if (body.method !== "initialize") {
+        throw new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP,
+          code: ERROR_CODES.SESSION_NOT_FOUND,
+          message: "Missing Mcp-Session-Id header on non-initialize request",
+          httpStatus: 400,
+        });
+      }
+      const reqUrl = new URL(req.url || "/mcp", BROWSER_VIRTUAL_ORIGIN);
+      const rawQueryMode = reqUrl.searchParams.get("mode");
+      const requestedMode = normalizeToolMode(rawQueryMode, this.toolMode);
+      if (rawQueryMode && !this.allowModeOverride && requestedMode !== this.toolMode) {
+        throw new StructuredError({
+          layer: LAYERS.AUTH,
+          code: ERROR_CODES.SESSION_FORBIDDEN,
+          message: `Per-session ?mode=${requestedMode} override is disabled (server locked to ${this.toolMode})`,
+          remediation: "Set MCP_ALLOW_MODE_OVERRIDE=true on the server or omit --mode",
+          httpStatus: 403,
+        });
+      }
+      const rawQueryName =
+        reqUrl.searchParams.get("session_name") || reqUrl.searchParams.get("sessionName") || "";
+      const rawTimezone =
+        reqUrl.searchParams.get("timezone") || reqUrl.searchParams.get("timezoneId") || "";
+      const rawLocale = reqUrl.searchParams.get("locale") || "";
+      const timezoneId = validateTimezoneId(rawTimezone) || this.defaultTimezoneId;
+      const locale = validateLocale(rawLocale) || this.defaultLocale;
+      const metaName =
+        body.params?._meta?.sessionName || body.params?._meta?.session_name || "";
+      const clientInfo = body.params?.clientInfo && typeof body.params.clientInfo === "object"
+        ? body.params.clientInfo
+        : {};
+      return {
+        session: await this.#createSession({
+          clientId,
+          tunnelId,
+          proxyUrl,
+          hasLocalPorts,
+          toolMode: requestedMode,
+          sessionName: rawQueryName || metaName,
+          agentName: clientInfo.name || "",
+          agentVersion: clientInfo.version || "",
+          timezoneId,
+          locale,
+        }),
+        created: true,
+      };
+    }
+    return {
+      session: this.getSessionForClient(incomingSessionId, clientId),
+      created: false,
+    };
+  }
+
+  #enforceClassicToolConfinement(session, body) {
+    if (session.toolMode !== "classic" || body.method !== "tools/call") return;
+    const toolName = String(body.params?.name || "");
+    const args = body.params?.arguments;
+    if (!args || typeof args !== "object") return;
+
+    // 1. Confine browser_file_upload strictly to files staged for this session.
+    if (toolName === "browser_file_upload" && Array.isArray(args.paths) && args.paths.length > 0) {
+      const resolved = args.paths.map((p) => this.files.resolveStagedUpload(session.id, p));
+      args.paths = resolved.map((e) => e.remotePath);
+    }
+
+    // 2. Confine filename/path save arguments strictly to basenames inside this session's downloadsDir.
+    const downloadsRoot = this.files.downloadsDir(session.id);
+    for (const key of ["filename", "path"]) {
+      if (typeof args[key] !== "string" || args[key].trim() === "") continue;
+      const raw = args[key].trim();
+      const base = path.basename(raw);
+      const resolved = path.resolve(downloadsRoot, raw);
+      if (
+        raw.includes("\0") ||
+        raw.includes("/") ||
+        raw.includes("\\") ||
+        base === "." ||
+        base === ".." ||
+        base !== raw ||
+        !resolved.startsWith(downloadsRoot + path.sep)
+      ) {
+        throw new StructuredError({
+          layer: LAYERS.SANDBOX,
+          code: ERROR_CODES.UPLOAD_OUTSIDE_ROOT,
+          message: `Classic tool ${toolName} argument ${key} escapes session downloads directory`,
+          remediation: "Use a plain filename without directory separators (e.g. 'screenshot.png')",
+          httpStatus: 403,
+        });
+      }
+    }
+  }
+
+  async #executeWithOptionalTimeout(body, runPromise) {
+    const limitMs = runCodeTimeoutForCall(body, this.runCodeTimeoutMs);
+    if (limitMs <= 0) {
+      await runPromise;
+      return;
+    }
+    const toolName = body.params?.name || "browser_run_code_unsafe";
+    let timeoutHandle = null;
+    try {
+      await Promise.race([
+        runPromise,
+        new Promise((_, reject) => {
+          timeoutHandle = setTimeout(() => {
+            reject(
+              new StructuredError({
+                layer: LAYERS.PLAYWRIGHT_MCP,
+                code: ERROR_CODES.RUN_CODE_TIMEOUT,
+                message: `${toolName} exceeded timeout (${limitMs}ms)`,
+                remediation: "Break long scripts into smaller async steps or raise RUN_CODE_TIMEOUT_MS",
+                httpStatus: 504,
+              })
+            );
+          }, limitMs);
+          timeoutHandle.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    }
+  }
+
+  async handleMcpPost(req, res) {
+    const body = await readJsonBody(req, { maxBytes: MAX_MCP_REQUEST_BYTES, emptyValue: null });
+    if (!body || typeof body !== "object") {
+      throw new StructuredError({
+        layer: LAYERS.PLAYWRIGHT_MCP,
+        code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+        message: "Empty JSON-RPC body on POST /mcp",
+        httpStatus: 400,
+      });
+    }
+
+    const { session, created } = await this.#resolveSessionForPost(req, body);
+    const now = Date.now();
+    session.lastActiveAt = new Date(now).toISOString();
+    session.lastAgentActivityAt = now;
+    session.viewerPinStartedAt = 0;
+    session.expiresAt = Math.max(session.expiresAt, now + this.sessionTtlMs);
+    const isToolCall = body.method === "tools/call";
+    const toolName = isToolCall ? String(body.params?.name || "") : "";
+    const isReadOnlyDocsCall = isToolCall && toolName === "browser_docs";
+    const isTakeoverWaitCall = isToolCall && toolName === "browser_wait_for_release";
+    const isTakeoverExemptCall = isReadOnlyDocsCall || isTakeoverWaitCall;
+
+    // Fast-fail mutating tools/call while Takeover Lock is active (exempt read-only browser_docs & browser_wait_for_release).
+    if (isToolCall && !isTakeoverExemptCall && session.takeover.active) {
+      const lockErr = new StructuredError({
+        layer: LAYERS.PLAYWRIGHT_MCP,
+        code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
+        message: "Interactive takeover is active on this session",
+        remediation: TAKEOVER_REMEDIATION,
+        httpStatus: 409,
+      });
+      sendJsonResponse(res, {
+        statusCode: 409,
+        payload: makeJsonRpcError(body.id, lockErr),
+        headers: { "Mcp-Session-Id": session.id },
+      });
+      return;
+    }
+
+    if (isToolCall && !isTakeoverExemptCall && toolName) {
+      const action = formatSafeToolCallAction(toolName, body.params?.arguments, new Date(now).toISOString());
+      session.lastAction = action;
+      session.activeStream?.notifyAgentAction?.(action);
+    }
+
+    try {
+      this.#enforceClassicToolConfinement(session, body);
+    } catch (err) {
+      const se =
+        err instanceof StructuredError
+          ? err
+          : new StructuredError({
+              layer: LAYERS.SANDBOX,
+              code: ERROR_CODES.UPLOAD_OUTSIDE_ROOT,
+              message: err instanceof Error ? err.message : String(err),
+              httpStatus: 403,
+            });
+      sendJsonResponse(res, {
+        statusCode: se.httpStatus || 403,
+        payload: makeJsonRpcError(body.id, se),
+        headers: { "Mcp-Session-Id": session.id },
+      });
+      return;
+    }
+
+    // StreamableHTTPServerTransport checks Accept for both json and event-stream even in JSON mode.
+    const accept = String(req.headers.accept || "");
+    if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
+      req.headers.accept = "application/json, text/event-stream";
+    }
+
+    const beforeDownloads = isToolCall && !isTakeoverExemptCall ? await this.files.snapshotDownloadsDir(session.id) : null;
+    const takeoverSignalAtStart = isToolCall && !isTakeoverExemptCall ? session.takeoverAbort.signal : null;
+    const reqAbort = new AbortController();
+    const reqCtx = { signal: reqAbort.signal, ackedTakeoverId: null };
+    const restoreUnackedTakeoverIfNeeded = () => {
+      if (reqCtx.ackedTakeoverId !== null) {
+        this.restoreUnacknowledgedTakeover(session, reqCtx.ackedTakeoverId);
+      }
+    };
+    const onResClose = () => {
+      if (!res.writableFinished) {
+        reqAbort.abort(
+          new StructuredError({
+            layer: LAYERS.TRANSPORT,
+            code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+            message: "Client disconnected before MCP response completed",
+            httpStatus: 499,
+          })
+        );
+      }
+    };
+    res.once?.("close", onResClose);
+
+    const bufRes = new BufferedHttpResponse();
+    const runPromise = this.requestSignalStore.run(reqCtx, async () => {
+      await session.transport.handleRequest(req, bufRes, body);
+      await bufRes.donePromise;
+    });
+    const settledCall = isToolCall && !isTakeoverExemptCall ? runPromise.catch(() => {}) : null;
+    if (settledCall) session.inFlightCalls.add(settledCall);
+
+    try {
+      await this.#executeWithOptionalTimeout(body, runPromise);
+    } catch (err) {
+      restoreUnackedTakeoverIfNeeded();
+      if (created) {
+        await this.closeSession(session.id);
+      }
+      throw err;
+    } finally {
+      res.off?.("close", onResClose);
+      if (settledCall) session.inFlightCalls.delete(settledCall);
+    }
+
+    if (created && bufRes.statusCode >= 400) {
+      await this.closeSession(session.id);
+      const errBuf = bufRes.bodyBuffer();
+      const errHeaders = {};
+      for (const [k, v] of bufRes.headers.entries()) {
+        if (k.toLowerCase() !== "mcp-session-id") errHeaders[k] = v;
+      }
+      errHeaders["content-length"] = errBuf.length;
+      res.writeHead(bufRes.statusCode, errHeaders);
+      res.end(errBuf);
+      return;
+    }
+
+    if (isToolCall && !isTakeoverExemptCall && takeoverSignalAtStart?.aborted) {
+      // Restore pending humanTakeover summary if this call was aborted before its response could be delivered.
+      restoreUnackedTakeoverIfNeeded();
+      const lockErr =
+        takeoverSignalAtStart.reason instanceof StructuredError
+          ? takeoverSignalAtStart.reason
+          : new StructuredError({
+              layer: LAYERS.PLAYWRIGHT_MCP,
+              code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
+              message: "Interactive takeover interrupted the active tool call",
+              remediation: TAKEOVER_REMEDIATION,
+              httpStatus: 409,
+            });
+      sendJsonResponse(res, {
+        statusCode: 409,
+        payload: makeJsonRpcError(body.id, lockErr),
+        headers: { "Mcp-Session-Id": session.id },
+      });
+      return;
+    }
+
+    await this.#writeMcpResponse(res, {
+      session,
+      body,
+      bufRes,
+      isToolCall,
+      beforeDownloads,
+      onUndelivered: restoreUnackedTakeoverIfNeeded,
+    });
+  }
+
+  async #writeMcpResponse(res, { session, body, bufRes, isToolCall, beforeDownloads, onUndelivered = null }) {
+    if (res.destroyed || res.writableEnded) {
+      onUndelivered?.();
+      return;
+    }
+    const responseBuf = bufRes.bodyBuffer();
+    if (responseBuf.length > this.maxResponseBytes) {
+      onUndelivered?.();
+      const capErr = new StructuredError({
+        layer: LAYERS.PLAYWRIGHT_MCP,
+        code: ERROR_CODES.RESPONSE_TOO_LARGE,
+        message: `MCP response (${responseBuf.length} bytes) exceeds limit (${this.maxResponseBytes} bytes)`,
+        remediation: "Reduce snapshot/image payload size and retry",
+        httpStatus: 413,
+      });
+      sendJsonResponse(res, {
+        statusCode: 413,
+        payload: makeJsonRpcError(body.id, capErr),
+        headers: { "Mcp-Session-Id": session.id },
+      });
+      return;
+    }
+
+    const outHeaders = {};
+    for (const [k, v] of bufRes.headers.entries()) {
+      outHeaders[k] = v;
+    }
+    if (!outHeaders["mcp-session-id"]) {
+      outHeaders["mcp-session-id"] = session.id;
+    }
+
+    if (isToolCall && (beforeDownloads || session.pendingTakeoverDownloads)) {
+      const merged = [];
+      const seenRemote = new Set();
+      if (Array.isArray(session.pendingTakeoverDownloads)) {
+        for (const d of session.pendingTakeoverDownloads) {
+          if (d?.remotePath && !seenRemote.has(d.remotePath)) {
+            seenRemote.add(d.remotePath);
+            merged.push(d);
+          }
+        }
+        session.pendingTakeoverDownloads = null;
+      }
+      if (beforeDownloads) {
+        const newDownloads = await this.files.snapshotNewDownloads(session.id, beforeDownloads);
+        for (const d of newDownloads) {
+          if (d?.remotePath && !seenRemote.has(d.remotePath)) {
+            seenRemote.add(d.remotePath);
+            merged.push(d);
+          }
+        }
+      }
+      if (merged.length > 0) {
+        outHeaders["x-agbr-downloads"] = Buffer.from(JSON.stringify(merged), "utf8").toString("base64");
+      }
+    }
+
+    outHeaders["content-length"] = responseBuf.length;
+    res.writeHead(bufRes.statusCode, outHeaders);
+    res.end(responseBuf);
+  }
+
+  async handleMcpDelete(req, res) {
+    const clientId = String(req.headers["x-agbr-client-id"] || "").trim();
+    const sessionId = String(req.headers["mcp-session-id"] || "").trim();
+    const session = this.getSessionForClient(sessionId, clientId);
+    await this.closeSession(session.id);
+    res.writeHead(204);
+    res.end();
+  }
+
+  async setTakeover(sessionId, clientId, { active, viewerId }) {
+    const session = this.getSessionForClient(sessionId, clientId);
+    const cleanViewer = String(viewerId || "").trim() || "default-viewer";
+
+    if (active) {
+      if (session.takeover.active && session.takeover.viewerId && session.takeover.viewerId !== cleanViewer) {
+        throw new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP,
+          code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
+          message: "Another viewer already holds Takeover Lock on this session",
+          httpStatus: 409,
+        });
+      }
+      // Claim Takeover Lock immediately and abort any in-flight browser_execute before draining.
+      const wasActive = session.takeover.active;
+      this.#armTakeoverTimer(session, cleanViewer);
+      let journal = session.takeover.journal;
+      if (!wasActive || !journal) {
+        session.takeover.seq += 1;
+        journal = new TakeoverJournal({
+          takeoverId: session.takeover.seq,
+          session,
+          files: this.files,
+        });
+        session.takeover.journal = journal;
+        for (const wake of session.takeover.acquireWaiters) {
+          wake(true);
+        }
+        session.takeover.acquireWaiters.clear();
+      }
+      if (session.takeoverAbort && !session.takeoverAbort.signal.aborted) {
+        session.takeoverAbort.abort(
+          new StructuredError({
+            layer: LAYERS.PLAYWRIGHT_MCP,
+            code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
+            message: "Interactive takeover interrupted the active browser_execute script",
+            remediation: TAKEOVER_REMEDIATION,
+            httpStatus: 409,
+          })
+        );
+      }
+      if (session.inFlightCalls.size > 0) {
+        let drainTimer = null;
+        try {
+          await Promise.race([
+            Promise.allSettled([...session.inFlightCalls]),
+            new Promise((resolve) => {
+              drainTimer = setTimeout(resolve, TAKEOVER_DRAIN_WAIT_MS);
+              drainTimer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (drainTimer) clearTimeout(drainTimer);
+        }
+      }
+      if (session.closed) {
+        throw new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP,
+          code: ERROR_CODES.SESSION_NOT_FOUND,
+          message: `MCP session closed: ${sessionId}`,
+          httpStatus: 404,
+        });
+      }
+      if (!session.takeover.active || session.takeover.journal !== journal) {
+        return { active: false, expiresAt: "" };
+      }
+      await journal.start();
+      if (session.closed) {
+        throw new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP,
+          code: ERROR_CODES.SESSION_NOT_FOUND,
+          message: `MCP session closed: ${sessionId}`,
+          httpStatus: 404,
+        });
+      }
+      if (!session.takeover.active || session.takeover.journal !== journal) {
+        return { active: false, expiresAt: "" };
+      }
+      session.activeStream?.notifyTakeover(true, "acquired");
+      return {
+        active: true,
+        expiresAt: new Date(session.takeover.expiresAt).toISOString(),
+      };
+    }
+
+    if (session.takeover.active && session.takeover.viewerId && session.takeover.viewerId !== cleanViewer) {
+      throw new StructuredError({
+        layer: LAYERS.PLAYWRIGHT_MCP,
+        code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
+        message: "Cannot release Takeover Lock held by another viewer",
+        httpStatus: 409,
+      });
+    }
+    await this.releaseTakeover(session, "released");
+    return { active: false, expiresAt: "" };
+  }
+
+  #armTakeoverTimer(session, viewerId) {
+    if (session.takeover.timer) {
+      clearTimeout(session.takeover.timer);
+      session.takeover.timer = null;
+    }
+    session.takeover.active = true;
+    session.takeover.viewerId = viewerId;
+    session.takeover.expiresAt = Date.now() + this.takeoverIdleMs;
+    session.takeover.timer = setTimeout(() => {
+      void this.releaseTakeover(session, "idle_timeout");
+    }, this.takeoverIdleMs);
+    session.takeover.timer.unref?.();
+  }
+
+  touchTakeover(session) {
+    if (!session.takeover.active || !session.takeover.viewerId) return;
+    this.#armTakeoverTimer(session, session.takeover.viewerId);
+  }
+
+  async releaseTakeover(session, reason = "released") {
+    if (session.takeover.timer) {
+      clearTimeout(session.takeover.timer);
+      session.takeover.timer = null;
+    }
+    const wasActive = session.takeover.active;
+    const releaseSeq = session.takeover.seq;
+    const journal = session.takeover.journal;
+    const waiters = [...session.takeover.releaseWaiters];
+    session.takeover.releaseWaiters.clear();
+    session.takeover.active = false;
+    session.takeover.viewerId = null;
+    session.takeover.expiresAt = 0;
+    session.takeover.journal = null;
+    session.takeoverAbort = new AbortController();
+
+    if (!wasActive) {
+      if (session.closed) {
+        for (const wake of session.takeover.acquireWaiters) wake(false);
+        session.takeover.acquireWaiters.clear();
+        for (const wake of waiters) wake(null);
+        if (session.takeover.finalizingPromise) {
+          let closeTimer = null;
+          try {
+            await Promise.race([
+              session.takeover.finalizingPromise.catch(() => {}),
+              new Promise((resolve) => {
+                closeTimer = setTimeout(resolve, CLOSE_FINALIZE_WAIT_MS);
+                closeTimer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (closeTimer) clearTimeout(closeTimer);
+          }
+        }
+      }
+      return null;
+    }
+
+    session.activeStream?.notifyTakeover(false, reason);
+
+    const prevFinalizing = session.takeover.finalizingPromise;
+    const finalizePromise = (async () => {
+      if (prevFinalizing) {
+        await prevFinalizing.catch(() => {});
+      }
+      let record = null;
+      if (journal) {
+        try {
+          record = await journal.finalize(reason);
+        } catch {
+          record = null;
+        }
+      }
+      if (!record) {
+        const after = await captureSessionPageSnapshot(session);
+        const nowIso = new Date().toISOString();
+        record = {
+          takeoverId: releaseSeq,
+          reason: String(reason || "released"),
+          startedAt: nowIso,
+          releasedAt: nowIso,
+          durationMs: 0,
+          before: { url: after.url, title: after.title, tabCount: after.tabCount, activeTabIndex: after.activeTabIndex },
+          after,
+          humanActions: {
+            navigations: [],
+            clicks: [],
+            inputs: [],
+            keys: [],
+            tabEvents: [],
+            viewportChanged: null,
+            downloads: [],
+            totalEvents: 0,
+            summary: `User released control (${reason}).`,
+          },
+          acknowledged: false,
+        };
+      }
+      if (!session.lastCompletedTakeover || record.takeoverId >= session.lastCompletedTakeover.takeoverId) {
+        session.lastCompletedTakeover = record;
+      }
+      if (waiters.length > 0) {
+        let consumedCount = 0;
+        for (const wake of waiters) {
+          try {
+            if (wake(record) === true) {
+              consumedCount += 1;
+            }
+          } catch {
+            /* ignore waiter callback error */
+          }
+        }
+        if (consumedCount > 0) {
+          record._waiterConsumers = consumedCount;
+          record.acknowledged = true;
+        }
+      }
+      return record;
+    })();
+
+    session.takeover.finalizingPromise = finalizePromise;
+    try {
+      return await finalizePromise;
+    } finally {
+      if (session.takeover.finalizingPromise === finalizePromise) {
+        session.takeover.finalizingPromise = null;
+      }
+    }
+  }
+
+  async peekPendingTakeoverSummary(session) {
+    if (!session) return null;
+    if (session.takeover.finalizingPromise) {
+      await session.takeover.finalizingPromise.catch(() => {});
+    }
+    const rec = session.lastCompletedTakeover;
+    if (!rec || rec.acknowledged) return null;
+    return toPublicTakeoverRecord(rec);
+  }
+
+  acknowledgePendingTakeoverSummary(session, takeoverId, { stageDownloadsForNextMcp = true } = {}) {
+    if (!session) return false;
+    const rec = session.lastCompletedTakeover;
+    if (!rec || rec.acknowledged) return false;
+    if (takeoverId !== undefined && takeoverId !== null && rec.takeoverId !== takeoverId) {
+      return false;
+    }
+    rec.acknowledged = true;
+    rec._waiterConsumers = 1;
+    this.#recordRequestAckedTakeover(rec.takeoverId);
+    if (stageDownloadsForNextMcp && Array.isArray(rec.humanActions?.downloads) && rec.humanActions.downloads.length > 0) {
+      session.pendingTakeoverDownloads = rec.humanActions.downloads;
+    }
+    return true;
+  }
+
+  async consumePendingTakeoverSummary(session, { stageDownloadsForNextMcp = true, signal = null } = {}) {
+    if (!session) return null;
+    if (session.takeover.finalizingPromise) {
+      await session.takeover.finalizingPromise.catch(() => {});
+    }
+    if (session.closed || signal?.aborted) return null;
+    const rec = session.lastCompletedTakeover;
+    if (!rec || rec.acknowledged) return null;
+    rec.acknowledged = true;
+    rec._waiterConsumers = 1;
+    this.#recordRequestAckedTakeover(rec.takeoverId);
+    if (stageDownloadsForNextMcp && Array.isArray(rec.humanActions?.downloads) && rec.humanActions.downloads.length > 0) {
+      session.pendingTakeoverDownloads = rec.humanActions.downloads;
+    }
+    return toPublicTakeoverRecord(rec);
+  }
+
+  #applyTakeoverWaitDownloads(session, record, stageDownloadsForMcp) {
+    const dls = record?.humanActions?.downloads;
+    if (stageDownloadsForMcp) {
+      if (Array.isArray(dls) && dls.length > 0) {
+        session.pendingTakeoverDownloads = dls;
+      }
+    } else {
+      session.pendingTakeoverDownloads = null;
+    }
+  }
+
+  async waitForTakeoverRelease(
+    sessionId,
+    clientId,
+    { timeoutMs = DEFAULT_TAKEOVER_WAIT_MS, waitForAcquire = false, signal = null, stageDownloadsForMcp = false } = {}
+  ) {
+    const session = this.getSessionForClient(sessionId, clientId);
+    const touchSessionTtl = () => {
+      const now = Date.now();
+      session.lastActiveAt = new Date(now).toISOString();
+      session.expiresAt = Math.max(session.expiresAt, now + this.sessionTtlMs);
+    };
+    touchSessionTtl();
+    const parsedTimeout = Number(timeoutMs);
+    const effectiveTimeoutMs = Number.isFinite(parsedTimeout)
+      ? Math.max(MIN_TAKEOVER_WAIT_MS, Math.min(MAX_TAKEOVER_WAIT_MS, Math.round(parsedTimeout)))
+      : DEFAULT_TAKEOVER_WAIT_MS;
+    const deadlineAt = Date.now() + effectiveTimeoutMs;
+    const startedAt = Date.now();
+
+    if (session.takeover.finalizingPromise) {
+      await session.takeover.finalizingPromise.catch(() => {});
+      touchSessionTtl();
+    }
+    if (session.closed) {
+      return { status: "session_closed", active: false, message: "Browser session closed while waiting for release." };
+    }
+    if (signal?.aborted) {
+      return { status: "aborted", active: Boolean(session.takeover.active), message: "Wait canceled by caller." };
+    }
+
+    if (!session.takeover.active) {
+      const pending = await this.consumePendingTakeoverSummary(session, { stageDownloadsForNextMcp: false, signal });
+      if (pending) {
+        this.#applyTakeoverWaitDownloads(session, pending, stageDownloadsForMcp);
+        return {
+          status: "released",
+          alreadyReleased: true,
+          ...pending,
+          note: "User already released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+        };
+      }
+      if (session.closed) {
+        return { status: "session_closed", active: false, message: "Browser session closed while waiting for release." };
+      }
+      if (signal?.aborted) {
+        return { status: "aborted", active: Boolean(session.takeover.active), message: "Wait canceled by caller." };
+      }
+      if (!session.takeover.active) {
+        if (!waitForAcquire) {
+          return {
+            status: "idle",
+            active: false,
+            message: "No active human takeover on this session.",
+            currentPage: await captureSessionPageSnapshot(session),
+          };
+        }
+
+        const acquired = await new Promise((resolve) => {
+          if (session.takeover.active) {
+            resolve(true);
+            return;
+          }
+          if (session.closed || signal?.aborted) {
+            resolve(false);
+            return;
+          }
+          const remaining = Math.max(1, deadlineAt - Date.now());
+          const onWake = (val) => {
+            cleanup();
+            resolve(Boolean(val));
+          };
+          const onAbort = () => {
+            cleanup();
+            resolve(false);
+          };
+          const timer = setTimeout(() => {
+            cleanup();
+            resolve(false);
+          }, remaining);
+          timer.unref?.();
+          const cleanup = () => {
+            clearTimeout(timer);
+            session.takeover.acquireWaiters.delete(onWake);
+            session.abortController.signal.removeEventListener("abort", onAbort);
+            signal?.removeEventListener?.("abort", onAbort);
+          };
+          session.takeover.acquireWaiters.add(onWake);
+          session.abortController.signal.addEventListener("abort", onAbort, { once: true });
+          signal?.addEventListener?.("abort", onAbort, { once: true });
+        });
+
+        touchSessionTtl();
+        if (session.closed) {
+          return { status: "session_closed", active: false, message: "Browser session closed while waiting." };
+        }
+        if (signal?.aborted) {
+          return { status: "aborted", active: Boolean(session.takeover.active), message: "Wait canceled by caller." };
+        }
+        if (!acquired && !session.takeover.active) {
+          if (session.takeover.finalizingPromise) {
+            await session.takeover.finalizingPromise.catch(() => {});
+          }
+          touchSessionTtl();
+          if (session.closed) {
+            return { status: "session_closed", active: false, message: "Browser session closed while waiting." };
+          }
+          if (signal?.aborted) {
+            return { status: "aborted", active: Boolean(session.takeover.active), message: "Wait canceled by caller." };
+          }
+          const pendingAfter = await this.consumePendingTakeoverSummary(session, { stageDownloadsForNextMcp: false, signal });
+          if (pendingAfter) {
+            this.#applyTakeoverWaitDownloads(session, pendingAfter, stageDownloadsForMcp);
+            return {
+              status: "released",
+              alreadyReleased: true,
+              ...pendingAfter,
+              note: "User already released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+            };
+          }
+          if (!session.takeover.active) {
+            return {
+              status: "waiting_for_user",
+              active: false,
+              elapsedMs: Date.now() - startedAt,
+              message: "User has not clicked Take Control yet. Call browser_wait_for_release again if you are still waiting for manual input.",
+            };
+          }
+        }
+      }
+    }
+
+    // Takeover is active: block cleanly until Release, timeout, session close, or caller abort.
+    const remainingMs = Math.max(1, deadlineAt - Date.now());
+    const outcome = await new Promise((resolve) => {
+      if (!session.takeover.active) {
+        resolve({ kind: "released_fast" });
+        return;
+      }
+      if (session.closed) {
+        resolve({ kind: "session_closed" });
+        return;
+      }
+      if (signal?.aborted) {
+        resolve({ kind: "aborted" });
+        return;
+      }
+      let settled = false;
+      const onRelease = (record) => {
+        if (settled || signal?.aborted || session.closed) return false;
+        settled = true;
+        cleanup();
+        resolve({ kind: record ? "released" : "session_closed", record });
+        return Boolean(record);
+      };
+      const onSessionAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ kind: "session_closed" });
+      };
+      const onCallerAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ kind: "aborted" });
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ kind: "timeout" });
+      }, remainingMs);
+      timer.unref?.();
+      const cleanup = () => {
+        clearTimeout(timer);
+        session.takeover.releaseWaiters.delete(onRelease);
+        session.abortController.signal.removeEventListener("abort", onSessionAbort);
+        signal?.removeEventListener?.("abort", onCallerAbort);
+      };
+      session.takeover.releaseWaiters.add(onRelease);
+      session.abortController.signal.addEventListener("abort", onSessionAbort, { once: true });
+      signal?.addEventListener?.("abort", onCallerAbort, { once: true });
+    });
+
+    touchSessionTtl();
+    if (outcome.kind === "released_fast") {
+      if (session.takeover.finalizingPromise) {
+        await session.takeover.finalizingPromise.catch(() => {});
+        touchSessionTtl();
+      }
+      if (session.closed) {
+        return { status: "session_closed", active: false, message: "Browser session closed while waiting for release." };
+      }
+      if (signal?.aborted) {
+        return { status: "aborted", active: Boolean(session.takeover.active), message: "Wait canceled by caller." };
+      }
+      const pending = await this.consumePendingTakeoverSummary(session, { stageDownloadsForNextMcp: false, signal });
+      if (pending) {
+        this.#applyTakeoverWaitDownloads(session, pending, stageDownloadsForMcp);
+        return {
+          status: "released",
+          ...pending,
+          note: "Human released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+        };
+      }
+      if (session.closed) {
+        return { status: "session_closed", active: false, message: "Browser session closed while waiting for release." };
+      }
+      if (signal?.aborted) {
+        return { status: "aborted", active: Boolean(session.takeover.active), message: "Wait canceled by caller." };
+      }
+      if (session.takeover.active) {
+        return {
+          status: "still_active",
+          active: true,
+          elapsedMs: Date.now() - startedAt,
+          remainingIdleMs: Math.max(0, (session.takeover.expiresAt || 0) - Date.now()),
+          message: "Human is still in Takeover mode. Call browser_wait_for_release again to keep waiting without polling browser_execute.",
+        };
+      }
+      return {
+        status: "idle",
+        active: false,
+        message: "Takeover control is no longer active.",
+        currentPage: await captureSessionPageSnapshot(session),
+      };
+    }
+    if (outcome.kind === "released" && outcome.record) {
+      if (session.closed) {
+        this.restoreUnacknowledgedTakeover(session, outcome.record.takeoverId);
+        return { status: "session_closed", active: false, message: "Browser session closed while waiting for release." };
+      }
+      if (signal?.aborted) {
+        this.restoreUnacknowledgedTakeover(session, outcome.record.takeoverId);
+        return { status: "aborted", active: Boolean(session.takeover.active), message: "Wait canceled by caller." };
+      }
+      this.#recordRequestAckedTakeover(outcome.record.takeoverId);
+      const pub = toPublicTakeoverRecord(outcome.record);
+      this.#applyTakeoverWaitDownloads(session, pub, stageDownloadsForMcp);
+      return {
+        status: "released",
+        ...pub,
+        note: "Human released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+      };
+    }
+    if (outcome.kind === "session_closed") {
+      return { status: "session_closed", active: false, message: "Browser session closed while waiting for release." };
+    }
+    if (outcome.kind === "aborted") {
+      return { status: "aborted", active: Boolean(session.takeover.active), message: "Wait canceled by caller." };
+    }
+    // If Release began right as the chunk timer fired, await finalization and consume/return the released record.
+    if (!session.takeover.active || session.takeover.finalizingPromise) {
+      if (session.takeover.finalizingPromise) {
+        await session.takeover.finalizingPromise.catch(() => {});
+      }
+      touchSessionTtl();
+      if (session.closed) {
+        return { status: "session_closed", active: false, message: "Browser session closed while waiting for release." };
+      }
+      if (signal?.aborted) {
+        return { status: "aborted", active: Boolean(session.takeover.active), message: "Wait canceled by caller." };
+      }
+      const pending = await this.consumePendingTakeoverSummary(session, { stageDownloadsForNextMcp: false, signal });
+      if (pending) {
+        this.#applyTakeoverWaitDownloads(session, pending, stageDownloadsForMcp);
+        return {
+          status: "released",
+          ...pending,
+          note: "Human released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+        };
+      }
+      if (!session.takeover.active) {
+        return {
+          status: "idle",
+          active: false,
+          message: "Takeover control is no longer active.",
+          currentPage: await captureSessionPageSnapshot(session),
+        };
+      }
+    }
+    return {
+      status: "still_active",
+      active: true,
+      elapsedMs: Date.now() - startedAt,
+      remainingIdleMs: Math.max(0, (session.takeover.expiresAt || 0) - Date.now()),
+      message: "Human is still in Takeover mode. Call browser_wait_for_release again to keep waiting without polling browser_execute.",
+    };
+  }
+
+  renameSession(sessionId, clientId, rawSessionName) {
+    const session = this.getSessionForClient(sessionId, clientId);
+    session.sessionName = sanitizeSessionName(rawSessionName);
+    return {
+      ok: true,
+      id: session.id,
+      sessionName: session.sessionName,
+    };
+  }
+
+  heartbeatLiveSessions(clientId, rawSessionIds) {
+    if (!clientId) {
+      throw new StructuredError({
+        layer: LAYERS.AUTH,
+        code: ERROR_CODES.KEY_MISSING,
+        message: "Missing X-AGBR-Client-Id header",
+        httpStatus: 401,
+      });
+    }
+    const ids = Array.isArray(rawSessionIds) ? rawSessionIds : [];
+    const seen = new Set();
+    const extended = [];
+    const expired = [];
+    const now = Date.now();
+
+    for (const rawId of ids) {
+      if (seen.size >= MAX_HEARTBEAT_BATCH) break;
+      const sid = String(rawId || "").trim();
+      if (!sid || seen.has(sid)) continue;
+      seen.add(sid);
+
+      const session = this.sessions.get(sid);
+      if (!session || session.closed || session.clientId !== clientId) {
+        expired.push(sid);
+        continue;
+      }
+
+      const pinStart = session.viewerPinStartedAt || now;
+      if (!session.takeover.active && now - pinStart >= this.viewerPinMaxMs) {
+        session.viewerPinned = false;
+        expired.push(sid);
+        continue;
+      }
+
+      session.viewerPinStartedAt = pinStart;
+      session.lastViewerHeartbeatAt = now;
+      session.viewerPinned = true;
+      const maxDeadline = session.takeover.active
+        ? Math.max(pinStart + this.viewerPinMaxMs, now + this.viewerDecayGraceMs)
+        : pinStart + this.viewerPinMaxMs;
+      const nextGrace = Math.min(maxDeadline, now + this.viewerDecayGraceMs);
+      session.expiresAt = Math.max(session.expiresAt, nextGrace);
+      extended.push(sid);
+    }
+
+    return { ok: true, extended, expired };
+  }
+
+  async #readPageTitleFast(page) {
+    if (!page || typeof page.title !== "function") return "";
+    const cached = this.pageTitleCache.get(page) || "";
+    let timer = null;
+    try {
+      const title = await Promise.race([
+        page.title().catch(() => cached),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(cached), PAGE_TITLE_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      const clean = String(title || "");
+      if (clean) this.pageTitleCache.set(page, clean);
+      return clean;
+    } catch {
+      return cached;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async listLiveSessions(clientId) {
+    const matching = [];
+    for (const session of this.sessions.values()) {
+      if (!session.closed && session.clientId === clientId) {
+        matching.push(session);
+      }
+    }
+
+    const now = Date.now();
+    const pinFreshWindowMs = Math.max(1_000, Math.min(this.viewerDecayGraceMs, 90_000));
+
+    return Promise.all(
+      matching.map(async (session) => {
+        let pages = [];
+        let viewport = { width: 1280, height: 800 };
+        if (session.context && typeof session.context.pages === "function") {
+          const open = session.context.pages().filter((p) => typeof p.isClosed !== "function" || !p.isClosed());
+          pages = await Promise.all(
+            open.map(async (pg, i) => ({
+              index: i,
+              url: typeof pg.url === "function" ? pg.url() : "",
+              title: await this.#readPageTitleFast(pg),
+            }))
+          );
+          const activeIdx = session.activeStream ? session.activeStream.activePageIndex : session.activePageIndex || 0;
+          const activePg = open[Math.min(activeIdx, Math.max(0, open.length - 1))];
+          const vp = activePg && typeof activePg.viewportSize === "function" ? activePg.viewportSize() : null;
+          if (vp && vp.width > 0 && vp.height > 0) {
+            viewport = { width: vp.width, height: vp.height };
+          }
+        }
+
+        const isPinned = Boolean(
+          session.viewerPinned &&
+            session.lastViewerHeartbeatAt > 0 &&
+            now - session.lastViewerHeartbeatAt <= pinFreshWindowMs
+        );
+        const running = session.inFlightCalls.size > 0;
+        const status = session.takeover.active
+          ? "takeover"
+          : running
+          ? "running"
+          : session.context && pages.length > 0
+          ? "live"
+          : "idle";
+
+        return {
+          id: session.id,
+          sessionName: session.sessionName || "",
+          agentName: session.agentName || "unknown",
+          agentVersion: session.agentVersion || "",
+          toolMode: session.toolMode,
+          status,
+          running,
+          lastAction: session.lastAction,
+          createdAt: session.createdAt,
+          lastActiveAt: session.lastActiveAt,
+          expiresAt: new Date(session.expiresAt).toISOString(),
+          viewerPinned: isPinned,
+          viewerPinnedUntil:
+            isPinned && session.viewerPinStartedAt > 0
+              ? new Date(session.viewerPinStartedAt + this.viewerPinMaxMs).toISOString()
+              : "",
+          takeoverActive: session.takeover.active,
+          hasContext: Boolean(session.context),
+          streamActive: Boolean(session.activeStream),
+          hdActive: Boolean(session.activeStream?.isHd?.()),
+          viewport,
+          pages,
+          activePageIndex: session.activeStream ? session.activeStream.activePageIndex : session.activePageIndex || 0,
+        };
+      })
+    );
+  }
+
+  async closeSession(sessionId) {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.closed) return;
+    session.closed = true;
+    this.sessions.delete(sessionId);
+    session.abortController?.abort(
+      new StructuredError({
+        layer: LAYERS.BROWSER,
+        code: ERROR_CODES.CONTEXT_CLOSED,
+        message: "Browser session closed",
+        httpStatus: 404,
+      })
+    );
+
+    await this.releaseTakeover(session, "session_closed");
+    if (session.activeStream) {
+      session.activeStream.cleanup("Session closed");
+      session.activeStream = null;
+    }
+    try {
+      await session.transport?.close?.();
+    } catch {
+      /* ignore */
+    }
+    try {
+      await session.mcpServer?.close?.();
+    } catch {
+      /* ignore */
+    }
+    if (session.releaseContext) {
+      await session.releaseContext().catch(() => {});
+      session.releaseContext = null;
+    }
+    if (session.releaseSlot) {
+      session.releaseSlot();
+      session.releaseSlot = null;
+    }
+    await this.files.removeSessionDir(sessionId).catch(() => {});
+  }
+
+  async setTunnelLocalPorts(tunnelId, hasLocalPorts) {
+    const enabled = Boolean(hasLocalPorts);
+    this.tunnelLocalPorts.set(tunnelId, enabled);
+    const updates = [];
+    for (const session of this.sessions.values()) {
+      if (session.tunnelId === tunnelId && !session.closed) {
+        session.hasLocalPorts = enabled;
+        if (session.setLoopbackPermission) {
+          updates.push(this.#enqueueLoopbackPermission(session, enabled));
+        }
+      }
+    }
+    await Promise.allSettled(updates);
+  }
+
+  async closeTunnelSessions(tunnelId) {
+    this.tunnelLocalPorts.delete(tunnelId);
+    const targets = [];
+    for (const session of this.sessions.values()) {
+      if (session.tunnelId === tunnelId) targets.push(session.id);
+    }
+    await Promise.allSettled(targets.map((id) => this.closeSession(id)));
+  }
+
+  // Dual-trigger cgroup/SHM emergency safety net: demotes HD streams first, then evicts only
+  // passive viewer-pinned sessions past agent idle TTL (protecting active Takeover sessions last).
+  async enforceResourcePressure(now = Date.now()) {
+    const snap = this.admission.snapshot();
+    const underWaitPressure = snap.queuedSessions > 0;
+    const underMemEmergency = snap.memoryWorkingSetPct >= 90;
+    const underShmEmergency = snap.shmPct >= 80;
+    if (!underWaitPressure && !underMemEmergency && !underShmEmergency) {
+      return { demotedHd: 0, evicted: [] };
+    }
+
+    let demotedHd = 0;
+    for (const session of this.sessions.values()) {
+      if (!session.closed && session.activeStream?.isHd?.()) {
+        if (session.activeStream.demoteFromHd("resource_pressure")) {
+          demotedHd += 1;
+        }
+      }
+    }
+
+    const evicted = [];
+    const mustEvict =
+      underMemEmergency ||
+      underShmEmergency ||
+      (underWaitPressure && snap.effectiveMemoryPct >= this.admission.memoryAdmissionPct);
+    if (!mustEvict) {
+      return { demotedHd, evicted };
+    }
+
+    const candidates = [];
+    for (const session of this.sessions.values()) {
+      if (session.closed || session.inFlightCalls.size > 0) continue;
+      const pastNormalTtl = now >= session.lastAgentActivityAt + this.sessionTtlMs;
+      if (!pastNormalTtl) continue;
+      if (session.takeover.active && snap.memoryWorkingSetPct < 95 && snap.shmPct < 90) continue;
+      candidates.push(session);
+    }
+
+    // Evict non-Takeover passive-view sessions before ever touching an active Takeover session.
+    candidates.sort((a, b) => {
+      if (a.takeover.active !== b.takeover.active) return a.takeover.active ? 1 : -1;
+      return a.lastAgentActivityAt - b.lastAgentActivityAt;
+    });
+
+    if (candidates.length > 0) {
+      const victim = candidates[0];
+      await this.closeSession(victim.id);
+      evicted.push(victim.id);
+    }
+    return { demotedHd, evicted };
+  }
+
+  async reapExpiredSessions() {
+    const now = Date.now();
+    const expired = [];
+    for (const session of this.sessions.values()) {
+      if (!session.closed && now >= session.expiresAt) {
+        expired.push(session.id);
+      }
+    }
+    await Promise.allSettled(expired.map((id) => this.closeSession(id)));
+    await this.enforceResourcePressure(now);
+
+    const activeTunnels = new Set(this.initializingTunnels.keys());
+    for (const session of this.sessions.values()) {
+      if (!session.closed) {
+        activeTunnels.add(session.tunnelId);
+      }
+    }
+    for (const tunnelId of this.tunnelLocalPorts.keys()) {
+      if (!activeTunnels.has(tunnelId)) {
+        this.tunnelLocalPorts.delete(tunnelId);
+      }
+    }
+  }
+
+  async close() {
+    clearInterval(this.ttlTimer);
+    this.tunnelLocalPorts.clear();
+    const ids = [...this.sessions.keys()];
+    await Promise.allSettled(ids.map((id) => this.closeSession(id)));
+    if (this.ownsCodeExecutor && this.codeExecutor) {
+      await this.codeExecutor.close();
+      this.codeExecutor = null;
+    }
+  }
+}

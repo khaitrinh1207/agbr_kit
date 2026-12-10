@@ -1,0 +1,119 @@
+name: agbr_kit
+
+networks:
+  agbr-egress:
+    driver: bridge
+  agbr-internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  agbr-ipc:
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  agbr-browser:
+    image: ${AGBR_BROWSER_IMAGE:-__AGBR_BROWSER_IMAGE__}
+    container_name: agbr-browser
+    networks:
+      - agbr-internal
+    volumes:
+      - agbr-ipc:/run/agbr-ipc
+    security_opt:
+      - seccomp=./chrome-seccomp.json
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    init: true
+    mem_limit: ${BROWSER_MEM_LIMIT:-4096m}
+    memswap_limit: ${BROWSER_MEM_LIMIT:-4096m}
+    shm_size: ${BROWSER_SHM_SIZE:-1024m}
+    oom_score_adj: 300
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    logging: *default-logging
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      TZ: ${TZ:-UTC}
+      AGBR_IPC_SOCKET: /run/agbr-ipc/browser.sock
+      AGBR_FILES_DIR: /run/agbr-files
+      WARM_WORKERS: ${WARM_WORKERS:-1}
+      MAX_WORKERS: ${MAX_WORKERS:-6}
+      TARGET_SESSIONS_PER_WORKER: ${TARGET_SESSIONS_PER_WORKER:-4}
+      MAX_PAGES_PER_SESSION: ${MAX_PAGES_PER_SESSION:-8}
+      MAX_SESSIONS: ${MAX_SESSIONS:-0}
+      MEMORY_ADMISSION_PCT: ${MEMORY_ADMISSION_PCT:-80}
+      SHM_ADMISSION_PCT: ${SHM_ADMISSION_PCT:-80}
+      MIN_FILES_FREE_MIB: ${MIN_FILES_FREE_MIB:-1024}
+      SESSION_TTL_MS: ${SESSION_TTL_MS:-1800000}
+      VIEWER_PIN_MAX_MS: ${VIEWER_PIN_MAX_MS:-14400000}
+      VIEWER_DECAY_GRACE_MS: ${VIEWER_DECAY_GRACE_MS:-300000}
+      RUN_CODE_TIMEOUT_MS: ${RUN_CODE_TIMEOUT_MS:-60000}
+      MCP_TOOL_MODE: ${MCP_TOOL_MODE:-code}
+      MCP_ALLOW_MODE_OVERRIDE: ${MCP_ALLOW_MODE_OVERRIDE:-true}
+      DEFAULT_TIMEZONE: ${DEFAULT_TIMEZONE:-}
+      DEFAULT_LOCALE: ${DEFAULT_LOCALE:-}
+      CHROMIUM_NO_SANDBOX: ${CHROMIUM_NO_SANDBOX:-false}
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const http=require('node:http');const req=http.get({socketPath:'/run/agbr-ipc/browser.sock',path:'/internal/health',timeout:3000},res=>{process.exit(res.statusCode===200?0:1)});req.on('error',()=>process.exit(1));req.on('timeout',()=>{req.destroy();process.exit(1)});"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  agbr-gateway:
+    image: ${AGBR_GATEWAY_IMAGE:-__AGBR_GATEWAY_IMAGE__}
+    container_name: agbr-gateway
+    user: "${AGBR_GATEWAY_UID:-1001}:10000"
+    networks:
+      - agbr-egress
+      - agbr-internal
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-9300}:9300"
+    volumes:
+      - agbr-ipc:/run/agbr-ipc
+      - "${AGBR_STATE_DIR:-/var/lib/agbr}/keys:/var/lib/agbr/keys:ro"
+    mem_limit: 512m
+    memswap_limit: 512m
+    oom_score_adj: -200
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    restart: unless-stopped
+    stop_grace_period: 15s
+    depends_on:
+      agbr-browser:
+        condition: service_healthy
+    environment:
+      GOMEMLIMIT: 384MiB
+      GATEWAY_LISTEN_PORT: "9300"
+      SPLIT_PROXY_PORT: "3128"
+      AGBR_KEYSTORE_PATH: /var/lib/agbr/keys/keys.json
+      AGBR_IPC_SOCKET: /run/agbr-ipc/browser.sock
+      AGBR_BROWSER_HOST: agbr-browser
+      AGBR_PROXY_ADVERTISE: agbr-gateway:3128
+      DIRECT_ALLOW_PORTS: ${DIRECT_ALLOW_PORTS:-80,443}
+      GATEWAY_ALLOWED_HOSTS: ${GATEWAY_ALLOWED_HOSTS:-}
+      GATEWAY_ALLOWED_ORIGINS: ${GATEWAY_ALLOWED_ORIGINS:-}
+      SESSION_TTL_MS: ${SESSION_TTL_MS:-1800000}
+      AGBR_ALLOW_RELAXED_KEYSTORE_PERM: ${AGBR_ALLOW_RELAXED_KEYSTORE_PERM:-0}
+    healthcheck:
+      test: ["CMD", "/agbr-gateway", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

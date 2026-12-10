@@ -1,0 +1,560 @@
+// Copyright 2026 Khai Trinh
+// SPDX-License-Identifier: Apache-2.0
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { AdmissionController } from "./admission.mjs";
+import { ERROR_CODES, LAYERS, StructuredError, sendJson, sendJsonResponse, sendStructuredError } from "./errors.mjs";
+import { FileStagingStore } from "./files.mjs";
+import { McpHost } from "./mcp-host.mjs";
+import { LoopbackTrustStore } from "./nss.mjs";
+import { WorkerPool } from "./pool.mjs";
+import { acceptWebSocket, attachSessionStream } from "./stream.mjs";
+import { BROWSER_VIRTUAL_ORIGIN, readJsonBody } from "./utils.mjs";
+
+const require = createRequire(import.meta.url);
+const PLAYWRIGHT_VERSION = (() => {
+  try {
+    return require("playwright-core/package.json").version || "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
+
+const PKG_VERSION = (() => {
+  try {
+    return require("../package.json").version || "1.0.0";
+  } catch {
+    return "1.0.0";
+  }
+})();
+
+export const SERVER_VERSION = String(process.env.AGBR_SERVER_VERSION || "").trim() || PKG_VERSION;
+export const PROTOCOL_VERSION = 1;
+
+function hasUnsafeRawPath(rawUrl) {
+  const pathPart = String(rawUrl || "/").split("?")[0];
+  const lower = pathPart.toLowerCase();
+  if (lower.includes("%2e") || lower.includes("%2f") || lower.includes("%5c") || pathPart.includes("\\")) {
+    return true;
+  }
+  return pathPart.split("/").some((seg) => seg === ".." || seg === ".");
+}
+
+function rejectUpgrade(socket, structuredErr, statusText) {
+  const statusCode = structuredErr.httpStatus || 403;
+  const body = JSON.stringify(structuredErr.toJSON());
+  socket.end(
+    [
+      `HTTP/1.1 ${statusCode} ${statusText}`,
+      "Content-Type: application/json",
+      `Content-Length: ${Buffer.byteLength(body)}`,
+      "Connection: close",
+      "",
+      body,
+    ].join("\r\n")
+  );
+}
+
+export function createBrowserServer(options = {}) {
+  const socketPath = options.socketPath || process.env.AGBR_IPC_SOCKET || "/run/agbr-ipc/browser.sock";
+  const filesBaseDir =
+    options.filesBaseDir || process.env.AGBR_FILES_DIR || process.env.AGBR_FILES_ROOT || "/run/agbr-files";
+
+  const files = options.files || new FileStagingStore({ baseDir: filesBaseDir });
+  const admission = options.admission || new AdmissionController({ filesDir: filesBaseDir });
+  const trustStore = options.trustStore || new LoopbackTrustStore();
+  const loopbackCaPath = options.loopbackCaPath || path.join(path.dirname(socketPath), "loopback-ca.pem");
+  const pool =
+    options.pool ||
+    new WorkerPool({
+      getWorkingSetPct: () => admission.snapshot().memoryWorkingSetPct,
+    });
+  const mcpHost = options.mcpHost || new McpHost({ admission, pool, files });
+  let caSyncChain = Promise.resolve();
+  let drainedFingerprint = "";
+
+  function buildHealthPayload() {
+    const snap = admission.snapshot();
+    const poolStats = pool.stats();
+    const workers = {
+      warm: poolStats.warm,
+      active: poolStats.active,
+    };
+    if (typeof poolStats.max === "number" && Number.isFinite(poolStats.max) && poolStats.max > 0) {
+      workers.max = poolStats.max;
+    }
+    if (typeof poolStats.draining === "number" && Number.isFinite(poolStats.draining) && poolStats.draining >= 0) {
+      workers.draining = poolStats.draining;
+    }
+    const payload = {
+      ok: true,
+      protocolVersion: PROTOCOL_VERSION,
+      serverVersion: SERVER_VERSION,
+      playwrightVersion: PLAYWRIGHT_VERSION,
+      toolMode: mcpHost.toolMode,
+      workers,
+      sessions: {
+        active: snap.activeSessions,
+        queued: snap.queuedSessions,
+      },
+      memoryWorkingSetPct: snap.memoryWorkingSetPct,
+      shmPct: snap.shmPct,
+      filesFreeMiB: snap.filesFreeMiB,
+      uptimeSec: Math.floor(process.uptime()),
+    };
+    if (typeof snap.memoryUsedMiB === "number" && Number.isFinite(snap.memoryUsedMiB)) {
+      payload.memoryUsedMiB = snap.memoryUsedMiB;
+    }
+    if (typeof snap.memoryLimitMiB === "number" && Number.isFinite(snap.memoryLimitMiB) && snap.memoryLimitMiB > 0) {
+      payload.memoryLimitMiB = snap.memoryLimitMiB;
+    }
+    if (typeof snap.memorySource === "string" && snap.memorySource) {
+      payload.memorySource = snap.memorySource;
+    }
+    if (typeof snap.shmTotalMiB === "number" && Number.isFinite(snap.shmTotalMiB) && snap.shmTotalMiB > 0) {
+      payload.shmTotalMiB = snap.shmTotalMiB;
+      if (typeof snap.shmUsedMiB === "number" && Number.isFinite(snap.shmUsedMiB)) {
+        payload.shmUsedMiB = snap.shmUsedMiB;
+      }
+    }
+    if (typeof snap.cpuPct === "number" && Number.isFinite(snap.cpuPct)) {
+      payload.cpuPct = snap.cpuPct;
+    }
+    if (typeof snap.cpuCores === "number" && Number.isFinite(snap.cpuCores) && snap.cpuCores > 0) {
+      payload.cpuCores = snap.cpuCores;
+    }
+    if (typeof snap.loadAvg1m === "number" && Number.isFinite(snap.loadAvg1m)) {
+      payload.loadAvg1m = snap.loadAvg1m;
+    }
+    if (snap.thresholds && typeof snap.thresholds === "object") {
+      payload.thresholds = snap.thresholds;
+    }
+    return payload;
+  }
+
+  async function handleHttpRequest(req, res) {
+    if (hasUnsafeRawPath(req.url)) {
+      throw new StructuredError({
+        layer: LAYERS.AUTH,
+        code: ERROR_CODES.SESSION_FORBIDDEN,
+        message: "Rejected request path containing traversal segments",
+        httpStatus: 403,
+      });
+    }
+
+    const url = new URL(req.url || "/", BROWSER_VIRTUAL_ORIGIN);
+    const pathname = url.pathname;
+    const clientId = String(req.headers["x-agbr-client-id"] || "").trim();
+    const tunnelIdHeader = String(req.headers["x-agbr-tunnel-id"] || "").trim();
+
+    // Defense-in-depth: /internal/* routes are strictly for agbr-gateway (never proxied client traffic).
+    if (pathname.startsWith("/internal/") && (clientId || tunnelIdHeader)) {
+      throw new StructuredError({
+        layer: LAYERS.AUTH,
+        code: ERROR_CODES.SESSION_FORBIDDEN,
+        message: "Internal routes cannot be called from proxied client tunnels",
+        httpStatus: 403,
+      });
+    }
+
+    if (req.method === "GET" && pathname === "/internal/health") {
+      sendJson(res, 200, buildHealthPayload());
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/internal/loopback-ca") {
+      const body = await readJsonBody(req, { maxBytes: 64 * 1024, emptyValue: {} });
+      const runSync = async () => {
+        const installRes = trustStore.installPEM(body.certPem);
+        const fingerprint =
+          installRes.fingerprint ||
+          crypto.createHash("sha256").update(`${String(body.certPem || "").trim()}\n`).digest("hex");
+        const needsDrain = Boolean(installRes.changed) || fingerprint !== drainedFingerprint;
+        if (needsDrain && typeof pool.drainIdleWorkers === "function") {
+          await pool.drainIdleWorkers();
+        }
+        drainedFingerprint = fingerprint;
+        return { ok: true, changed: needsDrain };
+      };
+      const syncPromise = caSyncChain.then(runSync, runSync);
+      caSyncChain = syncPromise.catch(() => {});
+      const result = await syncPromise;
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const tunnelLocalPortsMatch = pathname.match(/^\/internal\/tunnels\/([^/]+)\/local-ports$/);
+    if (req.method === "PUT" && tunnelLocalPortsMatch) {
+      const body = await readJsonBody(req, { maxBytes: 16 * 1024, emptyValue: {} });
+      if (typeof body.hasLocalPorts !== "boolean") {
+        throw new StructuredError({
+          layer: LAYERS.BROWSER,
+          code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+          message: "PUT /internal/tunnels/:id/local-ports requires boolean hasLocalPorts field",
+          httpStatus: 400,
+        });
+      }
+      await mcpHost.setTunnelLocalPorts(decodeURIComponent(tunnelLocalPortsMatch[1]), body.hasLocalPorts);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (pathname === "/mcp") {
+      if (req.method === "POST") {
+        await mcpHost.handleMcpPost(req, res);
+        return;
+      }
+      if (req.method === "DELETE") {
+        await mcpHost.handleMcpDelete(req, res);
+        return;
+      }
+      res.writeHead(405, { Allow: "POST, DELETE" });
+      res.end();
+      return;
+    }
+
+    const tunnelMatch = pathname.match(/^\/internal\/tunnels\/([^/]+)$/);
+    if (req.method === "DELETE" && tunnelMatch) {
+      await mcpHost.closeTunnelSessions(decodeURIComponent(tunnelMatch[1]));
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const uploadMatch = pathname.match(/^\/sessions\/([^/]+)\/files$/);
+    if (req.method === "POST" && uploadMatch) {
+      const sessionId = decodeURIComponent(uploadMatch[1]);
+      mcpHost.getSessionForClient(sessionId, clientId);
+      await files.handleUpload(req, res, sessionId);
+      return;
+    }
+
+    const downloadMatch = pathname.match(/^\/sessions\/([^/]+)\/files\/([^/]+)$/);
+    if (req.method === "GET" && downloadMatch) {
+      const sessionId = decodeURIComponent(downloadMatch[1]);
+      const name = decodeURIComponent(downloadMatch[2]);
+      mcpHost.getSessionForClient(sessionId, clientId);
+      await files.handleDownload(res, sessionId, name);
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/live/sessions") {
+      if (!clientId) {
+        throw new StructuredError({
+          layer: LAYERS.AUTH,
+          code: ERROR_CODES.KEY_MISSING,
+          message: "Missing X-AGBR-Client-Id header",
+          httpStatus: 401,
+        });
+      }
+      const sessions = await mcpHost.listLiveSessions(clientId);
+      sendJsonResponse(res, {
+        statusCode: 200,
+        payload: { sessions, health: buildHealthPayload() },
+        headers: { "Cache-Control": "no-store" },
+      });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/live/heartbeat") {
+      const body = await readJsonBody(req, { maxBytes: 64 * 1024, emptyValue: {} });
+      if (!body || !Array.isArray(body.sessionIds)) {
+        throw new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP,
+          code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+          message: "POST /api/live/heartbeat requires sessionIds array",
+          httpStatus: 400,
+        });
+      }
+      const result = mcpHost.heartbeatLiveSessions(clientId, body.sessionIds);
+      sendJsonResponse(res, {
+        statusCode: 200,
+        payload: result,
+        headers: { "Cache-Control": "no-store" },
+      });
+      return;
+    }
+
+    const renameMatch = pathname.match(/^\/api\/live\/rename\/([^/]+)$/);
+    if (req.method === "POST" && renameMatch) {
+      const sessionId = decodeURIComponent(renameMatch[1]);
+      const body = await readJsonBody(req, { maxBytes: 16 * 1024, emptyValue: {} });
+      if (!body || typeof body.sessionName !== "string") {
+        throw new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP,
+          code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+          message: "POST /api/live/rename/:id requires string sessionName field",
+          httpStatus: 400,
+        });
+      }
+      const result = mcpHost.renameSession(sessionId, clientId, body.sessionName);
+      sendJsonResponse(res, {
+        statusCode: 200,
+        payload: result,
+        headers: { "Cache-Control": "no-store" },
+      });
+      return;
+    }
+
+    const takeoverWaitMatch = pathname.match(/^\/api\/live\/takeover-wait\/([^/]+)$/);
+    if (req.method === "GET" && takeoverWaitMatch) {
+      const sessionId = decodeURIComponent(takeoverWaitMatch[1]);
+      const rawTimeout = Number(url.searchParams.get("timeoutMs"));
+      const waitForAcquire = url.searchParams.get("waitForAcquire") === "1" || url.searchParams.get("waitForAcquire") === "true";
+      const reqAbort = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) reqAbort.abort();
+      };
+      res.once?.("close", onClose);
+      try {
+        const result = await mcpHost.waitForTakeoverRelease(sessionId, clientId, {
+          timeoutMs: Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : undefined,
+          waitForAcquire,
+          signal: reqAbort.signal,
+          stageDownloadsForMcp: false,
+        });
+        if (res.destroyed || res.writableEnded) {
+          if (result?.status === "released" && result?.takeoverId !== undefined) {
+            mcpHost.restoreUnacknowledgedTakeoverForClient(sessionId, clientId, result.takeoverId);
+          }
+          return;
+        }
+        const extraHeaders = { "Cache-Control": "no-store" };
+        const humanDownloads = result?.humanActions?.downloads;
+        if (Array.isArray(humanDownloads) && humanDownloads.length > 0) {
+          extraHeaders["x-agbr-downloads"] = Buffer.from(JSON.stringify(humanDownloads), "utf8").toString("base64");
+        }
+        sendJsonResponse(res, {
+          statusCode: 200,
+          payload: result,
+          headers: extraHeaders,
+        });
+      } finally {
+        res.off?.("close", onClose);
+      }
+      return;
+    }
+
+    const takeoverMatch = pathname.match(/^\/api\/live\/takeover\/([^/]+)$/);
+    if (req.method === "POST" && takeoverMatch) {
+      const sessionId = decodeURIComponent(takeoverMatch[1]);
+      const body = await readJsonBody(req, { maxBytes: 64 * 1024, emptyValue: {} });
+      if (typeof body.active !== "boolean") {
+        throw new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP,
+          code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+          message: "POST /api/live/takeover/:id requires boolean active field",
+          httpStatus: 400,
+        });
+      }
+      const result = await mcpHost.setTakeover(sessionId, clientId, {
+        active: body.active,
+        viewerId: body.viewerId,
+      });
+      sendJsonResponse(res, {
+        statusCode: 200,
+        payload: result,
+        headers: { "Cache-Control": "no-store" },
+      });
+      return;
+    }
+
+    sendJson(
+      res,
+      404,
+      new StructuredError({
+        layer: LAYERS.PLAYWRIGHT_MCP,
+        code: ERROR_CODES.SESSION_NOT_FOUND,
+        message: `Unknown route: ${req.method} ${pathname}`,
+        httpStatus: 404,
+      }).toJSON()
+    );
+  }
+
+  function handleLiveStreamUpgrade(req, socket, head) {
+    if (hasUnsafeRawPath(req.url)) {
+      rejectUpgrade(
+        socket,
+        new StructuredError({
+          layer: LAYERS.AUTH,
+          code: ERROR_CODES.SESSION_FORBIDDEN,
+          message: "Rejected WebSocket path containing traversal segments",
+          httpStatus: 403,
+        }),
+        "Forbidden"
+      );
+      return;
+    }
+
+    const url = new URL(req.url || "/", BROWSER_VIRTUAL_ORIGIN);
+    const streamMatch = url.pathname.match(/^\/api\/live\/stream\/([^/]+)$/);
+    if (!streamMatch) {
+      socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      return;
+    }
+
+    const sessionId = decodeURIComponent(streamMatch[1]);
+    const clientId = String(req.headers["x-agbr-client-id"] || "").trim();
+    const viewerId = url.searchParams.get("viewerId") || crypto.randomUUID();
+    const initialPageIndex = Number(url.searchParams.get("pageIndex") || 0) || 0;
+    const force = url.searchParams.get("force") === "1";
+
+    let session;
+    try {
+      session = mcpHost.getSessionForClient(sessionId, clientId);
+    } catch (err) {
+      const se =
+        err instanceof StructuredError
+          ? err
+          : new StructuredError({
+              layer: LAYERS.AUTH,
+              code: ERROR_CODES.SESSION_FORBIDDEN,
+              message: "Forbidden",
+              httpStatus: 403,
+            });
+      rejectUpgrade(socket, se, se.httpStatus === 404 ? "Not Found" : "Forbidden");
+      return;
+    }
+
+    if (!session.context) {
+      rejectUpgrade(
+        socket,
+        new StructuredError({
+          layer: LAYERS.BROWSER,
+          code: ERROR_CODES.CONTEXT_CLOSED,
+          message: "Browser context has not been initialized yet (no browser tool called)",
+          remediation: "Wait for the agent to run its first browser tool call before opening Live View",
+          httpStatus: 409,
+        }),
+        "Conflict"
+      );
+      return;
+    }
+
+    if (session.activeStream && !force) {
+      rejectUpgrade(
+        socket,
+        new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP,
+          code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
+          message: "Another Live View viewer is already attached to this session",
+          remediation: "Close the existing viewer or pass force=1 to take over the stream",
+          httpStatus: 409,
+        }),
+        "Conflict"
+      );
+      return;
+    }
+    if (session.activeStream && force) {
+      session.activeStream.cleanup("Replaced by new viewer");
+      session.activeStream = null;
+    }
+
+    const clientWs = acceptWebSocket(req, socket, head);
+    if (!clientWs) return;
+
+    const streamHandle = attachSessionStream({
+      clientWs,
+      context: session.context,
+      viewerId,
+      initialPageIndex,
+      isTakeoverHeld: (vid) => session.takeover.active && session.takeover.viewerId === vid,
+      onTakeoverControl: (active, vid) => mcpHost.setTakeover(session.id, clientId, { active, viewerId: vid }),
+      onInputActivity: () => {
+        const now = Date.now();
+        session.lastActiveAt = new Date(now).toISOString();
+        session.expiresAt = Math.max(session.expiresAt, now + mcpHost.sessionTtlMs);
+        mcpHost.touchTakeover(session);
+      },
+      getTakeoverJournal: () => (session.takeover.active && session.takeover.viewerId === viewerId ? session.takeover.journal : null),
+      onDispose: () => {
+        if (session.activeStream === streamHandle) {
+          session.activeStream = null;
+        }
+        if (session.takeover.active && session.takeover.viewerId === viewerId) {
+          void mcpHost.releaseTakeover(session, "viewer_disconnected");
+        }
+      },
+    });
+    session.activeStream = streamHandle;
+  }
+
+  const server = http.createServer((req, res) => {
+    handleHttpRequest(req, res).catch((err) => sendStructuredError(res, err));
+  });
+  // Keep requestTimeout above MAX_TAKEOVER_WAIT_MS (300s) so full-budget takeover-wait requests do not hit Node's 300s default.
+  server.requestTimeout = 315_000;
+  server.on("upgrade", handleLiveStreamUpgrade);
+
+  async function start() {
+    files.sweepOrphans();
+    try {
+      const loadRes = trustStore.loadFromFile(loopbackCaPath);
+      if (loadRes?.loaded && loadRes?.fingerprint) {
+        drainedFingerprint = loadRes.fingerprint;
+      }
+    } catch (err) {
+      console.error("[agbr-browser] warning: failed loading initial loopback CA PEM:", err);
+    }
+    await pool.start();
+    fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o2770 });
+    try {
+      fs.unlinkSync(socketPath);
+    } catch {
+      /* ignore missing stale socket */
+    }
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+    fs.chmodSync(socketPath, 0o660);
+    return { socketPath };
+  }
+
+  async function close() {
+    await mcpHost.close();
+    admission.close();
+    await pool.close();
+    await new Promise((resolve) => server.close(() => resolve()));
+    try {
+      fs.unlinkSync(socketPath);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { server, start, close, admission, pool, files, mcpHost, trustStore, buildHealthPayload };
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  process.umask(0o007);
+  const app = createBrowserServer();
+  app
+    .start()
+    .then(({ socketPath }) => {
+      console.error(`[agbr-browser] listening on unix://${socketPath} (playwright ${PLAYWRIGHT_VERSION})`);
+    })
+    .catch((err) => {
+      console.error("[agbr-browser] fatal startup error:", err);
+      process.exit(1);
+    });
+
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[agbr-browser] received ${signal}, shutting down...`);
+    app
+      .close()
+      .then(() => process.exit(0))
+      .catch(() => process.exit(1));
+  };
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+}

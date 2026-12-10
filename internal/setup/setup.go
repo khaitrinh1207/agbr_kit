@@ -1,0 +1,608 @@
+// Copyright 2026 Khai Trinh
+// SPDX-License-Identifier: Apache-2.0
+
+package setup
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/khaitrinh1207/agbr_kit/internal/auth"
+	"github.com/khaitrinh1207/agbr_kit/scripts"
+)
+
+const (
+	RootStateDir            = "/var/lib/agbr"
+	HealthPollTimeout       = 60 * time.Second
+	HealthPollInterval      = 1 * time.Second
+	stateDirDiscoverTimeout = 2 * time.Second
+)
+
+var (
+	defaultDocker       = newDefaultDockerRunner()
+	checkIsRoot         = IsRoot
+	getCurrentUID       = CurrentUID
+	legacyRootStateDir  = RootStateDir
+	userHomeDir         = os.UserHomeDir
+	checkStateDirAccess = defaultCheckStateDirAccess
+	lookupFileOwnerUID  = fileOwnerUID
+)
+
+// SetupOptions controls agbr setup execution.
+type SetupOptions struct {
+	Auto             bool
+	NoInstallDocker  bool
+	RotateKey        bool
+	StateDir         string
+	GatewayPort      int
+	RAMCeilingMiB    int
+	SessionTTLMin    int
+	KeyLabel         string
+	HostRAMOverride  int64 // Non-zero in tests to bypass /proc/meminfo
+	FreeDiskOverride int64 // Non-zero in tests to bypass statfs
+	SkipDockerCheck  bool
+	SkipComposeUp    bool
+	Stdin            io.Reader
+	Stdout           io.Writer
+	Stderr           io.Writer
+}
+
+// SetupResult summarizes a completed setup run.
+type SetupResult struct {
+	StateDir    string
+	GatewayPort int
+	GatewayUID  int
+	Sizing      SizingConfig
+	ConnectKey  string // Populated only when a new or rotated key is minted
+	KeyID       string
+	ReusedKey   bool
+	Warnings    []string
+}
+
+type resolvedSetupConfig struct {
+	Port     int
+	Sizing   SizingConfig
+	TTLMin   int
+	KeyLabel string
+}
+
+type dockerReadyOptions struct {
+	NoInstall bool
+	Stdin     io.Reader
+	Stdout    io.Writer
+	Stderr    io.Writer
+}
+
+type prompter struct {
+	in  *bufio.Reader
+	out io.Writer
+}
+
+type intPrompt struct {
+	Label   string
+	Default int
+	Min     int
+	Max     int
+}
+
+// DefaultStateDir returns /var/lib/agbr for root or ~/.agbr/server for non-root users.
+func DefaultStateDir() (string, error) {
+	if envDir := strings.TrimSpace(os.Getenv("AGBR_STATE_DIR")); envDir != "" {
+		return normalizeStateDirPath(envDir)
+	}
+	return defaultHomeOrRootStateDir()
+}
+
+func defaultHomeOrRootStateDir() (string, error) {
+	if checkIsRoot() {
+		return legacyRootStateDir, nil
+	}
+	home, err := userHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return filepath.Join(home, ".agbr", "server"), nil
+}
+
+// KeysPath returns <stateDir>/keys/keys.json.
+func KeysPath(stateDir string) string {
+	return filepath.Join(stateDir, "keys", "keys.json")
+}
+
+// RunSetup performs preflight checks, Docker install (if needed), sizing, config rendering,
+// idempotent keystore setup, and starts the two-container Compose stack.
+func RunSetup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
+	stdout, stderr := defaultWriters(opts.Stdout, opts.Stderr)
+	stdin := opts.Stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+
+	stateDir, err := resolveStateDir(opts.StateDir)
+	if err != nil {
+		return nil, err
+	}
+
+	if checkIsRoot() && strings.TrimSpace(os.Getenv("SUDO_USER")) != "" {
+		fmt.Fprintf(stderr, "[setup] note: sudo is no longer required for agbr_kit (using root state dir %s; non-root users can run `agbr setup -a` without sudo using ~/.agbr/server).\n", stateDir)
+	}
+
+	hostRAM, warnings, err := runPreflight(ctx, stateDir, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	gatewayUID := getCurrentUID()
+	if checkIsRoot() {
+		gatewayUID = DefaultGatewayUID
+	} else if !opts.SkipDockerCheck && isRootlessDocker(ctx) {
+		gatewayUID = 0
+		fmt.Fprintln(stdout, "[setup] Rootless Docker detected; configuring agbr-gateway with AGBR_GATEWAY_UID=0 (mapped to your unprivileged host user).")
+	}
+
+	resolved, err := resolveSetupConfig(hostRAM, opts, prompter{in: bufio.NewReader(stdin), out: stdout})
+	if err != nil {
+		return nil, err
+	}
+
+	if !opts.SkipComposeUp {
+		if err := checkPortAvailableOrSelf(resolved.Port); err != nil {
+			return nil, err
+		}
+	}
+
+	existingEnv := readEnvFile(filepath.Join(stateDir, ".env"))
+	if err := RenderStateDir(RenderOptions{
+		StateDir:              stateDir,
+		GatewayUID:            gatewayUID,
+		GatewayUIDSet:         true,
+		GatewayPort:           resolved.Port,
+		Sizing:                resolved.Sizing,
+		SessionTTLMs:          resolved.TTLMin * 60 * 1000,
+		DirectAllowPorts:      existingEnv["DIRECT_ALLOW_PORTS"],
+		MCPToolMode:           existingEnv["MCP_TOOL_MODE"],
+		MCPAllowModeOverride:  existingEnv["MCP_ALLOW_MODE_OVERRIDE"],
+		GatewayAllowedHosts:   existingEnv["GATEWAY_ALLOWED_HOSTS"],
+		GatewayAllowedOrigins: existingEnv["GATEWAY_ALLOWED_ORIGINS"],
+	}); err != nil {
+		return nil, err
+	}
+
+	connectKey, kid, reused, err := initOrReuseKeystore(stateDir, resolved.KeyLabel, opts.RotateKey)
+	if err != nil {
+		return nil, err
+	}
+
+	if !opts.SkipComposeUp {
+		fmt.Fprintf(stdout, "[setup] Starting agbr_kit stack in %s...\n", stateDir)
+		composeOpts := LifecycleOptions{StateDir: stateDir, Stdout: stdout, Stderr: stderr}
+		if err := runCompose(ctx, composeOpts, "up", "-d"); err != nil {
+			return nil, fmt.Errorf("docker compose up -d: %w", err)
+		}
+		if err := WaitForHealth(ctx, resolved.Port, HealthPollTimeout); err != nil {
+			return nil, fmt.Errorf("stack started but health check failed: %w", err)
+		}
+	}
+
+	res := &SetupResult{
+		StateDir:    stateDir,
+		GatewayPort: resolved.Port,
+		GatewayUID:  gatewayUID,
+		Sizing:      resolved.Sizing,
+		ConnectKey:  connectKey,
+		KeyID:       kid,
+		ReusedKey:   reused,
+		Warnings:    warnings,
+	}
+	printSetupSummary(stdout, res)
+	return res, nil
+}
+
+func runPreflight(ctx context.Context, stateDir string, opts SetupOptions) (int64, []string, error) {
+	stdout, stderr := defaultWriters(opts.Stdout, opts.Stderr)
+	stdin := opts.Stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	hostRAM := opts.HostRAMOverride
+	if hostRAM <= 0 {
+		var err error
+		hostRAM, err = HostTotalRAMMiB()
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	if hostRAM < MinHostRAMMiB {
+		return 0, nil, fmt.Errorf("preflight failed: host has %d MiB RAM; agbr_kit requires at least %d MiB (4 GiB)", hostRAM, MinHostRAMMiB)
+	}
+
+	freeDisk := opts.FreeDiskOverride
+	if freeDisk <= 0 {
+		var err error
+		freeDisk, err = FreeDiskMiB(stateDir)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	if freeDisk < MinFreeDiskMiB {
+		return 0, nil, fmt.Errorf("preflight failed: %d MiB free disk at %s; agbr_kit requires at least %d MiB (12 GiB)", freeDisk, stateDir, MinFreeDiskMiB)
+	}
+
+	warnings := CheckHostWarnings()
+	for _, w := range warnings {
+		fmt.Fprintf(stderr, "[setup] warning: %s\n", w)
+	}
+
+	if !opts.SkipDockerCheck {
+		if err := ensureDockerReady(ctx, dockerReadyOptions{
+			NoInstall: opts.NoInstallDocker,
+			Stdin:     stdin,
+			Stdout:    stdout,
+			Stderr:    stderr,
+		}); err != nil {
+			return 0, warnings, err
+		}
+		if legacy, err := DetectLegacyContainers(ctx); err == nil && len(legacy) > 0 {
+			return 0, warnings, fmt.Errorf(
+				"legacy containers detected (%s); stop and remove them first (e.g. `docker rm -f %s`) before running agbr setup",
+				strings.Join(legacy, ", "),
+				strings.Join(legacy, " "),
+			)
+		}
+		if err := checkExistingGatewayCollision(ctx, stateDir); err != nil {
+			return 0, warnings, err
+		}
+	}
+	return hostRAM, warnings, nil
+}
+
+func resolveSetupConfig(hostRAM int64, opts SetupOptions, p prompter) (resolvedSetupConfig, error) {
+	autoSizing, err := ComputeAutoSizing(hostRAM)
+	if err != nil {
+		return resolvedSetupConfig{}, err
+	}
+
+	port := opts.GatewayPort
+	if port == 0 {
+		port = DefaultGatewayPort
+	}
+	ramCeiling := opts.RAMCeilingMiB
+	if ramCeiling == 0 {
+		ramCeiling = autoSizing.BrowserMemLimitMiB
+	}
+	ttlMin := opts.SessionTTLMin
+	if ttlMin == 0 {
+		ttlMin = DefaultSessionTTLMinutes
+	}
+	keyLabel := strings.TrimSpace(opts.KeyLabel)
+	if keyLabel == "" {
+		keyLabel = "default"
+	}
+
+	if !opts.Auto {
+		ramCeiling = p.askInt(intPrompt{Label: "Browser RAM ceiling (MiB)", Default: ramCeiling, Min: MinBrowserMemMiB, Max: int(hostRAM)})
+		port = p.askInt(intPrompt{Label: "Gateway loopback port", Default: port, Min: 1024, Max: 65535})
+		ttlMin = p.askInt(intPrompt{Label: "Idle session TTL (minutes)", Default: ttlMin, Min: 1, Max: 1440})
+		keyLabel = p.askString("Initial connect key label", keyLabel)
+	}
+
+	sizing, err := ComputeSizingFromBrowserMem(ramCeiling)
+	if err != nil {
+		return resolvedSetupConfig{}, err
+	}
+	return resolvedSetupConfig{Port: port, Sizing: sizing, TTLMin: ttlMin, KeyLabel: keyLabel}, nil
+}
+
+// DetectLegacyContainers returns running or stopped legacy cb-gateway / cb-vpn-* container names.
+func DetectLegacyContainers(ctx context.Context) ([]string, error) {
+	out, err := defaultDocker.output(ctx, "ps", "-a", "--format", "{{.Names}}")
+	if err != nil {
+		return nil, err
+	}
+	var found []string
+	for _, line := range strings.Split(string(out), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "cb-gateway" || strings.HasPrefix(name, "cb-vpn-") {
+			found = append(found, name)
+		}
+	}
+	return found, nil
+}
+
+func checkExistingGatewayCollision(ctx context.Context, targetStateDir string) error {
+	probeCtx, cancel := context.WithTimeout(ctx, dockerProbeTimeout)
+	defer cancel()
+	existingDir, err := defaultDocker.inspectComposeWorkingDir(probeCtx, "agbr-gateway")
+	if err != nil || existingDir == "" || samePath(existingDir, targetStateDir) {
+		return nil
+	}
+	if !checkIsRoot() && (samePath(existingDir, legacyRootStateDir) || checkStateDirAccess(existingDir, accessWriteState) == stateDirInaccessible) {
+		return fmt.Errorf(
+			"existing agbr-gateway container is already managed from %s (likely installed with `sudo`), which conflicts with %s.\n%s",
+			existingDir,
+			targetStateDir,
+			formatLegacyMigrationGuidance(existingDir, targetStateDir),
+		)
+	}
+	if checkIsRoot() {
+		if ownerUID, ok := lookupFileOwnerUID(existingDir); ok && ownerUID != 0 {
+			return fmt.Errorf(
+				"existing non-root agbr_kit stack is already configured at %s (owned by UID %d); re-run `agbr setup -a` without `sudo`, or stop it first before setting up %s",
+				existingDir,
+				ownerUID,
+				targetStateDir,
+			)
+		}
+	}
+	if !pathExistsOrPermissionDenied(filepath.Join(existingDir, "docker-compose.yml")) {
+		return fmt.Errorf(
+			"existing agbr-gateway container references %s, but docker-compose.yml was not found there (target: %s); remove the stale container first with `docker rm -f agbr-gateway agbr-browser`",
+			existingDir,
+			targetStateDir,
+		)
+	}
+	quotedExisting := formatShellPath(existingDir)
+	return fmt.Errorf(
+		"existing agbr-gateway container is already configured at %s (target: %s); re-run `agbr setup --state-dir %s` or remove the existing stack first with `agbr destroy --state-dir %s`",
+		existingDir,
+		targetStateDir,
+		quotedExisting,
+		quotedExisting,
+	)
+}
+
+func ensureDockerReady(ctx context.Context, opts dockerReadyOptions) error {
+	readyErr := defaultDocker.checkComposeReady(ctx)
+	if readyErr == nil {
+		return nil
+	}
+	if opts.NoInstall {
+		if errors.Is(readyErr, errDockerPermissionDenied) {
+			return readyErr
+		}
+		return fmt.Errorf("Docker Engine or Docker Compose v2 is missing (--no-install-docker set): %w. Install Docker manually: https://docs.docker.com/engine/install/", readyErr)
+	}
+	if defaultDocker.deps.goos != "linux" {
+		if errors.Is(readyErr, errDockerPermissionDenied) {
+			return readyErr
+		}
+		return fmt.Errorf("Docker is not ready on %s (%w); start Docker Desktop / OrbStack / Colima (or install Docker) and re-run `agbr setup -a`", defaultDocker.deps.goos, readyErr)
+	}
+	if errors.Is(readyErr, errDockerPermissionDenied) {
+		fmt.Fprintln(opts.Stdout, "[setup] Docker daemon socket is not accessible to current user; running embedded scripts/install-vps.sh to configure 'docker' group membership...")
+	} else {
+		fmt.Fprintln(opts.Stdout, "[setup] Docker Engine or Compose v2 not found; running embedded scripts/install-vps.sh...")
+	}
+
+	// Execute from a temp file so stdin stays attached to the operator's TTY for interactive sudo.
+	tmpScript, err := os.CreateTemp("", "agbr-install-vps-*.sh")
+	if err != nil {
+		return fmt.Errorf("create temp install script: %w", err)
+	}
+	tmpPath := tmpScript.Name()
+	defer os.Remove(tmpPath)
+
+	if err := tmpScript.Chmod(0o700); err != nil {
+		_ = tmpScript.Close()
+		return fmt.Errorf("chmod temp install script: %w", err)
+	}
+	if _, err := tmpScript.WriteString(scripts.InstallVpsScript); err != nil {
+		_ = tmpScript.Close()
+		return fmt.Errorf("write temp install script: %w", err)
+	}
+	if err := tmpScript.Close(); err != nil {
+		return fmt.Errorf("close temp install script: %w", err)
+	}
+
+	cmd := exec.CommandContext(ctx, "bash", tmpPath)
+	cmd.Stdin = opts.Stdin
+	cmd.Stdout = opts.Stdout
+	cmd.Stderr = opts.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("embedded Docker installation failed: %w", err)
+	}
+
+	defaultDocker.resetMode()
+	if err := defaultDocker.checkComposeReady(ctx); err != nil {
+		if errors.Is(err, errDockerPermissionDenied) {
+			return err
+		}
+		return fmt.Errorf("Docker installed, but current shell cannot reach Docker daemon yet: %w", err)
+	}
+	return nil
+}
+
+func checkPortAvailableOrSelf(port int) error {
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err == nil {
+		_ = ln.Close()
+		return nil
+	}
+	// Idempotent re-run: allow if our own agbr-gateway is already responding on this port.
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, httpErr := client.Get(fmt.Sprintf("http://%s/health", addr))
+	if httpErr == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusServiceUnavailable {
+			return nil
+		}
+	}
+	return fmt.Errorf("port %s is already in use by another process: %w", addr, err)
+}
+
+func keystoreOwner() auth.KeystoreWriteOwner {
+	if checkIsRoot() {
+		return auth.KeystoreWriteOwner{UID: DefaultGatewayUID, GID: DefaultGatewayGID}
+	}
+	return auth.DefaultKeystoreOwner
+}
+
+func initOrReuseKeystore(stateDir, label string, rotate bool) (string, string, bool, error) {
+	keysDir := filepath.Join(stateDir, "keys")
+	keysFile := KeysPath(stateDir)
+
+	if err := ensureKeysDirOwnership(keysDir); err != nil {
+		return "", "", false, err
+	}
+
+	if _, err := os.Stat(keysFile); err == nil {
+		ks, loadErr := auth.LoadKeystore(keysFile)
+		if loadErr == nil {
+			active := activeKeyRecords(ks.List())
+			if len(active) > 0 && !rotate {
+				return "", active[0].Kid, true, nil
+			}
+			if len(active) > 0 && rotate {
+				rawKey, rec, err := auth.RotateOwned(keysFile, active[0].Kid, keystoreOwner())
+				if err != nil {
+					return "", "", false, fmt.Errorf("rotate existing key: %w", err)
+				}
+				return rawKey, rec.Kid, false, nil
+			}
+		}
+	}
+
+	rawKey, rec, err := auth.AddOwned(keysFile, auth.AddKeyOptions{
+		Label: label,
+		Owner: keystoreOwner(),
+	})
+	if err != nil {
+		return "", "", false, fmt.Errorf("initialize keystore: %w", err)
+	}
+	return rawKey, rec.Kid, false, nil
+}
+
+func ensureKeysDirOwnership(keysDir string) error {
+	if err := os.MkdirAll(keysDir, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", keysDir, err)
+	}
+	if err := os.Chmod(keysDir, 0o700); err != nil {
+		return fmt.Errorf("chmod %s: %w", keysDir, err)
+	}
+	if err := ChownIfRoot(keysDir, DefaultGatewayUID, DefaultGatewayGID); err != nil {
+		return fmt.Errorf("chown %s: %w", keysDir, err)
+	}
+	return nil
+}
+
+func activeKeyRecords(records []auth.KeyRecord) []auth.KeyRecord {
+	var out []auth.KeyRecord
+	for _, r := range records {
+		if r.RevokedAt == nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// WaitForHealth polls http://127.0.0.1:<port>/health until HTTP 200 or timeout.
+func WaitForHealth(ctx context.Context, port int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	client := &http.Client{Timeout: 3 * time.Second}
+	targetURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %s waiting for %s to return 200 OK", timeout, targetURL)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(HealthPollInterval):
+		}
+	}
+}
+
+func printSetupSummary(out io.Writer, res *SetupResult) {
+	fmt.Fprintf(out, "\nagbr_kit server is configured (%s)\n", res.StateDir)
+	fmt.Fprintf(out, "  Gateway loopback port : 127.0.0.1:%d\n", res.GatewayPort)
+	fmt.Fprintf(out, "  Browser memory limit  : %d MiB (shm %d MiB)\n", res.Sizing.BrowserMemLimitMiB, res.Sizing.BrowserShmSizeMiB)
+	fmt.Fprintf(out, "  Workers               : warm=%d max=%d sessions/worker=%d\n", res.Sizing.WarmWorkers, res.Sizing.MaxWorkers, res.Sizing.TargetSessionsPerWorker)
+	if res.ReusedKey {
+		fmt.Fprintf(out, "  Connect key           : kept existing active key (kid=%s); run `agbr keys create` or `setup --rotate-key` to mint a new one\n", res.KeyID)
+		return
+	}
+	fmt.Fprintf(out, "\nInitial connect key (shown once, store securely):\n  %s\n", res.ConnectKey)
+	fmt.Fprintf(out, "\nPaste this MCP config into your AI agent (zero local init required; replace <user@vps-host>):\n")
+	fmt.Fprintf(out, "\n%s\n", formatNPXMCPConfigSnippet(res.GatewayPort, res.ConnectKey))
+	fmt.Fprintf(out, "Security: paste raw keys only in user-level config (never commit to repo .mcp.json).\n")
+	fmt.Fprintf(out, "For other clients/HTTP/Windows snippets run: agbr mcp-config --client claude|cursor|antigravity|codex\n")
+}
+
+func formatNPXMCPConfigSnippet(gatewayPort int, rawKey string) string {
+	return fmt.Sprintf(`{
+  "mcpServers": {
+    "agbr_kit": {
+      "command": "npx",
+      "args": ["-y", "-q", "agbr_kit", "--ssh", "<user@vps-host>"%s],
+      "env": {
+        "AGBR_KEY": "%s",
+        "NPM_CONFIG_UPDATE_NOTIFIER": "false",
+        "NPM_CONFIG_LOGLEVEL": "error"
+      }
+    }
+  }
+}
+`, formatOptionalPortArg(gatewayPort), rawKey)
+}
+
+func formatOptionalPortArg(port int) string {
+	if port <= 0 || port == DefaultGatewayPort {
+		return ""
+	}
+	return fmt.Sprintf(`, "--port", "%d"`, port)
+}
+
+func (p prompter) askInt(spec intPrompt) int {
+	fmt.Fprintf(p.out, "%s [%d]: ", spec.Label, spec.Default)
+	line, err := p.in.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return spec.Default
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return spec.Default
+	}
+	n, convErr := strconv.Atoi(trimmed)
+	if convErr != nil || n < spec.Min || n > spec.Max {
+		fmt.Fprintf(p.out, "  invalid value %q; using default %d\n", trimmed, spec.Default)
+		return spec.Default
+	}
+	return n
+}
+
+func (p prompter) askString(label, def string) string {
+	fmt.Fprintf(p.out, "%s [%s]: ", label, def)
+	line, err := p.in.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return def
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return def
+	}
+	return trimmed
+}

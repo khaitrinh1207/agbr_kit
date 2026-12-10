@@ -1,0 +1,48 @@
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "go"
+
+  - package-ecosystem: "npm"
+    directory: "/server"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "node"
+    ignore:
+      # Playwright version must stay lockstepped with deploy/Dockerfile.browser
+      - dependency-name: "playwright-core"
+      - dependency-name: "@playwright/mcp"
+
+  - package-ecosystem: "npm"
+    directory: "/packages/mcp-launcher"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "npm"
+
+  - package-ecosystem: "docker"
+    directory: "/deploy"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "docker"
+    ignore:
+      # Keep Playwright base image lockstepped with server/package-lock.json
+      - dependency-name: "mcr.microsoft.com/playwright"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "ci"

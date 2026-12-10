@@ -1,0 +1,255 @@
+{
+  "version": 1,
+  "trustedHeaders": [
+    "X-AGBR-Client-Id",
+    "X-AGBR-Tunnel-Id",
+    "X-AGBR-Proxy-Url",
+    "X-AGBR-Has-Local-Ports",
+    "Mcp-Session-Id",
+    "X-AGBR-Downloads",
+    "X-AGBR-Filename",
+    "X-AGBR-Protocol-Version"
+  ],
+  "health": {
+    "ok": true,
+    "protocolVersion": 1,
+    "serverVersion": "1.0.0",
+    "playwrightVersion": "1.65.2",
+    "toolMode": "code",
+    "workers": {
+      "warm": 1,
+      "active": 1
+    },
+    "sessions": {
+      "active": 2,
+      "queued": 0
+    },
+    "memoryWorkingSetPct": 42.5,
+    "shmPct": 12.0,
+    "filesFreeMiB": 4096
+  },
+  "fileUploadResponse": {
+    "remotePath": "/run/agbr-files/sess-01/uploads/a1b2c3d4-invoice.pdf",
+    "handleId": "upload-a1b2c3d4",
+    "name": "a1b2c3d4-invoice.pdf",
+    "sizeBytes": 12345,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "downloadsHeader": [
+    {
+      "name": "report.csv",
+      "remotePath": "/run/agbr-files/sess-01/downloads/report.csv",
+      "sizeBytes": 512,
+      "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    }
+  ],
+  "mcpQueryModes": [
+    "code",
+    "classic"
+  ],
+  "vpnRulesRequest": {
+    "vpnDomains": [
+      "staging.internal.corp",
+      "*.internal.corp"
+    ],
+    "vpnCidrs": [
+      "10.20.0.0/16"
+    ],
+    "localPorts": [
+      3000,
+      5173
+    ],
+    "loopbackTls": true
+  },
+  "vpnRulesResponse": {
+    "ok": true
+  },
+  "loopbackCARequest": {
+    "certPem": "-----BEGIN CERTIFICATE-----\nMIIB_EXAMPLE_LOOPBACK_CA\n-----END CERTIFICATE-----\n"
+  },
+  "tunnelLocalPortsRequest": {
+    "hasLocalPorts": true
+  },
+  "modeBDialRequest": {
+    "host": "localhost",
+    "port": 8443,
+    "tls": true,
+    "serverName": "localhost",
+    "alpn": [
+      "h2",
+      "http/1.1"
+    ]
+  },
+  "modeBDialAckOk": {
+    "ok": true,
+    "tls": true,
+    "negotiatedAlpn": "http/1.1"
+  },
+  "modeBDialAckError": {
+    "ok": false,
+    "error": {
+      "layer": "routing",
+      "code": "vpn_domain_in_local_subnet",
+      "message": "Target staging.internal.corp resolved to 10.20.5.14 inside connected subnet 10.20.0.0/16",
+      "correlationId": "corr-01",
+      "remediation": "Run: agbr vpn add 10.20.0.0/16"
+    }
+  },
+  "liveSessionsResponse": {
+    "sessions": [
+      {
+        "id": "sess-01",
+        "sessionName": "checkout-payment",
+        "agentName": "antigravity",
+        "agentVersion": "1.0.0",
+        "toolMode": "code",
+        "status": "live",
+        "running": false,
+        "lastAction": {
+          "name": "goto",
+          "detail": "https://example.com/",
+          "at": "2026-12-08T10:02:00Z"
+        },
+        "createdAt": "2026-12-08T10:00:00Z",
+        "lastActiveAt": "2026-12-08T10:02:00Z",
+        "expiresAt": "2026-12-08T10:32:00Z",
+        "viewerPinned": true,
+        "viewerPinnedUntil": "2026-12-08T14:02:00Z",
+        "takeoverActive": false,
+        "hasContext": true,
+        "streamActive": true,
+        "hdActive": false,
+        "viewport": {
+          "width": 1280,
+          "height": 800
+        },
+        "pages": [
+          {
+            "index": 0,
+            "url": "https://example.com/",
+            "title": "Example Domain"
+          }
+        ],
+        "activePageIndex": 0
+      }
+    ],
+    "health": {
+      "ok": true,
+      "protocolVersion": 1,
+      "serverVersion": "1.0.0",
+      "playwrightVersion": "1.65.2",
+      "workers": {
+        "warm": 1,
+        "active": 1
+      },
+      "sessions": {
+        "active": 1,
+        "queued": 0
+      },
+      "memoryWorkingSetPct": 35.0,
+      "shmPct": 8.0,
+      "filesFreeMiB": 4096
+    }
+  },
+  "liveHeartbeatRequest": {
+    "sessionIds": [
+      "sess-01"
+    ]
+  },
+  "liveHeartbeatResponse": {
+    "ok": true,
+    "extended": [
+      "sess-01"
+    ],
+    "expired": []
+  },
+  "liveRenameRequest": {
+    "sessionName": "checkout-payment"
+  },
+  "liveRenameResponse": {
+    "ok": true,
+    "id": "sess-01",
+    "sessionName": "checkout-payment"
+  },
+  "takeoverRequest": {
+    "active": true,
+    "viewerId": "550e8400-e29b-41d4-a716-446655440000"
+  },
+  "takeoverResponse": {
+    "active": true,
+    "expiresAt": "2026-12-08T10:07:00Z"
+  },
+  "takeoverWaitResponse": {
+    "status": "released",
+    "takeoverId": 1,
+    "reason": "released",
+    "startedAt": "2026-12-08T10:02:00Z",
+    "releasedAt": "2026-12-08T10:02:12Z",
+    "durationMs": 12000,
+    "before": {
+      "url": "https://example.com/login",
+      "title": "Login",
+      "tabCount": 1,
+      "activeTabIndex": 0
+    },
+    "after": {
+      "url": "https://example.com/dashboard",
+      "title": "Dashboard",
+      "tabCount": 1,
+      "activeTabIndex": 0,
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "tabs": [
+        {
+          "index": 0,
+          "url": "https://example.com/dashboard",
+          "title": "Dashboard"
+        }
+      ]
+    },
+    "humanActions": {
+      "navigations": [
+        {
+          "from": "https://example.com/login",
+          "to": "https://example.com/dashboard",
+          "source": "page"
+        }
+      ],
+      "clicks": [
+        {
+          "x": 640,
+          "y": 420,
+          "tag": "button",
+          "role": "button",
+          "text": "Sign in"
+        }
+      ],
+      "inputs": [
+        {
+          "tag": "input",
+          "type": "password",
+          "field": "Password",
+          "redacted": true
+        }
+      ],
+      "keys": [
+        "Enter"
+      ],
+      "tabEvents": [],
+      "viewportChanged": null,
+      "downloads": [],
+      "totalEvents": 4,
+      "summary": "User filled 1 field (1 redacted), clicked \"Sign in\", pressed Enter, navigated to https://example.com/dashboard (12.0s)."
+    },
+    "note": "Human released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing."
+  },
+  "liveIdleClosedResponse": {
+    "sessions": [],
+    "idleClosed": true,
+    "reason": "idle_timeout",
+    "idleTimeoutSec": 300,
+    "message": "Live View closed after 5m with no active agent sessions. Call browser_live_view to open a new console."
+  }
+}

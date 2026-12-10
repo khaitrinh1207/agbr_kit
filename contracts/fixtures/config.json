@@ -1,0 +1,72 @@
+{
+  "keysFile": {
+    "version": 1,
+    "keys": [
+      {
+        "kid": "abcd2345",
+        "sha256Hex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "clientId": "client-abcd2345",
+        "label": "default",
+        "createdAt": "2026-12-08T10:00:00Z",
+        "revokedAt": null
+      }
+    ]
+  },
+  "profilesFile": {
+    "version": 1,
+    "defaultProfile": "prod",
+    "profiles": {
+      "prod": {
+        "transport": "ssh",
+        "sshTarget": "browser-vps",
+        "remotePort": 9300,
+        "connectKey": "agbr_v1_abcd2345_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "vpnDomains": [
+          "staging.internal.corp"
+        ],
+        "vpnCidrs": [
+          "10.20.0.0/16"
+        ],
+        "allowPorts": [
+          80,
+          443
+        ]
+      },
+      "local": {
+        "transport": "local",
+        "sshTarget": "",
+        "remotePort": 9300,
+        "connectKey": "agbr_v1_abcd2345_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "vpnDomains": [],
+        "vpnCidrs": [],
+        "allowPorts": [
+          80,
+          443
+        ],
+        "localPorts": [
+          3000,
+          8443
+        ],
+        "localCa": [
+          "~/.agbr/local-ca.pem"
+        ],
+        "localTlsSpki": [
+          "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        ],
+        "localTlsInsecurePorts": [
+          8444
+        ]
+      }
+    }
+  },
+  "projectConfig": {
+    "profile": "prod",
+    "vpnDomains": [
+      "staging.internal.corp",
+      "*.internal.corp"
+    ],
+    "vpnCidrs": [
+      "10.20.0.0/16"
+    ]
+  }
+}

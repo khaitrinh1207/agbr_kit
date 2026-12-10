@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/khaitrinh1207/agbr_kit/security/advisories/new
+    about: Privately report security issues without opening a public issue
+  - name: Questions & Showcase (GitHub Discussions)
+    url: https://github.com/khaitrinh1207/agbr_kit/discussions
+    about: Ask setup questions, share MCP client tips, or discuss ideas

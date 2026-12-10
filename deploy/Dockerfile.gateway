@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1.7
+FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG VERSION=1.0.0
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/agbr-gateway ./cmd/agbr-gateway
+COPY internal/auth ./internal/auth
+COPY internal/fileutil ./internal/fileutil
+COPY internal/gateway ./internal/gateway
+COPY internal/protocol ./internal/protocol
+COPY internal/proxy ./internal/proxy
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+    -o /out/agbr-gateway ./cmd/agbr-gateway
+
+RUN mkdir -p /rootfs/run/agbr-ipc && \
+    chown 1001:10000 /rootfs/run/agbr-ipc && \
+    chmod 2770 /rootfs/run/agbr-ipc
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+LABEL org.opencontainers.image.title="agbr_kit Gateway" \
+      org.opencontainers.image.description="Loopback-locked tunnel gateway and split-proxy for agbr_kit" \
+      org.opencontainers.image.url="https://github.com/khaitrinh1207/agbr_kit" \
+      org.opencontainers.image.source="https://github.com/khaitrinh1207/agbr_kit" \
+      org.opencontainers.image.authors="Khai Trinh <https://github.com/khaitrinh1207>" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+COPY --from=builder /rootfs/run /run
+COPY --from=builder /out/agbr-gateway /agbr-gateway
+COPY LICENSE NOTICE /usr/share/licenses/agbr_kit/
+
+USER 1001:10000
+EXPOSE 9300 3128
+
+ENTRYPOINT ["/agbr-gateway"]

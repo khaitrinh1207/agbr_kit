@@ -1,0 +1,144 @@
+---
+name: agbr-kit-mcp
+description: Use when automating or inspecting web pages through a connected agbr_kit MCP server (`browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, `browser_close_context`, or agbr_kit Classic Mode), isolating parallel subagents/swarms via `context`, handling `409 human_takeover_active` / automatic release handoff, or debugging remote page failures. Not for installing, deploying, configuring MCP JSON, VPN rules, or connect keys — use agbr-kit-setup.
+---
+
+# agbr_kit MCP — Remote Browser Control
+
+## Overview
+
+Control an already-connected agbr_kit remote Chromium browser with minimal round-trips, compact structured return values, jailed file transfers, automatic transient-drop recovery, and clean human takeover handoff.
+
+**REQUIRED FOR SETUP OR NETWORK CHANGES:** If startup fails, a connect key is revoked/invalid, or a target fails with `ssrf_ip_blocked` / `vpn_not_allowlisted`, use `agbr-kit-setup`.
+
+## Tool Surface (Code Mode vs Classic Mode)
+
+| Mode | Tools Exposed | Rule of Thumb |
+|---|---|---|
+| **Code Mode** (default) | `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, `browser_close_context` | **Prefer for almost all tasks**: compact schema, batch multi-step flows in 1 call, automatic Takeover release handoff with human action summary, plus `websockets()`, `saveResponseBody()`, `resetContext()`, `eval(fn)`, `RegExp` targets, and optional `context` isolation for parallel subagents/swarms. |
+| **Classic Mode** | Standard `@playwright/mcp` tools + `browser_file_upload` + `browser_wait_for_release` + `browser_live_view` + `browser_close_context` | Use only when an agent/workflow specifically prefers granular 1-action-per-turn Playwright MCP calls (`--mode classic` or `/mcp?mode=classic`). All browser tools accept optional `context`. |
+
+Note: `browser_live_view`, `browser_close_context`, and per-call `context` routing are provided by the stdio `yamux` bridge (`npx agbr_kit` / `agbr mcp`); they are not present over Direct Streamable HTTP `/mcp`.
+
+## Code Mode Workflow (`browser_execute`)
+
+1. **Batch steps into one script** (navigate, wait, fill, click, assert, extract) and `return` only the compact JSON needed. Helper `async function` / `function` declarations work directly alongside top-level statements, or pass an `async (browser) => { ... }` function expression.
+2. **Look up SDK signatures** via `browser_docs({ topic })` (`navigation`, `interaction`, `inspection`, `frames`, `network`, `tabs`, `files`, `storage`) or `browser_docs({ query })` instead of guessing method names.
+3. **Prefer structured locators, snapshot refs, and `RegExp` patterns** over brittle CSS chains:
+   - Selector string: `"#submit"`, `"text=Save"`
+   - Snapshot ARIA ref (pierces iframes automatically, e.g. `"f1e2"`): `{ ref: "e2" }`
+   - Semantic locators (accept `string | RegExp` in `name`, `label`, `placeholder`, `testId`, `text`): `{ role: "button", name: /continue/i }`, `{ label: /email/i }`, `{ placeholder }`, `{ testId }`, `{ text, exact? }`
+   - Explicit nested frames: `{ frame: "iframe#checkout", target: { role: "button", name: /pay/i } }`
+4. **Use built-in ergonomics directly**:
+   - `browser.eval(fn, arg?)` accepts plain/arrow functions directly (or expression strings) and runs inside the Chromium page renderer (native/bound functions and object shorthand methods are rejected with `TypeError`).
+   - `browser.waitForURL(pattern, { timeout?, waitUntil? })`: plain schemeless string matches as URL substring; strings with `*`, `{a,b}`, or a URL scheme use Playwright native matching; `RegExp` tests `href` (default `15000 ms`, `waitUntil: "domcontentloaded"`).
+   - `browser.scroll({ target, block?, inline? })` centers the target (`block: "center", inline: "nearest"` by default).
+   - Unscoped `browser.snapshot()`, `browser.text()`, and `browser.html()` resolve `.first()` automatically so multi-`<body>` pages never fail strict mode.
+   - `browser.resetContext({ timezoneId?, locale? })` recreates a fresh `BrowserContext` (clearing cookies/storage/tabs) with optional IANA `timezoneId` / BCP-47 `locale` (`null`/`""` resets to server default; omitting preserves current values) while keeping Live View connected and prior downloads intact.
+
+### Sandbox & Payload Limits
+
+| Boundary | Limit / Rule |
+|---|---|
+| Guest runtime | Isolated QuickJS-NG WASM — **no Node APIs, no `fs`, no `fetch`**. Use `browser.*` SDK. `browser.eval(fn, arg?)` runs inside the Chromium page renderer, never Node. |
+| Compute caps | `32 MiB` heap, `2 s` guest CPU budget, `200` SDK ops/call, `60 s` default timeout (`timeoutMs` clamped to `RUN_CODE_TIMEOUT_MS`). `sleep(ms)` clamps `<= 10000 ms` and returns `{ ok, actualMs, clamped?, warning? }` — prefer `waitFor` / `waitForURL` / `waitForResponse`. |
+| Response caps | Default `32 KiB` (`maxBytes` up to `256 KiB`; oversized responses return `truncated: true`, `originalBytes`, `maxBytes`, `resultPreview`). Max `3` attached screenshots per call (`screenshot({ attach: true })`). |
+| Tabs & buffers | Bounded by `MAX_PAGES_PER_SESSION` (default `8`); close unused tabs with `browser.closeTab(i)` or `browser.closeTab(tabObj)` (accepts `{ index }` from `newTab()`). Console (`200`), network (`200`), and WebSocket (`50` conns / `100` frames) buffers are per-tab (`tab: "current" | "all" | index`, annotated with `tabIndex`); closing a tab discards its buffers. |
+
+## Parallel Subagents & Swarms (`context` Isolation)
+
+When multiple in-process subagents or `/swarm` workers share a single parent stdio MCP server (e.g. Antigravity `invoke_subagent` / `/swarm`, Claude Code `Agent`):
+
+1. **Assign each worker a unique `context` ID** (`1-64` chars matching `[a-zA-Z0-9][a-zA-Z0-9._:-]*`, e.g. `context: "qa-admin"`, `context: "swarm-1"`), and pass it on every `browser_execute`, `browser_file_upload`, `browser_live_view`, or Classic Mode browser tool call. Omit `context` to use the parent's default browser session.
+2. **True parallelism & full isolation over 1 tunnel:** Each distinct `context` lazily gets its own remote `Mcp-Session-Id` (`BrowserContext`, cookies, `localStorage`, tabs, `/run/agbr-files` upload/download staging, Takeover lock, and Live View tile labeled with `context` by default) and its own parallel FIFO queue — worker A never blocks or overwrites worker B, with zero extra SSH tunnels or `npx` processes.
+3. **Close named contexts when finished:** Call `browser_close_context({ context: "qa-admin" })` as the final step of a finished subagent/worker to immediately release remote Chromium RAM and stay within the per-bridge limit (`16` active named contexts). Separate OS processes (such as Orca workers) already have separate bridges and do not need `context`.
+
+## File Uploads, Downloads & Response Capture
+
+- **Direct upload**: `browser_file_upload({ paths: ["fixtures/invoice.pdf"], target: "#file-input" })` (omit `target` to satisfy an open file chooser; pass `paths: []` to clear a pending chooser).
+- **Two-step Code Mode upload**:
+  1. Call `browser_file_upload({ paths: ["fixtures/invoice.pdf"], stageOnly: true })` → receives opaque `uploadHandles`.
+  2. Inside `browser_execute`, call `await browser.setInputFiles("#file-input", uploadHandles)`.
+- **Upload jail**: Paths must reside inside `--upload-dir` (default `cwd`; `$HOME`, `/`, and drive roots disable uploads). Regular files only; symlinks and secret patterns (`.env*`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.git`, `.npmrc`, `.netrc`, `.agbr`, `*credentials*`) return structured `isError: true` tool errors.
+- **Browser downloads & API response downloads (`saveResponseBody`)**:
+  - Use `await browser.waitForDownload({ timeout: 10000 })` for browser download triggers, or `await browser.saveResponseBody(urlPattern, { filename?, method?, status?, timeout? })` to capture API/fetch/blob responses directly (skips `OPTIONS` CORS preflights unless `method: "OPTIONS"`; enforces `50 MiB` cap; infers filename from `opts.filename`, RFC 5987 `Content-Disposition`, or URL + MIME).
+  - **Guest-vs-bridge boundary for `localPath`**: Return the download object whole from `browser_execute` (e.g. `return dl;` or `return await browser.downloads();`). The stdio bridge automatically downloads files into `--download-dir` (default: OS user cache dir `agbr/downloads`), rewrites `remotePath`, and adds `localPath` on the tool output (including across later turns). `dl.localPath` is **not** present inside QuickJS guest code or over Direct Streamable HTTP `/mcp`.
+
+## Advanced E2E Recipes
+
+```js
+// 1. Login + SPA navigation + API & WebSocket verification in ONE call
+async function waitForAuthAndSocket(email, pass) {
+  await browser.goto("https://app.example.com/login");
+  await browser.fill({ label: /email/i }, email);
+  await browser.fill({ label: /password/i }, pass);
+  const [api] = await Promise.all([
+    browser.waitForResponse(/\/api\/auth\/session/, { method: "POST", status: 200 }),
+    browser.click({ role: "button", name: /sign in/i }),
+  ]);
+  await browser.waitForURL("/dashboard");
+  const ws = await browser.websockets({ urlIncludes: "/realtime", frameLimit: 10 });
+  return { url: await browser.url(), apiStatus: api.status, wsCount: ws.length, ws };
+}
+return await waitForAuthAndSocket("demo@example.com", "demo-pass");
+```
+
+```js
+// 2. Capture a fetch/blob report export via saveResponseBody (return `dl` whole so bridge adds localPath)
+const [dl] = await Promise.all([
+  browser.saveResponseBody(/\/api\/reports\/export/, { method: "POST", status: 200 }),
+  browser.click({ role: "button", name: /export csv/i }),
+]);
+return dl;
+```
+
+```js
+// 3. Reset context for a clean locale/timezone persona (Live View stays connected)
+await browser.resetContext({ timezoneId: "Asia/Ho_Chi_Minh", locale: "vi-VN" });
+const intl = await browser.eval(() => ({
+  tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  lang: navigator.language,
+}));
+return intl;
+```
+
+## Live View & Human Takeover Protocol
+
+- **Default — Send a Live View link when starting browser work:**
+  - On the first browser turn of a session (once per session, before or alongside the first `browser_execute`), call `browser_live_view({ open: false, session_name: "<short-task-label>" })` (passing `context: "<worker-id>"` as well when running as a subagent/swarm worker) and share the returned link directly with the user in chat so they can monitor live progress or click **Take Control** inside the screen frame anytime.
+- **Automatic cross-session reuse & fixed port (zero duplicate host/port load):** `browser_live_view` defaults to fixed loopback port `127.0.0.1:9333` (`AGBR_UI_PORT` / `--ui-port`, automatic fallback to an ephemeral port if occupied) and automatically discovers and reuses any already-running local Live View console for the same agbr_kit server target (including a console started by another concurrent MCP session or `agbr ui`). Other sessions mint a fresh `#session=<id>` link on the **same local port & tunnel** instead of spawning a new HTTP server or SSH tunnel. Do **not** start extra `agbr ui` processes manually when running over MCP.
+- **Interactive Takeover handoff (`open: true`):** Pass `open: true` only when the user explicitly asks to pop open the browser window or when immediate human input is required:
+  - CAPTCHA, 2FA/MFA, or private credentials the agent must not read or type
+  - Native Vietnamese / CJK IME text input
+  - Visual inspection or manual troubleshooting
+- **Non-blocking & cold-start safe**: `browser_live_view` and `browser_docs` dispatch out-of-band over stdio MCP without waiting on an in-flight `browser_execute`, and always include `#session=<id>` so Live View focuses the calling session immediately.
+- **Naming sessions for multi-agent Live View**: Pass `session_name` in `browser_live_view` or `browser_execute({ code, session_name })`, call `await browser.setSessionName("checkout-payment")` (metadata-only — never eagerly launches Chromium), or configure `--session-name` / `AGBR_SESSION_NAME` / `.agbr.json`.
+- **Single-use link hygiene**: Links expire in **5 minutes** by default (`AGBR_UI_NONCE_TTL_SEC`); call `browser_live_view({ open: false })` again to mint a fresh nonce if expired. Sending the URL in the interactive chat response to the user is expected, but **never commit, log to files, or paste `?nonce=...` URLs into git repos, issue trackers, or persistent transcripts**. While visible in Live View, sessions are held against idle TTL (up to `VIEWER_PIN_MAX_MS`, default `4h`).
+
+**Hard Rule on `409 human_takeover_active` (Automatic Resume on Release):**
+- When the user clicks **Take Control** inside a screen frame, active scripts abort immediately with `human_takeover_active` — **never retry `browser_execute` or Playwright tools in a loop**. (`browser_docs` and `browser_wait_for_release` remain available.)
+- **Immediately call `browser_wait_for_release({ timeoutMs: 45000 })`** (passing `context` as well if running as a named subagent/swarm worker). It blocks silently with progress heartbeats and resolves **within milliseconds** when the user clicks the lit Take Control toggle button again to release control, returning `{ status: "released", before, after, humanActions }` (clicks, non-secret inputs with passwords/OTPs strictly redacted, navigations, tab changes, viewport changes, and human-triggered downloads).
+- If `status === "still_active"`, call `browser_wait_for_release` again to keep waiting without spamming the user; once `status === "released"`, review `humanActions`, call `browser.snapshot()` if fresh element refs are needed, and **continue automatically** without waiting for a manual chat prompt.
+- For proactive handoffs (CAPTCHA, 2FA/MFA, login), call `browser_live_view({ open: true })` and then `browser_wait_for_release({ waitForAcquire: true, timeoutMs: 45000 })` to wait for the user to take and release control. If the user took control and released *between* agent turns, the next `browser_execute` response also automatically attaches `humanTakeover` once.
+
+## Debugging & Error Recovery
+
+Use `browser.console({ level: "error", tab: "current" })`, `browser.network({ failedOnly: true, tab: "current" })`, `browser.websockets({ tab: "current" })`, `browser.screenshot({ attach: true })`, and scoped `browser.snapshot({ selector, maxChars })` to diagnose failing pages. Pass `tab: "all"` or a numeric `tab` index to inspect background tabs.
+
+| Error Code | Action |
+|---|---|
+| `human_takeover_active` | Stop mutating tool calls immediately and call `browser_wait_for_release({ timeoutMs: 45000 })` (pass `context` if named); when `status: "released"` returns with `humanActions`, review what the user did and resume automatically. |
+| `tunnel_closed` (after auto-reconnect) | Stdio bridge auto-reconnects transient drops (`1s -> 2s -> 4s -> 8s`, max 4 attempts) and re-applies `session_name`. Idempotent calls and cold first calls retry transparently; if a drop occurred mid-flight or after browser state existed, a **fresh browser session** is ready — re-navigate, re-stage uploads if needed, and retry. If backoff exhausted, verify tunnel via `agbr-kit-setup`. |
+| `run_code_timeout` / `response_too_large` | Split the flow, narrow `snapshot({ selector, maxChars })`, and return smaller fields (check `maxBytes` on truncated output). |
+| `max_pages_exceeded` | Call `browser.tabs()` and close unused tabs via `browser.closeTab(index)`. |
+| `upload_disabled_unsafe_root` / `upload_outside_root` / `upload_secret_denied` / `upload_symlink_escape` | Use a non-secret regular file inside `--upload-dir`, or reconfigure `--upload-dir` via `agbr-kit-setup`. |
+| `ssrf_ip_blocked` / `direct_port_denied` / `vpn_not_allowlisted` / `vpn_port_denied` | Blocked by fail-closed proxy; allowlist `--local-ports` or Mode B VPN rules via `agbr-kit-setup`. |
+| `key_revoked` / `key_invalid` / `ssh_auth_denied` / `ssh_passphrase_locked` / `memory_limit_reached` | Permanent auth/SSH errors fail fast (no retry); switch to `agbr-kit-setup` (`doctor`, key rotation, or server `status`). |
+
+## Common Mistakes
+
+- Calling `fetch()` or `require("fs")` inside `browser_execute` (use `browser.eval()` for in-page fetch, `browser.saveResponseBody()` to capture response bodies, and `browser_file_upload` for local files).
+- Reading `dl.localPath` inside QuickJS guest code instead of returning `dl` whole so the stdio bridge populates `localPath` on tool output.
+- Passing local filesystem paths straight into `browser.setInputFiles()` without staging first via `browser_file_upload({ stageOnly: true })`.
+- Polling `browser_execute` after receiving `409 human_takeover_active`, or pasting `?nonce=` Live View links into persistent logs.
+- Returning full `browser.html()` instead of a scoped `browser.snapshot()` or specific text/attributes.

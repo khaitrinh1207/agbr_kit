@@ -1,0 +1,1678 @@
+// Copyright 2026 Khai Trinh
+// SPDX-License-Identifier: Apache-2.0
+
+import { ERROR_CODES } from "./errors.mjs";
+import {
+  CODEC_JPEG,
+  CODEC_WEBP,
+  FRAME_HEADER_BYTES,
+  MSG_TYPE_ACK,
+  MSG_TYPE_FRAME,
+  SOCKET_HIGH_WATER_BYTES,
+  STREAM_MAGIC,
+  WS_CLOSE,
+  acceptWebSocket,
+  clampInt,
+  encodeBinaryScreencastWsFrame,
+  encodeWsFrame,
+  exactBase64ByteLength,
+} from "./ws.mjs";
+
+export {
+  CODEC_JPEG,
+  CODEC_WEBP,
+  FRAME_HEADER_BYTES,
+  MSG_TYPE_ACK,
+  MSG_TYPE_FRAME,
+  STREAM_MAGIC,
+  acceptWebSocket,
+  encodeBinaryScreencastWsFrame,
+  encodeWsFrame,
+};
+
+export const ALLOWED_CDP_METHODS = new Set([
+  "Input.dispatchMouseEvent",
+  "Input.dispatchKeyEvent",
+  "Input.insertText",
+  "Page.navigate",
+  "Page.reload",
+  "Page.getNavigationHistory",
+  "Page.navigateToHistoryEntry",
+]);
+
+const READ_ONLY_CDP_METHODS = new Set(["Page.getNavigationHistory"]);
+
+const RTT_WINDOW_MS = 30_000;
+const ADAPTATION_HYSTERESIS_MS = 3_000;
+const INPUT_ACTIVITY_THROTTLE_MS = 1_000;
+const TELEMETRY_INTERVAL_MS = 1_500;
+const DOM_STORAGE_TIMEOUT_MS = 2_000;
+const MAX_RESPONSE_BODY_BYTES = 128 * 1024;
+const MAX_NET_CACHE = 200;
+
+const SENSITIVE_KEY_RE = /(?:token|secret|auth|jwt|session|sid|key|pass|cred|csrf|xsrf)/i;
+const SENSITIVE_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)$/i;
+
+function normalizeFormat(raw, fallback = "jpeg") {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "webp" || s === "jpeg") return s;
+  return fallback;
+}
+
+function sniffBase64Codec(encodedFrame, fallbackFormat = "jpeg") {
+  if (typeof encodedFrame === "string") {
+    if (encodedFrame.startsWith("UklGR")) return CODEC_WEBP;
+    if (encodedFrame.startsWith("/9j/")) return CODEC_JPEG;
+  }
+  return fallbackFormat === "webp" ? CODEC_WEBP : CODEC_JPEG;
+}
+
+function maskSensitiveHeaders(headers) {
+  if (!headers || typeof headers !== "object") return {};
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(headers)) {
+    if (count >= 40) break;
+    count += 1;
+    const key = String(k).slice(0, 80);
+    if (SENSITIVE_HEADER_RE.test(key) || SENSITIVE_KEY_RE.test(key)) {
+      out[key] = "•••••••• (masked)";
+    } else {
+      out[key] = String(v ?? "").slice(0, 256);
+    }
+  }
+  return out;
+}
+
+function isSensitiveStorageKey(key) {
+  return SENSITIVE_KEY_RE.test(String(key || ""));
+}
+
+function withTimeout(promise, ms, fallback = null) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function parseHttpOrigin(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return u.origin;
+    }
+  } catch {
+    /* ignore non-URL */
+  }
+  return "";
+}
+
+/**
+ * Attaches an on-demand binary screencast stream directly to a Playwright BrowserContext
+ * via context.newCDPSession(page) without any fake WebSocket shim or open TCP CDP port.
+ */
+export function attachSessionStream({
+  clientWs,
+  context,
+  viewerId,
+  initialPageIndex = 0,
+  isTakeoverHeld = () => true,
+  onTakeoverControl = null,
+  onInputActivity = null,
+  onDispose = null,
+  getTakeoverJournal = null,
+  initialFrameFallbackMs = 150,
+}) {
+  let disposed = false;
+  let suspended = false;
+  let attachGeneration = 0;
+  let screencastGen = 0;
+  let domStorageUsers = 0;
+  let domStorageEnablePromise = null;
+  let cdpSession = null;
+  let activePage = null;
+  let activePageIndex = 0;
+  let cdpListeners = [];
+  let pageCloseListener = null;
+
+  let started = false;
+  let screencastActive = false;
+  let supportsExtendedScreencast = true;
+  let cfg = {
+    requestedQuality: 68,
+    activeQuality: 68,
+    requestedMaxWidth: 1280,
+    requestedMaxHeight: 800,
+    activeMaxWidth: 1280,
+    activeMaxHeight: 800,
+    targetFps: 20,
+    maxFrameBytes: 140 * 1024,
+    format: "jpeg",
+    hd: false,
+    binary: true,
+    enableLogs: false,
+    enableNetwork: false,
+  };
+  let domainsEnabled = { page: false, runtime: false, log: false, network: false };
+  const inflightRequests = new Map();
+
+  let sentSeq = 0;
+  let ackedSeq = 0;
+  let pageFramesSent = 0;
+  let lastSentAt = 0;
+  let lastPacedAt = 0;
+  let inputWakePending = false;
+  let lastWheelAt = 0;
+  let lastInputActivityAt = 0;
+
+  let ewmaRttMs = 60;
+  let minRttMs = 0;
+  let rttSamples = [];
+  const sentAtBySeq = new Map();
+  let recentSentTimes = [];
+  let lastFrameBytes = 0;
+
+  let lastSentEncoded = "";
+  let latestFrame = null;
+  let pendingChromiumAckId = null;
+  let paceTimer = null;
+  let windowGuardTimer = null;
+  let initialFrameTimer = null;
+  let telemetryTimer = null;
+  let initialScreenshotPending = false;
+  let consecutiveSmallFrames = 0;
+  let lastQualityAdjustAt = 0;
+
+  function openPages() {
+    if (!context || typeof context.pages !== "function") return [];
+    return context.pages().filter((p) => typeof p.isClosed !== "function" || !p.isClosed());
+  }
+
+  function describePages() {
+    return openPages().map((page, idx) => ({
+      index: idx,
+      url: typeof page.url === "function" ? page.url() : "",
+      title: "",
+    }));
+  }
+
+  function isGridTier() {
+    return cfg.targetFps <= 6 || cfg.requestedMaxWidth <= 640;
+  }
+
+  function minIntervalMs() {
+    return Math.max(33, Math.round(1000 / cfg.targetFps));
+  }
+
+  function maxInFlightWindow() {
+    if (isGridTier()) return 1;
+    const estRtt = minRttMs > 0 ? Math.min(ewmaRttMs, minRttMs * 1.5 + 30) : ewmaRttMs;
+    const bdp = Math.ceil((estRtt / 1000) * cfg.targetFps) + 1;
+    return clampInt(bdp, { min: 2, max: 3, fallback: 2 });
+  }
+
+  function isBackpressured() {
+    if (clientWs.closed) return true;
+    if (clientWs.bufferedAmount >= SOCKET_HIGH_WATER_BYTES) return true;
+    if (sentSeq - ackedSeq >= maxInFlightWindow()) return true;
+    return false;
+  }
+
+  function notifyInputActivityThrottled() {
+    if (!onInputActivity) return;
+    const now = Date.now();
+    if (lastInputActivityAt === 0 || now - lastInputActivityAt >= INPUT_ACTIVITY_THROTTLE_MS) {
+      lastInputActivityAt = now;
+      onInputActivity();
+    }
+  }
+
+  function sendCdp(method, params = {}, clientReplyId = null) {
+    if (disposed || !cdpSession) return Promise.resolve(null);
+    return cdpSession
+      .send(method, params)
+      .then((result) => {
+        if (!disposed && clientReplyId !== null && clientReplyId !== undefined) {
+          clientWs.sendJson({
+            type: "cdpResult",
+            id: clientReplyId,
+            result: result ?? null,
+            error: null,
+          });
+        }
+        return result;
+      })
+      .catch((err) => {
+        if (!disposed && clientReplyId !== null && clientReplyId !== undefined) {
+          clientWs.sendJson({
+            type: "cdpResult",
+            id: clientReplyId,
+            result: null,
+            error: { message: err instanceof Error ? err.message : String(err) },
+          });
+        }
+        return null;
+      });
+  }
+
+  // 1-LATEST-ACK pacing: send at most ONE screencastFrameAck for the most recent held frame.
+  function flushPendingChromiumAck() {
+    if (pendingChromiumAckId === null) return;
+    const sid = pendingChromiumAckId;
+    pendingChromiumAckId = null;
+    void sendCdp("Page.screencastFrameAck", { sessionId: sid });
+  }
+
+  function clearTimers() {
+    if (paceTimer) {
+      clearTimeout(paceTimer);
+      paceTimer = null;
+    }
+    if (windowGuardTimer) {
+      clearTimeout(windowGuardTimer);
+      windowGuardTimer = null;
+    }
+    if (initialFrameTimer) {
+      clearTimeout(initialFrameTimer);
+      initialFrameTimer = null;
+    }
+  }
+
+  function stopTelemetryTimer() {
+    if (telemetryTimer) {
+      clearInterval(telemetryTimer);
+      telemetryTimer = null;
+    }
+  }
+
+  function computeServerFps(now = Date.now()) {
+    const cutoff = now - 2000;
+    while (recentSentTimes.length > 0 && recentSentTimes[0] < cutoff) {
+      recentSentTimes.shift();
+    }
+    if (recentSentTimes.length < 2) return recentSentTimes.length;
+    const spanSec = Math.max(0.5, (now - recentSentTimes[0]) / 1000);
+    return Math.round(recentSentTimes.length / spanSec);
+  }
+
+  function getTelemetry() {
+    const now = Date.now();
+    return {
+      rttMs: Math.round(ewmaRttMs),
+      minRttMs: Math.round(minRttMs),
+      fps: computeServerFps(now),
+      lastFrameBytes,
+      inFlight: Math.max(0, sentSeq - ackedSeq),
+      windowSize: maxInFlightWindow(),
+      quality: cfg.activeQuality,
+      maxWidth: cfg.activeMaxWidth,
+      maxHeight: cfg.activeMaxHeight,
+      targetFps: cfg.targetFps,
+      format: cfg.format,
+      hd: cfg.hd,
+    };
+  }
+
+  function ensureTelemetryTimer() {
+    if (telemetryTimer || disposed) return;
+    telemetryTimer = setInterval(() => {
+      if (disposed || clientWs.closed || !started) return;
+      clientWs.sendJson({ type: "telemetry", ...getTelemetry() });
+    }, TELEMETRY_INTERVAL_MS);
+    telemetryTimer.unref?.();
+  }
+
+  function armInitialFrameFallback() {
+    if (initialFrameTimer) {
+      clearTimeout(initialFrameTimer);
+      initialFrameTimer = null;
+    }
+    if (disposed || !started || pageFramesSent > 0) return;
+    const myGen = attachGeneration;
+    const myScGen = screencastGen;
+    initialFrameTimer = setTimeout(() => {
+      initialFrameTimer = null;
+      if (
+        disposed ||
+        !started ||
+        !cdpSession ||
+        clientWs.closed ||
+        pageFramesSent > 0 ||
+        initialScreenshotPending ||
+        myGen !== attachGeneration ||
+        myScGen !== screencastGen
+      ) {
+        return;
+      }
+      initialScreenshotPending = true;
+      void captureFallbackFrame(myGen, myScGen);
+    }, initialFrameFallbackMs);
+    initialFrameTimer.unref?.();
+  }
+
+  async function captureFallbackFrame(myGen, myScGen) {
+    try {
+      const session = cdpSession;
+      if (!session || disposed || myGen !== attachGeneration || myScGen !== screencastGen) return;
+
+      let layout = null;
+      try {
+        layout = await session.send("Page.getLayoutMetrics", {});
+      } catch {
+        layout = null;
+      }
+      if (disposed || !started || myGen !== attachGeneration || myScGen !== screencastGen || pageFramesSent > 0) return;
+
+      const vv = layout?.cssVisualViewport || layout?.visualViewport || layout?.cssLayoutViewport || null;
+      const vpW = clampInt(vv?.clientWidth, { min: 160, max: 3840, fallback: 0 });
+      const vpH = clampInt(vv?.clientHeight, { min: 100, max: 2160, fallback: 0 });
+      const shotParams = {
+        format: cfg.format,
+        quality: cfg.activeQuality,
+      };
+      let meta = null;
+      if (vpW > 0 && vpH > 0) {
+        const pageX = Number.isFinite(Number(vv?.pageX)) ? Math.max(0, Number(vv.pageX)) : 0;
+        const pageY = Number.isFinite(Number(vv?.pageY)) ? Math.max(0, Number(vv.pageY)) : 0;
+        const scale = Math.min(1, cfg.activeMaxWidth / vpW, cfg.activeMaxHeight / vpH);
+        shotParams.clip = {
+          x: pageX,
+          y: pageY,
+          width: vpW,
+          height: vpH,
+          scale: Math.max(0.1, scale),
+        };
+        meta = {
+          deviceWidth: vpW,
+          deviceHeight: vpH,
+          offsetTop: 0,
+          pageScaleFactor: Number(vv?.scale) || 1,
+        };
+      }
+
+      const res = await sendCdp("Page.captureScreenshot", shotParams);
+      if (
+        !disposed &&
+        started &&
+        myGen === attachGeneration &&
+        myScGen === screencastGen &&
+        pageFramesSent === 0 &&
+        res &&
+        typeof res.data === "string" &&
+        res.data.length > 0
+      ) {
+        latestFrame = { encodedFrame: res.data, meta };
+        tryFlushFrame();
+      }
+    } finally {
+      if (myScGen === screencastGen) {
+        initialScreenshotPending = false;
+      }
+    }
+  }
+
+  function armWindowGuard() {
+    if (windowGuardTimer || disposed) return;
+    windowGuardTimer = setTimeout(() => {
+      windowGuardTimer = null;
+      if (disposed || clientWs.closed) return;
+      if (sentSeq - ackedSeq >= maxInFlightWindow()) {
+        ackedSeq = Math.max(ackedSeq, sentSeq - maxInFlightWindow() + 1);
+      }
+      tryFlushFrame();
+    }, 550);
+    windowGuardTimer.unref?.();
+  }
+
+  function applyScreencastParams(nextCfg) {
+    screencastGen += 1;
+    latestFrame = null;
+    lastSentEncoded = "";
+    initialScreenshotPending = false;
+    const session = cdpSession;
+    if (!session) return;
+    if (screencastActive) {
+      flushPendingChromiumAck();
+      void sendCdp("Page.stopScreencast");
+    }
+    screencastActive = true;
+
+    const baseParams = {
+      format: nextCfg.format,
+      quality: nextCfg.activeQuality,
+      maxWidth: nextCfg.activeMaxWidth,
+      maxHeight: nextCfg.activeMaxHeight,
+      everyNthFrame: 1,
+    };
+    const startParams = supportsExtendedScreencast
+      ? { ...baseParams, maxFramesInFlight: 1, sendLastFrame: true }
+      : baseParams;
+
+    void session.send("Page.startScreencast", startParams).catch(() => {
+      if (disposed || cdpSession !== session || !supportsExtendedScreencast) return;
+      supportsExtendedScreencast = false;
+      void sendCdp("Page.startScreencast", baseParams);
+    });
+    armInitialFrameFallback();
+  }
+
+  function enableRequiredDomains() {
+    if (!cdpSession) return;
+    if (!domainsEnabled.page) {
+      domainsEnabled.page = true;
+      void sendCdp("Page.enable");
+    }
+
+    // Strictly gate Runtime & Log behind cfg.enableLogs (0% CDP overhead while Inspector is closed).
+    if (cfg.enableLogs && !domainsEnabled.runtime) {
+      domainsEnabled.runtime = true;
+      void sendCdp("Runtime.enable");
+    } else if (!cfg.enableLogs && domainsEnabled.runtime) {
+      domainsEnabled.runtime = false;
+      void sendCdp("Runtime.disable");
+    }
+
+    if (cfg.enableLogs && !domainsEnabled.log) {
+      domainsEnabled.log = true;
+      void sendCdp("Log.enable");
+    } else if (!cfg.enableLogs && domainsEnabled.log) {
+      domainsEnabled.log = false;
+      void sendCdp("Log.disable");
+    }
+
+    // Strictly gate Network behind cfg.enableNetwork with bounded CDP buffers.
+    if (cfg.enableNetwork && !domainsEnabled.network) {
+      domainsEnabled.network = true;
+      void sendCdp("Network.enable", {
+        maxTotalBufferSize: 8 * 1024 * 1024,
+        maxResourceBufferSize: 256 * 1024,
+        maxPostDataSize: 32 * 1024,
+      });
+    } else if (!cfg.enableNetwork && domainsEnabled.network) {
+      domainsEnabled.network = false;
+      inflightRequests.clear();
+      void sendCdp("Network.disable");
+    }
+  }
+
+  function maybeAdjustQuality(rawBytes) {
+    const now = Date.now();
+    if (cfg.maxFrameBytes > 0 && rawBytes > cfg.maxFrameBytes) {
+      consecutiveSmallFrames = 0;
+      if (now - lastQualityAdjustAt >= ADAPTATION_HYSTERESIS_MS) {
+        const ratio = rawBytes / cfg.maxFrameBytes;
+        let changed = false;
+        const minQ = cfg.hd ? 55 : 22;
+        if (cfg.activeQuality > minQ) {
+          const drop = Math.max(10, Math.min(30, Math.round(20 * Math.log2(ratio + 0.5) + 6)));
+          const nextQ = Math.max(minQ, cfg.activeQuality - drop);
+          if (nextQ !== cfg.activeQuality) {
+            cfg.activeQuality = nextQ;
+            changed = true;
+          }
+        }
+        if ((ratio > 1.55 || cfg.activeQuality <= minQ) && cfg.activeMaxWidth > 240) {
+          const scale = Math.max(0.6, Math.min(0.85, Math.sqrt(0.75 / ratio)));
+          const nextW = Math.max(240, Math.round(cfg.activeMaxWidth * scale));
+          const nextH = Math.max(150, Math.round(cfg.activeMaxHeight * scale));
+          if (nextW !== cfg.activeMaxWidth || nextH !== cfg.activeMaxHeight) {
+            cfg.activeMaxWidth = nextW;
+            cfg.activeMaxHeight = nextH;
+            changed = true;
+          }
+        }
+        if (changed) {
+          lastQualityAdjustAt = now;
+          applyScreencastParams(cfg);
+        }
+      }
+      return true;
+    }
+
+    const queuingDelayMs = minRttMs > 0 ? ewmaRttMs - minRttMs : 0;
+    const minQueueQuality = cfg.hd ? 65 : 38;
+    if (queuingDelayMs > 220 && rawBytes > 36_000 && cfg.activeQuality > minQueueQuality) {
+      consecutiveSmallFrames = 0;
+      if (now - lastQualityAdjustAt >= ADAPTATION_HYSTERESIS_MS) {
+        cfg.activeQuality = Math.max(minQueueQuality, cfg.activeQuality - 10);
+        lastQualityAdjustAt = now;
+        applyScreencastParams(cfg);
+      }
+      return false;
+    }
+
+    const sizeHeadroom = cfg.maxFrameBytes <= 0 || rawBytes <= cfg.maxFrameBytes * 0.6;
+    if (
+      sizeHeadroom &&
+      queuingDelayMs < 100 &&
+      (cfg.activeQuality < cfg.requestedQuality || cfg.activeMaxWidth < cfg.requestedMaxWidth)
+    ) {
+      consecutiveSmallFrames += 1;
+      if (consecutiveSmallFrames >= 20 && now - lastQualityAdjustAt >= ADAPTATION_HYSTERESIS_MS) {
+        consecutiveSmallFrames = 0;
+        if (cfg.activeMaxWidth < cfg.requestedMaxWidth) {
+          cfg.activeMaxWidth = Math.min(cfg.requestedMaxWidth, Math.round(cfg.activeMaxWidth * 1.15));
+          cfg.activeMaxHeight = Math.min(cfg.requestedMaxHeight, Math.round(cfg.activeMaxHeight * 1.15));
+        } else {
+          cfg.activeQuality = Math.min(cfg.requestedQuality, cfg.activeQuality + 6);
+        }
+        lastQualityAdjustAt = now;
+        applyScreencastParams(cfg);
+      }
+    } else {
+      consecutiveSmallFrames = 0;
+    }
+    return false;
+  }
+
+  function schedulePaceCheck(delayMs) {
+    if (paceTimer || disposed) return;
+    paceTimer = setTimeout(() => {
+      paceTimer = null;
+      tryFlushFrame();
+    }, Math.max(1, delayMs));
+    paceTimer.unref?.();
+  }
+
+  function tryFlushFrame() {
+    if (disposed || clientWs.closed) return;
+    const now = Date.now();
+    const baseInterval = minIntervalMs();
+    const effectiveInterval = inputWakePending ? Math.max(25, Math.round(baseInterval * 0.5)) : baseInterval;
+    const elapsed = now - lastPacedAt;
+
+    if (!latestFrame) {
+      if (pendingChromiumAckId !== null && !isBackpressured()) {
+        if (isGridTier() && pageFramesSent > 0 && elapsed < effectiveInterval) {
+          schedulePaceCheck(effectiveInterval - elapsed);
+        } else {
+          flushPendingChromiumAck();
+        }
+      }
+      return;
+    }
+    if (isBackpressured()) {
+      armWindowGuard();
+      return;
+    }
+
+    if (elapsed < effectiveInterval) {
+      schedulePaceCheck(effectiveInterval - elapsed);
+      return;
+    }
+
+    const frame = latestFrame;
+    latestFrame = null;
+    if (paceTimer) {
+      clearTimeout(paceTimer);
+      paceTimer = null;
+    }
+
+    // Length-first dedup fast path: O(1) length check avoids hashing or full scans on changing frames.
+    if (
+      frame.encodedFrame.length === lastSentEncoded.length &&
+      frame.encodedFrame === lastSentEncoded &&
+      now - lastSentAt < 2000
+    ) {
+      if (isGridTier()) {
+        lastPacedAt = now;
+        if (pendingChromiumAckId !== null && !isBackpressured()) {
+          schedulePaceCheck(baseInterval);
+        }
+      } else if (!isBackpressured()) {
+        flushPendingChromiumAck();
+      }
+      return;
+    }
+
+    const rawBytes = exactBase64ByteLength(frame.encodedFrame);
+    // Drop only truly pathological frames once at least one frame has painted; normal slightly-oversized
+    // frames still render immediately while maybeAdjustQuality lowers quality for subsequent frames
+    // (avoiding 3-second hysteresis freezes or permanent blank screens on rich static pages).
+    const hardDropLimit = cfg.maxFrameBytes > 0 ? Math.max(cfg.maxFrameBytes * 2, 512 * 1024) : 0;
+    if (pageFramesSent > 0 && hardDropLimit > 0 && rawBytes > hardDropLimit) {
+      maybeAdjustQuality(rawBytes);
+      if (isGridTier()) {
+        lastPacedAt = now;
+        if (pendingChromiumAckId !== null && !isBackpressured()) {
+          schedulePaceCheck(baseInterval);
+        }
+      } else if (!isBackpressured()) {
+        flushPendingChromiumAck();
+      }
+      return;
+    }
+
+    lastSentEncoded = frame.encodedFrame;
+    lastSentAt = now;
+    lastPacedAt = now;
+    lastFrameBytes = rawBytes;
+    inputWakePending = false;
+    sentSeq += 1;
+    pageFramesSent += 1;
+    recentSentTimes.push(now);
+    if (recentSentTimes.length > 120) recentSentTimes.shift();
+
+    sentAtBySeq.set(sentSeq, now);
+    if (sentAtBySeq.size > 64) {
+      const oldestKey = sentAtBySeq.keys().next().value;
+      sentAtBySeq.delete(oldestKey);
+    }
+
+    const meta = frame.meta || {};
+    const codec = sniffBase64Codec(frame.encodedFrame, cfg.format);
+    if (cfg.binary) {
+      const wsFrame = encodeBinaryScreencastWsFrame({
+        seq: sentSeq,
+        flags: cfg.activeQuality < cfg.requestedQuality || cfg.activeMaxWidth < cfg.requestedMaxWidth ? 1 : 0,
+        codec,
+        deviceWidth: meta.deviceWidth ?? 1280,
+        deviceHeight: meta.deviceHeight ?? 800,
+        offsetTop: meta.offsetTop ?? 0,
+        pageScaleFactor: meta.pageScaleFactor ?? 1,
+        sentAtMs: now,
+        base64Data: frame.encodedFrame,
+      });
+      clientWs.sendRawFrame(wsFrame);
+    } else {
+      clientWs.sendJson({
+        type: "frame",
+        seq: sentSeq,
+        codec,
+        data: frame.encodedFrame,
+        meta: {
+          deviceWidth: meta.deviceWidth ?? 1280,
+          deviceHeight: meta.deviceHeight ?? 800,
+          offsetTop: meta.offsetTop ?? 0,
+          pageScaleFactor: meta.pageScaleFactor ?? 1,
+        },
+        sentAtMs: now,
+      });
+    }
+
+    maybeAdjustQuality(rawBytes);
+
+    if (!isBackpressured()) {
+      if (isGridTier() && pendingChromiumAckId !== null) {
+        schedulePaceCheck(baseInterval);
+      } else {
+        flushPendingChromiumAck();
+      }
+    } else {
+      armWindowGuard();
+    }
+  }
+
+  function handleClientAck(seq) {
+    const n = Number(seq);
+    if (!Number.isFinite(n) || n <= ackedSeq) return;
+    ackedSeq = Math.min(sentSeq, n);
+    const sentAt = sentAtBySeq.get(ackedSeq);
+    if (sentAt !== undefined) {
+      const now = Date.now();
+      const sample = Math.max(2, Math.min(2000, now - sentAt));
+      ewmaRttMs = ewmaRttMs * 0.75 + sample * 0.25;
+      rttSamples.push({ ts: now, rtt: sample });
+      const cutoff = now - RTT_WINDOW_MS;
+      while (rttSamples.length > 0 && rttSamples[0].ts < cutoff) {
+        rttSamples.shift();
+      }
+      let nextMin = sample;
+      for (const s of rttSamples) {
+        if (s.rtt < nextMin) nextMin = s.rtt;
+      }
+      minRttMs = nextMin;
+      for (const k of sentAtBySeq.keys()) {
+        if (k <= ackedSeq) sentAtBySeq.delete(k);
+        else break;
+      }
+    }
+    if (windowGuardTimer && sentSeq - ackedSeq < maxInFlightWindow()) {
+      clearTimeout(windowGuardTimer);
+      windowGuardTimer = null;
+    }
+    tryFlushFrame();
+  }
+
+  function updateConfigFromMsg(msg) {
+    const reqQuality = clampInt(msg.quality, { min: 25, max: 90, fallback: cfg.requestedQuality });
+    const reqWidth = clampInt(msg.maxWidth, { min: 160, max: 1920, fallback: cfg.requestedMaxWidth });
+    const reqHeight = clampInt(msg.maxHeight, { min: 100, max: 1200, fallback: cfg.requestedMaxHeight });
+    const reqFormat = normalizeFormat(msg.format, cfg.format);
+    const reqHd = msg.hd !== undefined ? Boolean(msg.hd) : cfg.hd;
+    cfg = {
+      requestedQuality: reqQuality,
+      activeQuality: reqQuality,
+      requestedMaxWidth: reqWidth,
+      requestedMaxHeight: reqHeight,
+      activeMaxWidth: reqWidth,
+      activeMaxHeight: reqHeight,
+      targetFps: clampInt(msg.targetFps, { min: 1, max: 30, fallback: cfg.targetFps }),
+      maxFrameBytes: clampInt(msg.maxFrameBytes, { min: 0, max: 512 * 1024, fallback: cfg.maxFrameBytes }),
+      format: reqFormat,
+      hd: reqHd,
+      binary: msg.binary !== undefined ? Boolean(msg.binary) : cfg.binary,
+      enableLogs: msg.enableLogs !== undefined ? Boolean(msg.enableLogs) : cfg.enableLogs,
+      enableNetwork: msg.enableNetwork !== undefined ? Boolean(msg.enableNetwork) : cfg.enableNetwork,
+    };
+    consecutiveSmallFrames = 0;
+  }
+
+  async function handleGetResponseBody(msg) {
+    const replyId = msg.id ?? null;
+    const reqId = String(msg.reqId || "").trim();
+    if (!reqId || !cdpSession || !cfg.enableNetwork) {
+      clientWs.sendJson({
+        type: "responseBody",
+        id: replyId,
+        reqId,
+        body: "",
+        base64Encoded: false,
+        truncated: false,
+        error: "Network inspection is not active",
+      });
+      return;
+    }
+    try {
+      const res = await withTimeout(
+        cdpSession.send("Network.getResponseBody", { requestId: reqId }),
+        DOM_STORAGE_TIMEOUT_MS,
+        null
+      );
+      if (disposed || clientWs.closed) return;
+      if (!res || typeof res.body !== "string") {
+        clientWs.sendJson({
+          type: "responseBody",
+          id: replyId,
+          reqId,
+          body: "",
+          base64Encoded: false,
+          truncated: false,
+          error: "Response body unavailable (evicted from CDP buffer or empty)",
+        });
+        return;
+      }
+      const rawBuf = Buffer.from(res.body, "utf8");
+      const truncated = rawBuf.length > MAX_RESPONSE_BODY_BYTES;
+      const body = truncated ? rawBuf.subarray(0, MAX_RESPONSE_BODY_BYTES).toString("utf8") : res.body;
+      clientWs.sendJson({
+        type: "responseBody",
+        id: replyId,
+        reqId,
+        body,
+        base64Encoded: Boolean(res.base64Encoded),
+        truncated,
+        error: null,
+      });
+    } catch (err) {
+      if (disposed || clientWs.closed) return;
+      clientWs.sendJson({
+        type: "responseBody",
+        id: replyId,
+        reqId,
+        body: "",
+        base64Encoded: false,
+        truncated: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function withDomStorageDomain(fn) {
+    const session = cdpSession;
+    if (!session || disposed) return null;
+    if (domStorageUsers === 0 || !domStorageEnablePromise) {
+      domStorageEnablePromise = withTimeout(session.send("DOMStorage.enable", {}), DOM_STORAGE_TIMEOUT_MS, null);
+    }
+    domStorageUsers += 1;
+    try {
+      await domStorageEnablePromise;
+      if (disposed || cdpSession !== session) return null;
+      return await fn(session);
+    } finally {
+      domStorageUsers = Math.max(0, domStorageUsers - 1);
+      if (domStorageUsers === 0) {
+        domStorageEnablePromise = null;
+        if (!disposed && cdpSession === session) {
+          void session.send("DOMStorage.disable", {}).catch(() => {});
+        }
+      }
+    }
+  }
+
+  async function readDomStorageEntriesWithSession(session, origin, isLocalStorage) {
+    if (!origin || !session || disposed) return [];
+    try {
+      const res = await withTimeout(
+        session.send("DOMStorage.getDOMStorageItems", {
+          storageId: { securityOrigin: origin, isLocalStorage },
+        }),
+        DOM_STORAGE_TIMEOUT_MS,
+        null
+      );
+      const entries = Array.isArray(res?.entries) ? res.entries : [];
+      return entries.slice(0, 200);
+    } catch {
+      return [];
+    }
+  }
+
+  async function readDomStorageEntries(origin, isLocalStorage) {
+    if (!origin || !cdpSession || disposed) return [];
+    return (
+      (await withDomStorageDomain((session) =>
+        readDomStorageEntriesWithSession(session, origin, isLocalStorage)
+      )) || []
+    );
+  }
+
+  async function handleGetStorageSnapshot(msg) {
+    const replyId = msg.id ?? null;
+    if (!activePage || !context) {
+      clientWs.sendJson({
+        type: "storageSnapshot",
+        id: replyId,
+        origin: "",
+        cookies: [],
+        localStorage: [],
+        sessionStorage: [],
+        error: "No active page",
+      });
+      return;
+    }
+    const pageUrl = typeof activePage.url === "function" ? activePage.url() : "";
+    const origin = parseHttpOrigin(pageUrl);
+
+    let rawCookies = [];
+    try {
+      if (typeof context.cookies === "function") {
+        rawCookies = (await withTimeout(context.cookies(origin ? [origin] : undefined), DOM_STORAGE_TIMEOUT_MS, [])) || [];
+      }
+    } catch {
+      rawCookies = [];
+    }
+
+    const cookies = rawCookies.slice(0, 200).map((c) => {
+      const masked = Boolean(c.httpOnly) || isSensitiveStorageKey(c.name);
+      return {
+        name: String(c.name || ""),
+        value: masked ? null : String(c.value ?? "").slice(0, 512),
+        masked,
+        domain: String(c.domain || ""),
+        path: String(c.path || "/"),
+        httpOnly: Boolean(c.httpOnly),
+        secure: Boolean(c.secure),
+        sameSite: String(c.sameSite || ""),
+      };
+    });
+
+    let rawLocal = [];
+    let rawSession = [];
+    if (origin) {
+      const pair = await withDomStorageDomain(async (session) =>
+        Promise.all([
+          readDomStorageEntriesWithSession(session, origin, true),
+          readDomStorageEntriesWithSession(session, origin, false),
+        ])
+      );
+      if (pair) [rawLocal, rawSession] = pair;
+    }
+    if (disposed || clientWs.closed) return;
+
+    const mapKv = (entries) =>
+      entries.map(([k, v]) => {
+        const key = String(k ?? "");
+        const masked = isSensitiveStorageKey(key);
+        return {
+          key,
+          value: masked ? null : String(v ?? "").slice(0, 1024),
+          masked,
+        };
+      });
+
+    clientWs.sendJson({
+      type: "storageSnapshot",
+      id: replyId,
+      origin,
+      cookies,
+      localStorage: mapKv(rawLocal),
+      sessionStorage: mapKv(rawSession),
+      error: null,
+    });
+  }
+
+  async function handleRevealStorageItem(msg) {
+    const replyId = msg.id ?? null;
+    const kind = String(msg.kind || "");
+    const name = String(msg.name || "");
+    if (!activePage || !context || !name) {
+      clientWs.sendJson({ type: "storageReveal", id: replyId, kind, name, value: null, error: "Invalid request" });
+      return;
+    }
+    const pageUrl = typeof activePage.url === "function" ? activePage.url() : "";
+    const origin = parseHttpOrigin(pageUrl);
+
+    try {
+      if (kind === "cookie") {
+        const list =
+          (typeof context.cookies === "function"
+            ? await withTimeout(context.cookies(origin ? [origin] : undefined), DOM_STORAGE_TIMEOUT_MS, [])
+            : []) || [];
+        const match = list.find(
+          (c) =>
+            c.name === name &&
+            (!msg.domain || c.domain === msg.domain) &&
+            (!msg.path || c.path === msg.path)
+        );
+        if (!disposed && !clientWs.closed) {
+          clientWs.sendJson({
+            type: "storageReveal",
+            id: replyId,
+            kind,
+            name,
+            domain: match ? String(match.domain || "") : String(msg.domain || ""),
+            path: match ? String(match.path || "/") : String(msg.path || ""),
+            value: match ? String(match.value ?? "") : null,
+            error: match ? null : "Cookie not found",
+          });
+        }
+        return;
+      }
+      if ((kind === "localStorage" || kind === "sessionStorage") && origin) {
+        const entries = await readDomStorageEntries(origin, kind === "localStorage");
+        const pair = entries.find(([k]) => String(k) === name);
+        if (!disposed && !clientWs.closed) {
+          clientWs.sendJson({
+            type: "storageReveal",
+            id: replyId,
+            kind,
+            name,
+            value: pair ? String(pair[1] ?? "") : null,
+            error: pair ? null : "Storage item not found",
+          });
+        }
+        return;
+      }
+      clientWs.sendJson({ type: "storageReveal", id: replyId, kind, name, value: null, error: "Unsupported kind" });
+    } catch (err) {
+      if (!disposed && !clientWs.closed) {
+        clientWs.sendJson({
+          type: "storageReveal",
+          id: replyId,
+          kind,
+          name,
+          value: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  async function handleSetViewport(msg) {
+    const replyId = msg.id ?? null;
+    if (!isTakeoverHeld(viewerId)) {
+      clientWs.sendJson({
+        type: "viewportChanged",
+        id: replyId,
+        error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before changing viewport preset" },
+      });
+      return;
+    }
+    if (!activePage || typeof activePage.setViewportSize !== "function") {
+      clientWs.sendJson({
+        type: "viewportChanged",
+        id: replyId,
+        error: { message: "Active page does not support viewport resize" },
+      });
+      return;
+    }
+    const width = clampInt(msg.width, { min: 320, max: 3840, fallback: 1280 });
+    const height = clampInt(msg.height, { min: 240, max: 2160, fallback: 800 });
+    try {
+      notifyInputActivityThrottled();
+      await activePage.setViewportSize({ width, height });
+      getTakeoverJournal?.()?.recordViewport(width, height);
+      if (!disposed && !clientWs.closed) {
+        clientWs.sendJson({ type: "viewportChanged", id: replyId, width, height, error: null });
+      }
+    } catch (err) {
+      if (!disposed && !clientWs.closed) {
+        clientWs.sendJson({
+          type: "viewportChanged",
+          id: replyId,
+          error: { message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    }
+  }
+
+  async function detachCurrentCdp() {
+    screencastGen += 1;
+    domStorageUsers = 0;
+    domStorageEnablePromise = null;
+    clearTimers();
+    initialScreenshotPending = false;
+    latestFrame = null;
+    lastSentEncoded = "";
+    pendingChromiumAckId = null;
+    inflightRequests.clear();
+    domainsEnabled = { page: false, runtime: false, log: false, network: false };
+
+    if (activePage && pageCloseListener) {
+      activePage.off?.("close", pageCloseListener);
+      pageCloseListener = null;
+    }
+
+    const prevSession = cdpSession;
+    cdpSession = null;
+    const prevListeners = cdpListeners;
+    cdpListeners = [];
+    const wasActive = screencastActive;
+    screencastActive = false;
+
+    if (prevSession) {
+      for (const [evt, fn] of prevListeners) {
+        prevSession.off?.(evt, fn);
+      }
+      if (wasActive) {
+        await prevSession.send("Page.stopScreencast", {}).catch(() => {});
+      }
+      await prevSession.detach?.().catch(() => {});
+    }
+  }
+
+  function bindCdpEvents(session) {
+    const add = (evt, fn) => {
+      session.on(evt, fn);
+      cdpListeners.push([evt, fn]);
+    };
+
+    // 1. Page.screencastFrame
+    add("Page.screencastFrame", (params) => {
+      if (disposed || !params) return;
+      if (initialFrameTimer) {
+        clearTimeout(initialFrameTimer);
+        initialFrameTimer = null;
+      }
+      const encodedFrame = String(params.data || "");
+      const sessionId = Number(params.sessionId);
+      // 1-LATEST-ACK: always track only the latest Chromium frame sessionId (never burst multiple ACKs).
+      if (Number.isFinite(sessionId)) {
+        pendingChromiumAckId = sessionId;
+      }
+      latestFrame = { encodedFrame, meta: params.metadata || null };
+      tryFlushFrame();
+    });
+
+    // 2. Page.frameNavigated
+    add("Page.frameNavigated", (params) => {
+      if (disposed || !params?.frame || params.frame.parentId) return;
+      clientWs.sendJson({ type: "navigated", url: String(params.frame.url || "") });
+    });
+
+    // 3-5. Console / Exception / Log
+    const forwardLog = (method, params) => {
+      if (disposed || !cfg.enableLogs) return;
+      const rawLevel =
+        method === "Runtime.exceptionThrown"
+          ? "error"
+          : method === "Log.entryAdded"
+          ? String(params?.entry?.level || "info").toLowerCase()
+          : String(params?.type || "log").toLowerCase();
+      const level =
+        rawLevel === "error" || rawLevel === "assert"
+          ? "error"
+          : rawLevel === "warning" || rawLevel === "warn"
+          ? "warn"
+          : rawLevel === "info" || rawLevel === "debug"
+          ? "info"
+          : "log";
+      const isErr = level === "error";
+      const source =
+        method === "Runtime.exceptionThrown"
+          ? "exception"
+          : method === "Log.entryAdded"
+          ? "browser"
+          : "console";
+      const text =
+        method === "Runtime.exceptionThrown"
+          ? String(
+              params?.exceptionDetails?.exception?.description ||
+                params?.exceptionDetails?.text ||
+                "Uncaught exception"
+            )
+          : method === "Log.entryAdded"
+          ? String(params?.entry?.text || "")
+          : (params?.args || []).map((a) => a?.value ?? a?.description ?? "").join(" ");
+      if (text) {
+        clientWs.sendJson({ type: "log", text: text.slice(0, 500), isErr, level, source, ts: Date.now() });
+      }
+    };
+    add("Runtime.consoleAPICalled", (p) => forwardLog("Runtime.consoleAPICalled", p));
+    add("Runtime.exceptionThrown", (p) => forwardLog("Runtime.exceptionThrown", p));
+    add("Log.entryAdded", (p) => forwardLog("Log.entryAdded", p));
+
+    // 6-9. Network events
+    add("Network.requestWillBeSent", (params) => {
+      if (disposed || !cfg.enableNetwork || !params?.requestId) return;
+      const reqId = String(params.requestId);
+      const reqObj = params.request || {};
+      const url = String(reqObj.url || "");
+      if (url.startsWith("data:") || url.startsWith("blob:")) return;
+      inflightRequests.set(reqId, {
+        method: String(reqObj.method || "GET").slice(0, 12),
+        url: url.slice(0, 512),
+        resourceType: String(params.type || "Other").slice(0, 24),
+        reqHeaders: maskSensitiveHeaders(reqObj.headers),
+        hasPostData: Boolean(reqObj.hasPostData || reqObj.postData),
+        postData: typeof reqObj.postData === "string" ? reqObj.postData.slice(0, 4096) : "",
+        startedAt: Date.now(),
+      });
+      if (inflightRequests.size > MAX_NET_CACHE) {
+        inflightRequests.delete(inflightRequests.keys().next().value);
+      }
+    });
+
+    add("Network.responseReceived", (params) => {
+      if (disposed || !cfg.enableNetwork || !params?.requestId) return;
+      const reqId = String(params.requestId);
+      const prev = inflightRequests.get(reqId);
+      const resp = params.response || {};
+      const finalUrl = String(resp.url || prev?.url || "");
+      if (!finalUrl || finalUrl.startsWith("data:") || finalUrl.startsWith("blob:")) {
+        inflightRequests.delete(reqId);
+        return;
+      }
+      const now = Date.now();
+      const status = Number(resp.status || 0);
+      clientWs.sendJson({
+        type: "net",
+        reqId,
+        method: prev?.method || "GET",
+        url: finalUrl.slice(0, 512),
+        status,
+        statusText: String(resp.statusText || "").slice(0, 48),
+        resourceType: String(params.type || prev?.resourceType || "Other").slice(0, 24),
+        durationMs: prev ? Math.max(0, now - prev.startedAt) : 0,
+        encodedDataLength: Number(resp.encodedDataLength || 0),
+        reqHeaders: prev?.reqHeaders || {},
+        resHeaders: maskSensitiveHeaders(resp.headers),
+        hasPostData: Boolean(prev?.hasPostData),
+        postData: prev?.postData || "",
+        failed: status >= 400 || status === 0,
+        errorText: null,
+        ts: now,
+      });
+    });
+
+    add("Network.loadingFinished", (params) => {
+      if (disposed || !cfg.enableNetwork || !params?.requestId) return;
+      const reqId = String(params.requestId);
+      const prev = inflightRequests.get(reqId);
+      inflightRequests.delete(reqId);
+      const now = Date.now();
+      clientWs.sendJson({
+        type: "netFinished",
+        reqId,
+        encodedDataLength: Number(params.encodedDataLength || 0),
+        durationMs: prev ? Math.max(0, now - prev.startedAt) : 0,
+        ts: now,
+      });
+    });
+
+    add("Network.loadingFailed", (params) => {
+      if (disposed || !cfg.enableNetwork || !params?.requestId) return;
+      const reqId = String(params.requestId);
+      const prev = inflightRequests.get(reqId);
+      inflightRequests.delete(reqId);
+      if (!prev?.url) return;
+      const now = Date.now();
+      clientWs.sendJson({
+        type: "net",
+        reqId,
+        method: prev.method || "GET",
+        url: String(prev.url).slice(0, 512),
+        status: 0,
+        statusText: "",
+        resourceType: String(params.type || prev.resourceType || "Other").slice(0, 24),
+        durationMs: Math.max(0, now - prev.startedAt),
+        encodedDataLength: 0,
+        reqHeaders: prev.reqHeaders || {},
+        resHeaders: {},
+        hasPostData: Boolean(prev.hasPostData),
+        postData: prev.postData || "",
+        failed: true,
+        errorText: String(params.errorText || "Network error").slice(0, 120),
+        ts: now,
+      });
+    });
+  }
+
+  async function attachToPage(requestedIndex) {
+    if (disposed || suspended) return;
+    const myGen = ++attachGeneration;
+    pageFramesSent = 0;
+    await detachCurrentCdp();
+    if (disposed || suspended || myGen !== attachGeneration) return;
+
+    const pages = openPages();
+    if (pages.length === 0) {
+      cleanup("No open pages in session");
+      return;
+    }
+    const idx = Math.max(0, Math.min(pages.length - 1, Number(requestedIndex) || 0));
+    const targetPage = pages[idx];
+
+    let session;
+    try {
+      session = await context.newCDPSession(targetPage);
+    } catch {
+      if (myGen === attachGeneration && !suspended) cleanup("Failed to attach CDPSession");
+      return;
+    }
+    if (disposed || suspended || myGen !== attachGeneration) {
+      await session.detach?.().catch(() => {});
+      return;
+    }
+    activePage = targetPage;
+    activePageIndex = idx;
+    cdpSession = session;
+    supportsExtendedScreencast = true;
+    bindCdpEvents(session);
+
+    pageCloseListener = () => {
+      if (disposed || suspended) return;
+      const remaining = openPages();
+      if (remaining.length === 0) {
+        cleanup("Active page closed");
+        return;
+      }
+      void attachToPage(0).then(() => {
+        if (!disposed && !suspended) {
+          clientWs.sendJson({
+            type: "pagesChanged",
+            pages: describePages(),
+            activePageIndex,
+          });
+        }
+      });
+    };
+    activePage.on?.("close", pageCloseListener);
+
+    const vp = typeof activePage.viewportSize === "function" ? activePage.viewportSize() : null;
+    clientWs.sendJson({
+      type: "ready",
+      pageIndex: activePageIndex,
+      url: typeof activePage.url === "function" ? activePage.url() : "",
+      pages: describePages(),
+      viewport: vp || { width: 1280, height: 800 },
+      viewerId,
+    });
+    if (started) {
+      enableRequiredDomains();
+      applyScreencastParams(cfg);
+      ensureTelemetryTimer();
+    }
+  }
+
+  const onContextPage = () => {
+    if (disposed || suspended) return;
+    clientWs.sendJson({
+      type: "pagesChanged",
+      pages: describePages(),
+      activePageIndex,
+    });
+  };
+  context?.on?.("page", onContextPage);
+
+  // Detaches context/page/CDP listeners before a browser context reset WITHOUT closing clientWs.
+  async function suspendForContextReset() {
+    if (disposed) return;
+    suspended = true;
+    attachGeneration += 1;
+    context?.off?.("page", onContextPage);
+    await detachCurrentCdp();
+    activePage = null;
+    activePageIndex = 0;
+    context = null;
+  }
+
+  // Re-attaches the live stream to a freshly created BrowserContext after page 0 is ready.
+  async function rebindContext(newContext) {
+    if (disposed || !newContext) return;
+    context = newContext;
+    suspended = false;
+    context?.on?.("page", onContextPage);
+    await attachToPage(0);
+  }
+
+  function cleanup(reason = "closed") {
+    if (disposed) return;
+    disposed = true;
+    stopTelemetryTimer();
+    context?.off?.("page", onContextPage);
+    sentAtBySeq.clear();
+    rttSamples = [];
+    void detachCurrentCdp();
+    if (!clientWs.closed) {
+      clientWs.sendJson({ type: "closed", reason });
+      clientWs.close(WS_CLOSE.NORMAL);
+    }
+    onDispose?.(reason);
+  }
+
+  function demoteFromHd(reason = "resource_pressure") {
+    if (disposed || !cfg.hd) return false;
+    cfg.hd = false;
+    cfg.requestedQuality = 68;
+    cfg.activeQuality = 68;
+    cfg.requestedMaxWidth = Math.min(cfg.requestedMaxWidth, 1280);
+    cfg.activeMaxWidth = cfg.requestedMaxWidth;
+    cfg.requestedMaxHeight = Math.min(cfg.requestedMaxHeight, 800);
+    cfg.activeMaxHeight = cfg.requestedMaxHeight;
+    cfg.targetFps = Math.min(cfg.targetFps, 16);
+    cfg.maxFrameBytes = 140 * 1024;
+    if (started && cdpSession) {
+      applyScreencastParams(cfg);
+    }
+    if (!clientWs.closed) {
+      clientWs.sendJson({ type: "hdDemoted", reason });
+    }
+    return true;
+  }
+
+  const PRE_CLICK_FLUSH_MS = 60;
+  let cdpDispatchChain = null;
+
+  function enqueueCdpDispatch(fn) {
+    if (!cdpDispatchChain) {
+      const res = fn();
+      if (res && typeof res.then === "function") {
+        const tail = res.catch(() => {});
+        cdpDispatchChain = tail;
+        void tail.finally(() => {
+          if (cdpDispatchChain === tail) cdpDispatchChain = null;
+        });
+      }
+      return;
+    }
+    const tail = cdpDispatchChain.then(fn, fn).catch(() => {});
+    cdpDispatchChain = tail;
+    void tail.finally(() => {
+      if (cdpDispatchChain === tail) cdpDispatchChain = null;
+    });
+  }
+
+  clientWs.onBinary((buf) => {
+    if (disposed || buf.length < 6) return;
+    if (buf[0] === STREAM_MAGIC && buf[1] === MSG_TYPE_ACK) {
+      handleClientAck(buf.readUInt32BE(2));
+    }
+  });
+
+  clientWs.onText((text) => {
+    if (disposed) return;
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "ack") {
+      handleClientAck(msg.seq);
+      return;
+    }
+    if (msg.type === "selectPage") {
+      if (!suspended) {
+        if (isTakeoverHeld(viewerId)) {
+          const journal = getTakeoverJournal?.();
+          if (journal?.activeInputDirty && typeof journal.flushActiveInputBounded === "function") {
+            void journal.flushActiveInputBounded(journal.lastInputPage || activePage, PRE_CLICK_FLUSH_MS);
+          }
+          const pages = openPages();
+          const idx = Math.max(0, Math.min(pages.length - 1, Number(msg.pageIndex) || 0));
+          const targetPg = pages[idx];
+          journal?.recordTabEvent("switched", typeof targetPg?.url === "function" ? targetPg.url() : "", idx);
+        }
+        void attachToPage(msg.pageIndex);
+      }
+      return;
+    }
+    if (msg.type === "takeover" && typeof msg.active === "boolean") {
+      if (onTakeoverControl) {
+        void Promise.resolve(onTakeoverControl(msg.active, viewerId)).catch(() => {});
+      }
+      return;
+    }
+    if (msg.type === "getResponseBody") {
+      void handleGetResponseBody(msg);
+      return;
+    }
+    if (msg.type === "getStorageSnapshot") {
+      void handleGetStorageSnapshot(msg);
+      return;
+    }
+    if (msg.type === "revealStorageItem") {
+      void handleRevealStorageItem(msg);
+      return;
+    }
+    if (msg.type === "setViewport") {
+      void handleSetViewport(msg);
+      return;
+    }
+    if (msg.type === "start" || msg.type === "reconfigure") {
+      const prevQuality = cfg.requestedQuality;
+      const prevWidth = cfg.requestedMaxWidth;
+      const prevHeight = cfg.requestedMaxHeight;
+      const prevFps = cfg.targetFps;
+      const prevMaxBytes = cfg.maxFrameBytes;
+      const prevFormat = cfg.format;
+      const prevHd = cfg.hd;
+      const prevBinary = cfg.binary;
+      const wasActive = screencastActive;
+      started = true;
+      updateConfigFromMsg(msg);
+      const videoParamsChanged =
+        msg.type === "start" ||
+        !wasActive ||
+        cfg.requestedQuality !== prevQuality ||
+        cfg.requestedMaxWidth !== prevWidth ||
+        cfg.requestedMaxHeight !== prevHeight ||
+        cfg.targetFps !== prevFps ||
+        cfg.maxFrameBytes !== prevMaxBytes ||
+        cfg.format !== prevFormat ||
+        cfg.hd !== prevHd ||
+        cfg.binary !== prevBinary;
+      if (cdpSession) {
+        enableRequiredDomains();
+        if (videoParamsChanged) {
+          // Reset sliding minRtt window on tier change so prior small Grid frames never sabotage HD.
+          rttSamples = [];
+          minRttMs = 0;
+          ewmaRttMs = Math.min(ewmaRttMs, 100);
+          pageFramesSent = 0;
+          initialScreenshotPending = false;
+          if (paceTimer) {
+            clearTimeout(paceTimer);
+            paceTimer = null;
+          }
+          lastPacedAt = 0;
+          applyScreencastParams(cfg);
+        }
+        ensureTelemetryTimer();
+      }
+      return;
+    }
+    if (msg.type === "stop") {
+      screencastGen += 1;
+      started = false;
+      screencastActive = false;
+      initialScreenshotPending = false;
+      latestFrame = null;
+      lastSentEncoded = "";
+      clearTimers();
+      stopTelemetryTimer();
+      flushPendingChromiumAck();
+      void sendCdp("Page.stopScreencast");
+      if (domainsEnabled.network) {
+        domainsEnabled.network = false;
+        cfg.enableNetwork = false;
+        inflightRequests.clear();
+        void sendCdp("Network.disable");
+      }
+      if (domainsEnabled.runtime) {
+        domainsEnabled.runtime = false;
+        cfg.enableLogs = false;
+        void sendCdp("Runtime.disable");
+      }
+      if (domainsEnabled.log) {
+        domainsEnabled.log = false;
+        cfg.enableLogs = false;
+        void sendCdp("Log.disable");
+      }
+      return;
+    }
+    if (msg.type === "cdp" && typeof msg.method === "string") {
+      if (!ALLOWED_CDP_METHODS.has(msg.method)) return;
+      if (!READ_ONLY_CDP_METHODS.has(msg.method) && !isTakeoverHeld(viewerId)) {
+        if (msg.id !== null && msg.id !== undefined) {
+          clientWs.sendJson({
+            type: "cdpResult",
+            id: msg.id,
+            result: null,
+            error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before dispatching input" },
+          });
+        }
+        return;
+      }
+      const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+      if (
+        msg.method === "Input.insertText" ||
+        (msg.method === "Input.dispatchKeyEvent" && (params.type === "keyDown" || params.type === "rawKeyDown")) ||
+        (msg.method === "Input.dispatchMouseEvent" &&
+          (params.type === "mousePressed" || params.type === "mouseReleased"))
+      ) {
+        inputWakePending = true;
+      } else if (msg.method === "Input.dispatchMouseEvent" && params.type === "mouseWheel") {
+        const now = Date.now();
+        if (now - lastWheelAt >= 200) inputWakePending = true;
+        lastWheelAt = now;
+      }
+      const isReadOnly = READ_ONLY_CDP_METHODS.has(msg.method);
+      if (!isReadOnly) {
+        notifyInputActivityThrottled();
+      }
+      const isLeftPress =
+        msg.method === "Input.dispatchMouseEvent" &&
+        params.type === "mousePressed" &&
+        (params.button === "left" || !params.button);
+      const isKeyDown =
+        msg.method === "Input.dispatchKeyEvent" && (params.type === "keyDown" || params.type === "rawKeyDown");
+      const isToolbarNav =
+        msg.method === "Page.navigate" ||
+        msg.method === "Page.reload" ||
+        msg.method === "Page.navigateToHistoryEntry";
+      const isFocusChangingInput =
+        !isReadOnly &&
+        (isLeftPress || isToolbarNav || (isKeyDown && (params.key === "Tab" || params.key === "Enter")));
+
+      enqueueCdpDispatch(() => {
+        if (disposed) return;
+        const rejectQueuedTakeover = () => {
+          if (msg.id !== null && msg.id !== undefined) {
+            clientWs.sendJson({
+              type: "cdpResult",
+              id: msg.id,
+              result: null,
+              error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before dispatching input" },
+            });
+          }
+        };
+        if (!isReadOnly && !isTakeoverHeld(viewerId)) {
+          rejectQueuedTakeover();
+          return;
+        }
+        const journal = !isReadOnly ? getTakeoverJournal?.() : null;
+        if (
+          journal &&
+          isFocusChangingInput &&
+          journal.activeInputDirty &&
+          typeof journal.flushActiveInputBounded === "function"
+        ) {
+          return journal.flushActiveInputBounded(activePage, PRE_CLICK_FLUSH_MS).then(() => {
+            if (disposed) return;
+            if (!isReadOnly && !isTakeoverHeld(viewerId)) {
+              rejectQueuedTakeover();
+              return;
+            }
+            if (isLeftPress) {
+              journal.recordClickAt(activePage, params.x, params.y);
+            } else if (isKeyDown) {
+              journal.noteInputActivity(activePage, { method: msg.method, key: params.key, modifiers: params.modifiers });
+            } else if (isToolbarNav) {
+              journal.recordToolbarNavigation(msg.method, params.url || "");
+            }
+            void sendCdp(msg.method, params, msg.id ?? null);
+          });
+        }
+        if (journal) {
+          if (isLeftPress) {
+            journal.recordClickAt(activePage, params.x, params.y);
+          } else if (msg.method === "Input.insertText" || isKeyDown) {
+            journal.noteInputActivity(activePage, { method: msg.method, key: params.key, modifiers: params.modifiers });
+          } else if (isToolbarNav) {
+            journal.recordToolbarNavigation(msg.method, params.url || "");
+          }
+        }
+        void sendCdp(msg.method, params, msg.id ?? null);
+      });
+    }
+  });
+
+  clientWs.onDrain(() => {
+    if (!disposed) tryFlushFrame();
+  });
+  clientWs.onClose(() => cleanup("Client closed"));
+
+  void attachToPage(initialPageIndex);
+
+  return {
+    cleanup,
+    suspendForContextReset,
+    rebindContext,
+    demoteFromHd,
+    isHd() {
+      return Boolean(cfg.hd);
+    },
+    getTelemetry,
+    notifyTakeover(active, reason = "") {
+      if (!disposed && !clientWs.closed) {
+        clientWs.sendJson({ type: "takeoverChanged", active, reason });
+      }
+    },
+    notifyAgentAction(action) {
+      if (!disposed && !clientWs.closed && action && typeof action === "object") {
+        clientWs.sendJson({
+          type: "agentAction",
+          name: String(action.name || "").slice(0, 64),
+          detail: action.detail ? String(action.detail).slice(0, 96) : "",
+          at: String(action.at || new Date().toISOString()),
+        });
+      }
+    },
+    get activePageIndex() {
+      return activePageIndex;
+    },
+    get viewerId() {
+      return viewerId;
+    },
+  };
+}

@@ -1,0 +1,695 @@
+// Copyright 2026 Khai Trinh
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
+)
+
+const defaultLoopbackPeekTimeout = 5 * time.Second
+
+// StreamOpener opens a new server-initiated stream to a connected client (satisfied by *yamux.Session).
+type StreamOpener interface {
+	Open() (net.Conn, error)
+}
+
+// TunnelPolicy holds per-tunnel Proxy-Authorization credentials, Mode B rules, and opt-in localPorts.
+type TunnelPolicy struct {
+	TunnelID     string
+	TunnelSecret string
+	Opener       StreamOpener
+	VPNDomains   []string
+	VPNCIDRs     []netip.Prefix
+	LocalPorts   []int
+	LoopbackTLS  bool
+}
+
+// TunnelRulesUpdate carries an atomic rule replacement for an active tunnel.
+type TunnelRulesUpdate struct {
+	Domains     []string
+	CIDRs       []netip.Prefix
+	LocalPorts  []int
+	LoopbackTLS bool
+}
+
+// SplitProxyConfig configures the fixed agbr-internal:3128 HTTP/CONNECT split-horizon proxy.
+type SplitProxyConfig struct {
+	DirectDialer          *PinnedDialer
+	DirectAllowCIDRs      []netip.Prefix
+	DirectAllowPorts      []int
+	ModeBHandshakeTimeout time.Duration
+	LoopbackCA            *LoopbackCA
+	LoopbackPeekTimeout   time.Duration
+}
+
+// SplitProxy authenticates every request per tunnelId via Proxy-Authorization
+// and routes allowlisted targets over that tunnel's Mode B stream while
+// sending all other traffic through the SSRF-guarded Direct dialer.
+type SplitProxy struct {
+	directDialer          *PinnedDialer
+	modeBHandshakeTimeout time.Duration
+	loopbackCA            *LoopbackCA
+	loopbackPeekTimeout   time.Duration
+
+	mu      sync.RWMutex
+	tunnels map[string]*TunnelPolicy
+}
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Proxy-Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"TE",
+	"Trailers",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+// NewSplitProxy creates a SplitProxy with fail-closed SSRF defaults.
+func NewSplitProxy(cfg SplitProxyConfig) *SplitProxy {
+	direct := cfg.DirectDialer
+	if direct == nil {
+		direct = NewPinnedDialer(PinnedDialerConfig{
+			Policy:       NewDirectSSRFPolicy(cfg.DirectAllowCIDRs),
+			AllowPorts:   defaultAllowPorts(cfg.DirectAllowPorts),
+			PortDenyCode: protocol.CodeDirectPortDenied,
+		})
+	}
+	handshakeTimeout := cfg.ModeBHandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = DefaultDialTimeout
+	}
+	peekTimeout := cfg.LoopbackPeekTimeout
+	if peekTimeout <= 0 {
+		peekTimeout = defaultLoopbackPeekTimeout
+	}
+	return &SplitProxy{
+		directDialer:          direct,
+		modeBHandshakeTimeout: handshakeTimeout,
+		loopbackCA:            cfg.LoopbackCA,
+		loopbackPeekTimeout:   peekTimeout,
+		tunnels:               make(map[string]*TunnelPolicy),
+	}
+}
+
+// RegisterTunnel registers an active tunnel's proxy credentials and initial routing rules.
+func (sp *SplitProxy) RegisterTunnel(policy TunnelPolicy) error {
+	if strings.TrimSpace(policy.TunnelID) == "" || strings.TrimSpace(policy.TunnelSecret) == "" {
+		return errors.New("tunnelId and tunnelSecret are required")
+	}
+	if policy.Opener == nil {
+		return errors.New("tunnel stream opener is required")
+	}
+	normalizedDomains, err := normalizeDomains(policy.VPNDomains)
+	if err != nil {
+		return err
+	}
+	stored := &TunnelPolicy{
+		TunnelID:     policy.TunnelID,
+		TunnelSecret: policy.TunnelSecret,
+		Opener:       policy.Opener,
+		VPNDomains:   normalizedDomains,
+		VPNCIDRs:     append([]netip.Prefix(nil), policy.VPNCIDRs...),
+		LocalPorts:   normalizeOptionalPorts(policy.LocalPorts),
+		LoopbackTLS:  policy.LoopbackTLS,
+	}
+	sp.mu.Lock()
+	sp.tunnels[policy.TunnelID] = stored
+	sp.mu.Unlock()
+	return nil
+}
+
+// RegisterDirectTunnel registers proxy credentials for a Direct Streamable HTTP /mcp session
+// (direct SSRF-guarded egress only; Mode B and localPorts reverse dialing are disabled).
+func (sp *SplitProxy) RegisterDirectTunnel(tunnelID, tunnelSecret string) error {
+	if strings.TrimSpace(tunnelID) == "" || strings.TrimSpace(tunnelSecret) == "" {
+		return errors.New("tunnelId and tunnelSecret are required")
+	}
+	sp.mu.Lock()
+	sp.tunnels[tunnelID] = &TunnelPolicy{
+		TunnelID:     tunnelID,
+		TunnelSecret: tunnelSecret,
+	}
+	sp.mu.Unlock()
+	return nil
+}
+
+// UpdateRules atomically replaces Mode B vpnDomains, vpnCidrs, and localPorts for an active tunnel.
+func (sp *SplitProxy) UpdateRules(tunnelID string, rules TunnelRulesUpdate) error {
+	normalizedDomains, err := normalizeDomains(rules.Domains)
+	if err != nil {
+		return err
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	cur, ok := sp.tunnels[tunnelID]
+	if !ok {
+		return fmt.Errorf("tunnel %q not registered", tunnelID)
+	}
+	updated := *cur
+	updated.VPNDomains = normalizedDomains
+	updated.VPNCIDRs = append([]netip.Prefix(nil), rules.CIDRs...)
+	updated.LocalPorts = normalizeOptionalPorts(rules.LocalPorts)
+	updated.LoopbackTLS = rules.LoopbackTLS
+	sp.tunnels[tunnelID] = &updated
+	return nil
+}
+
+// HasLocalPorts reports whether the given active tunnel currently exposes any loopback localPorts.
+func (sp *SplitProxy) HasLocalPorts(tunnelID string) bool {
+	sp.mu.RLock()
+	p := sp.tunnels[tunnelID]
+	sp.mu.RUnlock()
+	return p != nil && len(p.LocalPorts) > 0
+}
+
+// UnregisterTunnel removes a closed or revoked tunnel from the proxy table.
+func (sp *SplitProxy) UnregisterTunnel(tunnelID string) {
+	sp.mu.Lock()
+	delete(sp.tunnels, tunnelID)
+	sp.mu.Unlock()
+}
+
+// ServeHTTP handles both HTTP CONNECT and plain HTTP proxy requests on agbr-internal:3128.
+func (sp *SplitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	policy, ok := sp.authenticateProxy(r)
+	if !ok {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="agbr_kit"`)
+		protocol.WriteHTTPError(w, http.StatusProxyAuthRequired, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerAuth,
+			Code:        protocol.CodeKeyInvalid,
+			Message:     "Missing or invalid Proxy-Authorization credentials",
+			Remediation: "Ensure browser context proxy credentials match an active tunnel",
+		}))
+		return
+	}
+
+	host, port, err := extractProxyTarget(r)
+	if err != nil {
+		protocol.WriteHTTPError(w, http.StatusBadRequest, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerRouting,
+			Code:        protocol.CodeModeBDialFailed,
+			Message:     err.Error(),
+			Remediation: "Provide a valid host and port in the proxy request",
+		}))
+		return
+	}
+
+	target := proxyTarget{policy: policy, host: host, port: port}
+	if r.Method == http.MethodConnect {
+		sp.handleConnect(w, r, target)
+		return
+	}
+	sp.handleHTTP(w, r, target)
+}
+
+type proxyTarget struct {
+	policy *TunnelPolicy
+	host   string
+	port   int
+}
+
+func (sp *SplitProxy) authenticateProxy(r *http.Request) (*TunnelPolicy, bool) {
+	header := strings.TrimSpace(r.Header.Get("Proxy-Authorization"))
+	if !strings.HasPrefix(header, "Basic ") {
+		return nil, false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(header, "Basic "))
+	if err != nil {
+		return nil, false
+	}
+	sep := strings.IndexByte(string(decoded), ':')
+	if sep <= 0 {
+		return nil, false
+	}
+	secret := decoded[sep+1:]
+
+	sp.mu.RLock()
+	policy := sp.tunnels[string(decoded[:sep])]
+	sp.mu.RUnlock()
+	if policy == nil {
+		return nil, false
+	}
+	if subtle.ConstantTimeCompare(secret, []byte(policy.TunnelSecret)) != 1 {
+		return nil, false
+	}
+	return policy, true
+}
+
+func (sp *SplitProxy) handleConnect(w http.ResponseWriter, r *http.Request, target proxyTarget) {
+	if sp.shouldUseLoopbackSplitTLS(target) {
+		sp.handleLoopbackSplitTLSConnect(w, r, target)
+		return
+	}
+
+	upstream, err := sp.dialTarget(r.Context(), target)
+	if err != nil {
+		writeProxyDialError(w, err)
+		return
+	}
+
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		_ = upstream.Close()
+		http.Error(w, "hijacking unsupported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, bufRW, err := hijacker.Hijack()
+	if err != nil {
+		_ = upstream.Close()
+		return
+	}
+	if _, err := bufRW.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		_ = clientConn.Close()
+		_ = upstream.Close()
+		return
+	}
+	if err := bufRW.Flush(); err != nil {
+		_ = clientConn.Close()
+		_ = upstream.Close()
+		return
+	}
+
+	wrappedClient := protocol.NewBufferedConn(clientConn, bufRW.Reader)
+	spliceConns(wrappedClient, upstream)
+}
+
+func (sp *SplitProxy) shouldUseLoopbackSplitTLS(target proxyTarget) bool {
+	return sp.loopbackCA != nil && IsLoopbackHost(target.host) && target.policy.LoopbackTLS
+}
+
+func (sp *SplitProxy) handleLoopbackSplitTLSConnect(w http.ResponseWriter, r *http.Request, target proxyTarget) {
+	// Enforce fail-closed loopback port allowlist BEFORE acknowledging 200 Connection Established.
+	if target.policy.Opener == nil || !containsPort(target.policy.LocalPorts, target.port) {
+		writeProxyDialError(w, loopbackPortBlockedError(target.host, target.port))
+		return
+	}
+
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking unsupported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, bufRW, err := hijacker.Hijack()
+	if err != nil {
+		return
+	}
+	if _, err := bufRW.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		_ = clientConn.Close()
+		return
+	}
+	if err := bufRW.Flush(); err != nil {
+		_ = clientConn.Close()
+		return
+	}
+
+	wrappedClient := protocol.NewBufferedConn(clientConn, bufRW.Reader)
+	br := bufio.NewReaderSize(wrappedClient, 4096)
+
+	_ = wrappedClient.SetReadDeadline(time.Now().Add(sp.loopbackPeekTimeout))
+	hdr, peekErr := br.Peek(2)
+	_ = wrappedClient.SetReadDeadline(time.Time{})
+	if peekErr != nil {
+		_ = clientConn.Close()
+		return
+	}
+
+	peekedClient := protocol.NewBufferedConn(wrappedClient, br)
+	isTLS := len(hdr) >= 2 && hdr[0] == 0x16 && hdr[1] == 0x03
+	if !isTLS {
+		upstream, _, err := sp.dialModeB(r.Context(), target, modeBDialOptions{})
+		if err != nil {
+			_ = clientConn.Close()
+			return
+		}
+		spliceConns(peekedClient, upstream)
+		return
+	}
+
+	var upstream net.Conn
+	tlsServer := tls.Server(peekedClient, &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			sn, err := validateLoopbackSNI(hello.ServerName, target.host)
+			if err != nil {
+				return nil, fmt.Errorf("loopback TLS %w", err)
+			}
+			leaf, err := sp.loopbackCA.LeafCertificate(target.host)
+			if err != nil {
+				return nil, err
+			}
+			dialCtx, cancel := context.WithTimeout(hello.Context(), sp.modeBHandshakeTimeout)
+			defer cancel()
+
+			conn, ack, err := sp.dialModeB(dialCtx, target, modeBDialOptions{
+				TLS:        true,
+				ServerName: sn,
+				ALPN:       hello.SupportedProtos,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if !ack.TLS {
+				_ = conn.Close()
+				return nil, errors.New("client Mode B dialer acknowledged TLS loopback request without TLS")
+			}
+			upstream = conn
+			cfg := &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{*leaf},
+			}
+			if ack.NegotiatedALPN != "" {
+				cfg.NextProtos = []string{ack.NegotiatedALPN}
+			}
+			return cfg, nil
+		},
+	})
+
+	handshakeCtx, cancel := context.WithTimeout(r.Context(), sp.modeBHandshakeTimeout)
+	err = tlsServer.HandshakeContext(handshakeCtx)
+	cancel()
+	if err != nil {
+		_ = tlsServer.Close()
+		if upstream != nil {
+			_ = upstream.Close()
+		}
+		return
+	}
+	_ = peekedClient.SetDeadline(time.Time{})
+	spliceConns(tlsServer, upstream)
+}
+
+func (sp *SplitProxy) handleHTTP(w http.ResponseWriter, r *http.Request, target proxyTarget) {
+	upstream, err := sp.dialTarget(r.Context(), target)
+	if err != nil {
+		writeProxyDialError(w, err)
+		return
+	}
+
+	outReq := r.Clone(r.Context())
+	outReq.RequestURI = ""
+	if outReq.URL.Scheme == "" {
+		outReq.URL.Scheme = "http"
+	}
+	if outReq.URL.Host == "" {
+		outReq.URL.Host = net.JoinHostPort(target.host, strconv.Itoa(target.port))
+	}
+	stripHopByHopHeaders(outReq.Header)
+
+	var used sync.Once
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			var conn net.Conn
+			used.Do(func() { conn = upstream })
+			if conn == nil {
+				return nil, errors.New("single-use proxy connection already consumed")
+			}
+			return conn, nil
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	resp, err := transport.RoundTrip(outReq)
+	if err != nil {
+		_ = upstream.Close()
+		writeProxyDialError(w, err)
+		return
+	}
+	defer resp.Body.Close()
+
+	stripHopByHopHeaders(resp.Header)
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		copyFlushing(w, resp.Body)
+		return
+	}
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func copyFlushing(w http.ResponseWriter, src io.Reader) {
+	flusher, canFlush := w.(http.Flusher)
+	buf := make([]byte, 4096)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+type modeBDialOptions struct {
+	TLS        bool
+	ServerName string
+	ALPN       []string
+}
+
+func loopbackPortBlockedError(host string, port int) *protocol.StructuredError {
+	return protocol.NewError(protocol.ErrorParams{
+		Layer:       protocol.LayerRouting,
+		Code:        protocol.CodeSSRFIPBlocked,
+		Message:     fmt.Sprintf("Loopback target %s:%d is blocked (not in tunnel localPorts)", host, port),
+		Remediation: fmt.Sprintf("Set AGBR_LOCAL_PORTS=%d in your MCP client config to reach your workstation local service", port),
+	})
+}
+
+func (sp *SplitProxy) dialTarget(ctx context.Context, target proxyTarget) (net.Conn, error) {
+	if IsLoopbackHost(target.host) {
+		if target.policy.Opener != nil && containsPort(target.policy.LocalPorts, target.port) {
+			conn, _, err := sp.dialModeB(ctx, target, modeBDialOptions{})
+			return conn, err
+		}
+		return nil, loopbackPortBlockedError(target.host, target.port)
+	}
+	if matchesModeBPolicy(target.host, target.policy) {
+		conn, _, err := sp.dialModeB(ctx, target, modeBDialOptions{})
+		return conn, err
+	}
+	return sp.directDialer.DialContext(ctx, "tcp", net.JoinHostPort(target.host, strconv.Itoa(target.port)))
+}
+
+func (sp *SplitProxy) dialModeB(ctx context.Context, target proxyTarget, opts modeBDialOptions) (net.Conn, protocol.ModeBDialAck, error) {
+	if target.policy.Opener == nil {
+		return nil, protocol.ModeBDialAck{}, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerRouting,
+			Code:        protocol.CodeModeBDialFailed,
+			Message:     fmt.Sprintf("Mode B reverse dialing is unavailable for direct HTTP session (%s:%d)", target.host, target.port),
+			Remediation: "Connect via `npx agbr_kit` or `agbr mcp` over yamux to use Mode B or localPorts",
+		})
+	}
+	stream, err := target.policy.Opener.Open()
+	if err != nil {
+		return nil, protocol.ModeBDialAck{}, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerRouting,
+			Code:        protocol.CodeModeBDialFailed,
+			Message:     fmt.Sprintf("Failed to open Mode B stream for %s:%d: %v", target.host, target.port, err),
+			Remediation: "Verify the client agbr mcp process and tunnel are still connected",
+		})
+	}
+
+	deadline := time.Now().Add(sp.modeBHandshakeTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = stream.SetDeadline(deadline)
+
+	dialReq := protocol.ModeBDialRequest{
+		Host:       target.host,
+		Port:       target.port,
+		TLS:        opts.TLS,
+		ServerName: opts.ServerName,
+		ALPN:       opts.ALPN,
+	}
+	if err := protocol.WriteModeBDialRequest(stream, dialReq); err != nil {
+		_ = stream.Close()
+		return nil, protocol.ModeBDialAck{}, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerRouting,
+			Code:        protocol.CodeModeBDialFailed,
+			Message:     fmt.Sprintf("Write Mode B dial request failed: %v", err),
+			Remediation: "Check client tunnel health via agbr doctor",
+		})
+	}
+
+	ack, err := protocol.ReadModeBDialAck(stream)
+	if err != nil {
+		_ = stream.Close()
+		return nil, protocol.ModeBDialAck{}, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerRouting,
+			Code:        protocol.CodeModeBDialFailed,
+			Message:     fmt.Sprintf("Read Mode B dial ack failed: %v", err),
+			Remediation: "Check client VPN connectivity and agbr doctor",
+		})
+	}
+	_ = stream.SetDeadline(time.Time{})
+
+	if !ack.OK {
+		_ = stream.Close()
+		if ack.Error != nil {
+			return nil, ack, ack.Error
+		}
+		return nil, ack, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerRouting,
+			Code:        protocol.CodeModeBDialFailed,
+			Message:     fmt.Sprintf("Client Mode B dialer rejected %s:%d", target.host, target.port),
+			Remediation: "Verify allowlist rules in .agbr.json",
+		})
+	}
+	return stream, ack, nil
+}
+
+// DiscoverInternalBindAddr formats <ip>:<port> for binding SplitProxy on agbr-internal.
+func DiscoverInternalBindAddr(explicitIP string, port int) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid split-proxy port: %d", port)
+	}
+	if ipStr := strings.TrimSpace(explicitIP); ipStr != "" {
+		ip, err := netip.ParseAddr(ipStr)
+		if err != nil {
+			return "", fmt.Errorf("invalid AGBR_INTERNAL_BIND_IP %q: %w", ipStr, err)
+		}
+		return net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(port)), nil
+	}
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), nil
+}
+
+func matchesModeBPolicy(host string, policy *TunnelPolicy) bool {
+	if ip, err := netip.ParseAddr(NormalizeHost(host)); err == nil {
+		return matchesAnyPrefix(ip.Unmap(), policy.VPNCIDRs)
+	}
+	return MatchDomain(host, policy.VPNDomains)
+}
+
+func extractProxyTarget(r *http.Request) (string, int, error) {
+	if r.Method == http.MethodConnect {
+		authority := r.URL.Host
+		if authority == "" {
+			authority = r.Host
+		}
+		host, port, err := splitHostPortValidated(authority)
+		return host, int(port), err
+	}
+	rawHost := r.URL.Host
+	if rawHost == "" {
+		rawHost = r.Host
+	}
+	if rawHost == "" {
+		return "", 0, errors.New("proxy request missing target host")
+	}
+	if _, _, err := net.SplitHostPort(rawHost); err == nil {
+		host, port, err := splitHostPortValidated(rawHost)
+		return host, int(port), err
+	}
+	defaultPort := 80
+	if strings.EqualFold(r.URL.Scheme, "https") {
+		defaultPort = 443
+	}
+	return NormalizeHost(rawHost), defaultPort, nil
+}
+
+func normalizeDomains(domains []string) ([]string, error) {
+	out := make([]string, 0, len(domains))
+	for _, d := range domains {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		norm, err := ValidateDomainPattern(d)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
+func stripHopByHopHeaders(h http.Header) {
+	for _, connVal := range h.Values("Connection") {
+		for _, field := range strings.Split(connVal, ",") {
+			if name := strings.TrimSpace(field); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for _, name := range hopByHopHeaders {
+		h.Del(name)
+	}
+}
+
+func writeProxyDialError(w http.ResponseWriter, err error) {
+	var se *protocol.StructuredError
+	if errors.As(err, &se) {
+		status := http.StatusBadGateway
+		switch se.Code {
+		case protocol.CodeSSRFIPBlocked,
+			protocol.CodeDirectPortDenied,
+			protocol.CodeVPNNotAllowlisted,
+			protocol.CodeVPNPortDenied,
+			protocol.CodeVPNDomainInLocalSubnet:
+			status = http.StatusForbidden
+		}
+		protocol.WriteHTTPError(w, status, se)
+		return
+	}
+	protocol.WriteHTTPError(w, http.StatusBadGateway, protocol.NewError(protocol.ErrorParams{
+		Layer:       protocol.LayerRouting,
+		Code:        protocol.CodeModeBDialFailed,
+		Message:     err.Error(),
+		Remediation: "Verify target reachability and routing allowlist",
+	}))
+}
+
+type closeWriter interface {
+	CloseWrite() error
+}
+
+func spliceConns(a, b net.Conn) {
+	defer a.Close()
+	defer b.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	copyHalf := func(dst, src net.Conn) {
+		defer wg.Done()
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(closeWriter); ok {
+			_ = cw.CloseWrite()
+			return
+		}
+		// Without TCP half-close (e.g. yamux.Stream), bound reverse read wait to prevent hung goroutines.
+		_ = dst.SetReadDeadline(time.Now().Add(2 * time.Second))
+	}
+	go copyHalf(b, a)
+	go copyHalf(a, b)
+	wg.Wait()
+}

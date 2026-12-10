@@ -1,0 +1,20 @@
+run:
+  timeout: 5m
+
+linters:
+  disable-all: true
+  enable:
+    - govet
+    - errcheck
+    - staticcheck
+    - ineffassign
+    - unused
+    - misspell
+    - gosec
+
+linters-settings:
+  gosec:
+    excludes:
+      - G304
+  errcheck:
+    check-blank: false
