@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	defaultNPXPackage = "agbr-kit"
+	defaultNPXPackage = "@agbr-kit/mcp"
 	toolModeCode      = "code"
 	toolModeClassic   = "classic"
 )

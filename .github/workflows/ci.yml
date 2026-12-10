@@ -113,7 +113,7 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -o bin/agbr ./cmd/agbr
           AGBR_BIN="$PWD/bin/agbr" node packages/mcp-launcher/bin/run.mjs version | grep -q '^agbr '
 
-      - name: Verify agbr-kit staging, tarball hygiene, and npx resolution
+      - name: Verify @agbr-kit/mcp staging, tarball hygiene, and npx resolution
         run: |
           set -euo pipefail
           TMP_NPM="$(mktemp -d)"
@@ -135,9 +135,9 @@ jobs:
             npm init -y >/dev/null
             npm install --no-audit --no-fund \
               "$TMP_NPM/tarballs/agbr-kit-linux-x64-1.0.0-ci.tgz" \
-              "$TMP_NPM/tarballs/agbr-kit-1.0.0-ci.tgz" >/dev/null
+              "$TMP_NPM/tarballs/agbr-kit-mcp-1.0.0-ci.tgz" >/dev/null
             unset AGBR_BIN
-            npx --no-install agbr-kit version | grep -q '^agbr '
+            npx --no-install @agbr-kit/mcp version | grep -q '^agbr '
             npx --no-install agbr version | grep -q '^agbr '
             npx --no-install agbr --version | grep -q '^agbr '
             SETUP_HELP="$(npx --no-install agbr setup --help 2>&1 || true)"

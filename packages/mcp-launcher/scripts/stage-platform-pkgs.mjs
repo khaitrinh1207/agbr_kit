@@ -181,4 +181,4 @@ fs.copyFileSync(LICENSE_SRC, path.join(rootOut, "LICENSE"));
 fs.copyFileSync(NOTICE_SRC, path.join(rootOut, "NOTICE"));
 assertExactFiles(rootOut, ["package.json", "LICENSE", "NOTICE", "README.md", "bin/run.mjs"]);
 
-console.log(`Staged agbr-kit@${version} + ${TARGETS.length} platform packages in ${outDir}`);
+console.log(`Staged ${rootPkg.name}@${version} + ${TARGETS.length} platform packages in ${outDir}`);

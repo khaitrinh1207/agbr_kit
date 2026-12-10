@@ -20,7 +20,7 @@ body:
     id: version
     attributes:
       label: agbr-kit Version
-      description: Output of `npx -y -q agbr-kit version` or `agbr version`
+      description: Output of `npx -y -q @agbr-kit/mcp version` or `agbr version`
       placeholder: "agbr 1.0.0 (protocol v1)"
     validations:
       required: true

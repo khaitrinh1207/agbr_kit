@@ -1,6 +1,6 @@
 ---
 name: agbr-kit-setup
-description: Use when installing, deploying, configuring, upgrading, or troubleshooting agbr-kit (`agbr`, `agbr-kit`) — VPS or local Docker stack setup, `sudo` state-dir issues, connect keys (`agbr keys`), MCP client JSON/TOML (`mcp-config`, `init`, Direct HTTP `/mcp`), `--local-ports` / Split-TLS, Mode B VPN (`agbr vpn`), or `agbr doctor`. Not for driving web pages over an active MCP session — use agbr-kit-mcp.
+description: Use when installing, deploying, configuring, upgrading, or troubleshooting agbr-kit (`agbr`, `@agbr-kit/mcp`) — VPS or local Docker stack setup, `sudo` state-dir issues, connect keys (`agbr keys`), MCP client JSON/TOML (`mcp-config`, `init`, Direct HTTP `/mcp`), `--local-ports` / Split-TLS, Mode B VPN (`agbr vpn`), or `agbr doctor`. Not for driving web pages over an active MCP session — use agbr-kit-mcp.
 ---
 
 # agbr-kit Setup & Operations
@@ -83,7 +83,7 @@ Save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key
   "mcpServers": {
     "agbr-kit": {
       "command": "npx",
-      "args": ["-y", "-q", "agbr-kit", "--ssh", "user@your-vps", "--local-ports", "3000,5173"],
+      "args": ["-y", "-q", "@agbr-kit/mcp", "--ssh", "user@your-vps", "--local-ports", "3000,5173"],
       "env": {
         "AGBR_KEY_FILE": "~/.agbr/vps.key",
         "NPM_CONFIG_UPDATE_NOTIFIER": "false",
@@ -94,7 +94,7 @@ Save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key
 }
 ```
 
-- `agbr-kit` is published on npm with prebuilt platform binaries (`darwin/{arm64,x64}`, `linux/{x64,arm64}`, `win32/x64`) — no workstation CLI install is required. Passthrough commands work via `npx` too (e.g., `npx -y -q agbr-kit doctor --ssh user@your-vps`, `npx -y -q agbr-kit version`).
+- `@agbr-kit/mcp` is published on npm with prebuilt platform binaries (`darwin/{arm64,x64}`, `linux/{x64,arm64}`, `win32/x64`) — no workstation CLI install is required. Passthrough commands work via `npx` too (e.g., `npx -y -q @agbr-kit/mcp doctor --ssh user@your-vps`, `npx -y -q @agbr-kit/mcp version`).
 - **Load from a workspace `.env` file (no wrapper scripts):** pass `--env-file /path/to/.env` (repeatable) to `mcp`, `doctor`, `ui`, or `mcp-config` — reads only `AGBR_*` variables (including `AGBR_UI_NONCE_TTL_SEC`, `AGBR_UI_IDLE_TIMEOUT`, `AGBR_TIMEZONE`, `AGBR_LOCALE`), ignores unrelated secrets, keeps them out of child process env, and falls back to the `.env` file's parent directory for `.agbr.json` discovery.
 - Use `--ssh local` (or `AGBR_SSH=local`) when Docker runs on the same workstation (dials `127.0.0.1:9300` without SSH).
 - **Mode selection (`code` vs `classic`)**: Default `--mode code` exposes 6 compact tools (~1,050 tokens: `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, `browser_close_context`) with batched `browser_execute`, automatic Takeover release handoff (`humanActions` summary), `websockets()`, `saveResponseBody()`, `resetContext()`, and per-subagent `context` isolation. Pass `--mode classic` (or `AGBR_MODE=classic`) only if a workflow requires individual `@playwright/mcp` tools.

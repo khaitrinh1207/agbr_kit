@@ -330,7 +330,7 @@ func TestMCPConfigAndInlineRawKeyRejection(t *testing.T) {
 		}
 	}
 
-	// 2. mcp-config npx emits agbr-kit with stdio-safe npm env vars.
+	// 2. mcp-config npx emits @agbr-kit/mcp with stdio-safe npm env vars.
 	var stdout, stderr bytes.Buffer
 	code := runCLI(context.Background(), []string{
 		"mcp-config", "--client", "claude", "--transport", "npx", "--ssh", "vps-1", "--local-ports", "3000,5173",
@@ -339,7 +339,7 @@ func TestMCPConfigAndInlineRawKeyRejection(t *testing.T) {
 		t.Fatalf("mcp-config claude npx failed (%d): %s", code, stderr.String())
 	}
 	out := stdout.String()
-	if !strings.Contains(out, `"agbr-kit"`) || !strings.Contains(out, `"AGBR_LOCAL_PORTS": "3000,5173"`) {
+	if !strings.Contains(out, `"@agbr-kit/mcp"`) || !strings.Contains(out, `"AGBR_LOCAL_PORTS": "3000,5173"`) {
 		t.Fatalf("unexpected npx mcp-config output:\n%s", out)
 	}
 

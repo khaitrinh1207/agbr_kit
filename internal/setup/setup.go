@@ -557,7 +557,7 @@ func formatNPXMCPConfigSnippet(gatewayPort int, rawKey string) string {
   "mcpServers": {
     "agbr-kit": {
       "command": "npx",
-      "args": ["-y", "-q", "agbr-kit", "--ssh", "<user@vps-host>"%s],
+      "args": ["-y", "-q", "@agbr-kit/mcp", "--ssh", "<user@vps-host>"%s],
       "env": {
         "AGBR_KEY": "%s",
         "NPM_CONFIG_UPDATE_NOTIFIER": "false",

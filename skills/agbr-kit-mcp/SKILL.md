@@ -18,7 +18,7 @@ Control an already-connected agbr-kit remote Chromium browser with minimal round
 | **Code Mode** (default) | `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, `browser_close_context` | **Prefer for almost all tasks**: compact schema, batch multi-step flows in 1 call, automatic Takeover release handoff with human action summary, plus `websockets()`, `saveResponseBody()`, `resetContext()`, `eval(fn)`, `RegExp` targets, and optional `context` isolation for parallel subagents/swarms. |
 | **Classic Mode** | Standard `@playwright/mcp` tools + `browser_file_upload` + `browser_wait_for_release` + `browser_live_view` + `browser_close_context` | Use only when an agent/workflow specifically prefers granular 1-action-per-turn Playwright MCP calls (`--mode classic` or `/mcp?mode=classic`). All browser tools accept optional `context`. |
 
-Note: `browser_live_view`, `browser_close_context`, and per-call `context` routing are provided by the stdio `yamux` bridge (`npx agbr-kit` / `agbr mcp`); they are not present over Direct Streamable HTTP `/mcp`.
+Note: `browser_live_view`, `browser_close_context`, and per-call `context` routing are provided by the stdio `yamux` bridge (`npx @agbr-kit/mcp` / `agbr mcp`); they are not present over Direct Streamable HTTP `/mcp`.
 
 ## Code Mode Workflow (`browser_execute`)
 

@@ -10,12 +10,12 @@
 
 **Self-hosted remote Chromium browser sandbox for AI coding agents over MCP.**
 
-Give **Claude Code**, **Cursor**, **Antigravity**, and **Codex** isolated remote browsers on any Linux VPS or Docker host — with **zero-install `npx agbr-kit`**, **~1,050-token QuickJS-NG Code Mode**, **fail-closed `--local-ports` & corporate VPN forwarding**, and **zero-terminal Live View & Human Takeover**.
+Give **Claude Code**, **Cursor**, **Antigravity**, and **Codex** isolated remote browsers on any Linux VPS or Docker host — with **zero-install `npx @agbr-kit/mcp`**, **~1,050-token QuickJS-NG Code Mode**, **fail-closed `--local-ports` & corporate VPN forwarding**, and **zero-terminal Live View & Human Takeover**.
 
 <p>
   <a href="https://github.com/khaitrinh1207/agbr_kit/actions/workflows/ci.yml"><img src="https://github.com/khaitrinh1207/agbr_kit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/khaitrinh1207/agbr_kit/releases"><img src="https://img.shields.io/github/v/release/khaitrinh1207/agbr_kit?color=2563eb" alt="Release"></a>
-  <a href="https://www.npmjs.com/package/agbr-kit"><img src="https://img.shields.io/npm/v/agbr-kit?color=cb3837" alt="npm"></a>
+  <a href="https://www.npmjs.com/package/@agbr-kit/mcp"><img src="https://img.shields.io/npm/v/@agbr-kit/mcp?color=cb3837" alt="npm"></a>
   <a href="https://github.com/khaitrinh1207/agbr_kit/pkgs/container/agbr-kit-gateway"><img src="https://img.shields.io/badge/GHCR-multi--arch-0ea5e9" alt="GHCR"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-10b981" alt="License: Apache-2.0"></a>
 </p>
@@ -72,7 +72,7 @@ Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP 
   "mcpServers": {
     "agbr-kit": {
       "command": "npx",
-      "args": ["-y", "-q", "agbr-kit", "--ssh", "user@your-vps", "--local-ports", "3000,5173"],
+      "args": ["-y", "-q", "@agbr-kit/mcp", "--ssh", "user@your-vps", "--local-ports", "3000,5173"],
       "env": {
         "AGBR_KEY_FILE": "~/.agbr/vps.key",
         "NPM_CONFIG_UPDATE_NOTIFIER": "false",
@@ -83,7 +83,7 @@ Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP 
 }
 ```
 
-- **Workspace `.env` file (optional):** replace flags with `["-y", "-q", "agbr-kit", "--env-file", "/path/to/.env"]` to load `AGBR_*` variables cleanly (unrelated secrets are ignored; see the [full `.env` & environment variable reference](#server-operations) below).
+- **Workspace `.env` file (optional):** replace flags with `["-y", "-q", "@agbr-kit/mcp", "--env-file", "/path/to/.env"]` to load `AGBR_*` variables cleanly (unrelated secrets are ignored; see the [full `.env` & environment variable reference](#server-operations) below).
 - **Local Docker (no SSH):** use `"--ssh", "local"` (or `AGBR_SSH=local`) to dial `127.0.0.1:9300` directly.
 - **Classic Playwright toolset:** add `"--mode", "classic"` if an agent requires individual `@playwright/mcp` tools.
 - Remove `--local-ports 3000,5173` if remote Chromium does not need access to local frontend dev servers.
@@ -94,9 +94,9 @@ Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP 
 Generate exact client snippets or test connectivity directly via `npx`:
 
 ```bash
-npx -y -q agbr-kit mcp-config --ssh user@your-vps --client claude --local-ports 3000,5173
-npx -y -q agbr-kit mcp-config --transport http --url https://browser.example.com/mcp --client antigravity
-npx -y -q agbr-kit doctor --ssh user@your-vps
+npx -y -q @agbr-kit/mcp mcp-config --ssh user@your-vps --client claude --local-ports 3000,5173
+npx -y -q @agbr-kit/mcp mcp-config --transport http --url https://browser.example.com/mcp --client antigravity
+npx -y -q @agbr-kit/mcp doctor --ssh user@your-vps
 ```
 
 | Client | User Config Path | Generator Flag |
@@ -260,9 +260,9 @@ AGBR_UI_PORT=9333                  # default 9333; 0/auto for ephemeral
 
 - **Mode B Corporate / Staging Routing (`.agbr.json`):** alternatively manage project-scoped rules via CLI (live-reloaded within 2 s):
   ```bash
-  npx -y -q agbr-kit vpn add staging.internal.corp
-  npx -y -q agbr-kit vpn add "*.internal.corp"
-  npx -y -q agbr-kit vpn add 10.20.0.0/16
+  npx -y -q @agbr-kit/mcp vpn add staging.internal.corp
+  npx -y -q @agbr-kit/mcp vpn add "*.internal.corp"
+  npx -y -q @agbr-kit/mcp vpn add 10.20.0.0/16
   ```
 - **FIDO2 / YubiKey SSH:** set `ControlMaster auto`, `ControlPath ~/.ssh/cm-%r@%h:%p`, and `ControlPersist 10m` in `~/.ssh/config` so MCP and Live View tunnels prompt once.
 
@@ -278,7 +278,7 @@ AGBR_UI_PORT=9333                  # default 9333; 0/auto for ephemeral
 | `tunnel_closed` | Auto-reconnects (`1s -> 2s -> 4s -> 8s`) with a fresh session; if exhausted, check `ssh <target> true` and `agbr status`. |
 | `ssh_passphrase_locked` / `ssh_host_key_unknown` | Unlock via `ssh-add`, accept host key once with `ssh <target> true`, verify `~/.ssh/config`. |
 | `key_missing` / `key_invalid` / `key_revoked` | Verify `AGBR_KEY_FILE` (`chmod 600`) and active keys via `agbr keys list`. |
-| `ssrf_ip_blocked` / `vpn_not_allowlisted` | Add port to `--local-ports`, add rule via `vpn add`, or run `npx -y -q agbr-kit doctor --ssh <target>`. |
+| `ssrf_ip_blocked` / `vpn_not_allowlisted` | Add port to `--local-ports`, add rule via `vpn add`, or run `npx -y -q @agbr-kit/mcp doctor --ssh <target>`. |
 
 </details>
 
@@ -289,7 +289,7 @@ AGBR_UI_PORT=9333                  # default 9333; 0/auto for ephemeral
 - **Architecture & Security Boundaries:** [docs/architecture.md](docs/architecture.md)
 - **Live View UI & Streaming Design:** [docs/ui-design.md](docs/ui-design.md)
 - **Portable Agent Skills:** [skills/agbr-kit-mcp/SKILL.md](skills/agbr-kit-mcp/SKILL.md) (remote browser control) · [skills/agbr-kit-setup/SKILL.md](skills/agbr-kit-setup/SKILL.md) (deployment & ops)
-- **npm Launcher Package:** [agbr-kit](https://www.npmjs.com/package/agbr-kit) ([packages/mcp-launcher/README.md](packages/mcp-launcher/README.md))
+- **npm Launcher Package:** [@agbr-kit/mcp](https://www.npmjs.com/package/@agbr-kit/mcp) ([packages/mcp-launcher/README.md](packages/mcp-launcher/README.md))
 - **Contributing, Local Dev & Security:** [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ---

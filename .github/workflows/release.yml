@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       npm_only_tag:
-        description: "Optional existing release tag (e.g. v1.0.0) to publish only agbr-kit packages to npm"
+        description: "Optional existing release tag (e.g. v1.0.2) to publish only @agbr-kit/* packages to npm"
         required: false
         type: string
         default: ""
@@ -197,7 +197,7 @@ jobs:
           generate_release_notes: true
 
   publish-npm:
-    name: Publish agbr-kit Launcher to npm
+    name: Publish @agbr-kit/mcp Launcher to npm
     runs-on: ubuntu-24.04
     needs: [build-cli]
     if: >-
@@ -262,7 +262,7 @@ jobs:
             --pattern 'SHA256SUMS.txt'
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
-      - name: Stage and audit agbr-kit and 5 platform packages
+      - name: Stage and audit @agbr-kit/mcp and 5 platform packages
         env:
           TARGET_VERSION: ${{ steps.target.outputs.version }}
         run: |

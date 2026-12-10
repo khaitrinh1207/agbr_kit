@@ -266,7 +266,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Layer:       protocol.LayerTransport,
 			Code:        protocol.CodeTunnelClosed,
 			Message:     fmt.Sprintf("Route %s is only reachable over %s yamux tunnel", r.URL.Path, protocol.TunnelUpgradePath),
-			Remediation: "Connect via npx agbr-kit, agbr mcp, or POST /mcp",
+			Remediation: "Connect via npx @agbr-kit/mcp, agbr mcp, or POST /mcp",
 		}))
 	}
 }
