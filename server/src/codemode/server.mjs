@@ -79,6 +79,7 @@ const CODE_MODE_TOOLS = Object.freeze([
           description: "Local file paths inside the client upload directory.",
         },
         target: {
+          oneOf: [{ type: "string" }, { type: "object" }],
           description: "Optional Target selector/locator for the <input type='file'> element.",
         },
         stageOnly: {
@@ -356,6 +357,8 @@ export function createCodeModeServer({
   runCodeTimeoutMs = 60_000,
   defaultTimezoneId = "",
   defaultLocale = "",
+  reapplyLoopbackPermission = null,
+  recordAction = null,
   waitForTakeoverRelease = null,
   peekPendingTakeoverSummary = null,
   ackPendingTakeoverSummary = null,
@@ -368,9 +371,12 @@ export function createCodeModeServer({
     files,
     defaultTimezoneId,
     defaultLocale,
+    reapplyLoopbackPermission,
+    recordAction,
   });
   if (session && typeof session === "object") {
     session.flushDownloads = (timeoutMs) => cmSession.flushDownloads(timeoutMs);
+    session.codeModeSession = cmSession;
   }
 
   const server = new Server(
@@ -442,8 +448,8 @@ export function createCodeModeServer({
       }
       const requestedTimeout = Number(args.timeoutMs);
       const effectiveTimeoutMs =
-        Number.isFinite(requestedTimeout) && requestedTimeout >= 1_000
-          ? Math.min(Math.round(requestedTimeout), runCodeTimeoutMs)
+        Number.isFinite(requestedTimeout) && requestedTimeout > 0
+          ? Math.min(Math.max(1_000, Math.round(requestedTimeout)), runCodeTimeoutMs)
           : runCodeTimeoutMs;
       const requestedMaxBytes = Number(args.maxBytes);
       const effectiveMaxBytes = Number.isFinite(requestedMaxBytes) ? requestedMaxBytes : DEFAULT_RESULT_CAP_BYTES;

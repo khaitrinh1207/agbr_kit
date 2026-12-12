@@ -133,6 +133,7 @@ export function attachSessionStream({
   onInputActivity = null,
   onDispose = null,
   getTakeoverJournal = null,
+  getActionHistory = null,
   initialFrameFallbackMs = 150,
 }) {
   let disposed = false;
@@ -146,6 +147,10 @@ export function attachSessionStream({
   let activePageIndex = 0;
   let cdpListeners = [];
   let pageCloseListener = null;
+  let pageFileChooserListener = null;
+  let pendingFileChooser = null;
+  const pageTitles = new WeakMap();
+  const bgPageCloseListeners = new Map();
 
   let started = false;
   let screencastActive = false;
@@ -209,8 +214,59 @@ export function attachSessionStream({
     return openPages().map((page, idx) => ({
       index: idx,
       url: typeof page.url === "function" ? page.url() : "",
-      title: "",
+      title: pageTitles.get(page) || "",
     }));
+  }
+
+  function refreshPageTitle(page) {
+    if (!page || typeof page.title !== "function" || page.isClosed?.()) return;
+    void withTimeout(page.title().catch(() => ""), 600, "").then((t) => {
+      if (disposed || suspended || page.isClosed?.()) return;
+      const clean = String(t || "").slice(0, 128);
+      if (clean && pageTitles.get(page) !== clean) {
+        pageTitles.set(page, clean);
+        if (!clientWs.closed) {
+          clientWs.sendJson({
+            type: "pagesChanged",
+            pages: describePages(),
+            activePageIndex,
+          });
+        }
+      }
+    });
+  }
+
+  function trackBackgroundPage(page) {
+    if (!page || bgPageCloseListeners.has(page)) return;
+    const onBgClose = () => {
+      bgPageCloseListeners.delete(page);
+      if (pendingFileChooser?.page === page) pendingFileChooser = null;
+      if (disposed || suspended || page === activePage) return;
+      const remaining = openPages();
+      const idx = activePage ? remaining.indexOf(activePage) : -1;
+      if (idx >= 0) {
+        activePageIndex = idx;
+      } else if (remaining.length > 0) {
+        activePageIndex = Math.min(activePageIndex, remaining.length - 1);
+      }
+      if (!clientWs.closed) {
+        clientWs.sendJson({
+          type: "pagesChanged",
+          pages: describePages(),
+          activePageIndex,
+        });
+      }
+    };
+    bgPageCloseListeners.set(page, onBgClose);
+    page.on?.("close", onBgClose);
+    refreshPageTitle(page);
+  }
+
+  function clearBackgroundPageListeners() {
+    for (const [pg, fn] of bgPageCloseListeners.entries()) {
+      pg.off?.("close", fn);
+    }
+    bgPageCloseListeners.clear();
   }
 
   function isGridTier() {
@@ -916,7 +972,7 @@ export function attachSessionStream({
     let rawCookies = [];
     try {
       if (typeof context.cookies === "function") {
-        rawCookies = (await withTimeout(context.cookies(origin ? [origin] : undefined), DOM_STORAGE_TIMEOUT_MS, [])) || [];
+        rawCookies = (await withTimeout(context.cookies(pageUrl && origin ? [pageUrl] : undefined), DOM_STORAGE_TIMEOUT_MS, [])) || [];
       }
     } catch {
       rawCookies = [];
@@ -986,7 +1042,7 @@ export function attachSessionStream({
       if (kind === "cookie") {
         const list =
           (typeof context.cookies === "function"
-            ? await withTimeout(context.cookies(origin ? [origin] : undefined), DOM_STORAGE_TIMEOUT_MS, [])
+            ? await withTimeout(context.cookies(pageUrl && origin ? [pageUrl] : undefined), DOM_STORAGE_TIMEOUT_MS, [])
             : []) || [];
         const match = list.find(
           (c) =>
@@ -1092,6 +1148,11 @@ export function attachSessionStream({
       activePage.off?.("close", pageCloseListener);
       pageCloseListener = null;
     }
+    if (activePage && pageFileChooserListener) {
+      activePage.off?.("filechooser", pageFileChooserListener);
+      pageFileChooserListener = null;
+    }
+    pendingFileChooser = null;
 
     const prevSession = cdpSession;
     cdpSession = null;
@@ -1138,6 +1199,7 @@ export function attachSessionStream({
     add("Page.frameNavigated", (params) => {
       if (disposed || !params?.frame || params.frame.parentId) return;
       clientWs.sendJson({ type: "navigated", url: String(params.frame.url || "") });
+      if (activePage) refreshPageTitle(activePage);
     });
 
     // 3-5. Console / Exception / Log
@@ -1288,6 +1350,7 @@ export function attachSessionStream({
     if (disposed || suspended || myGen !== attachGeneration) return;
 
     const pages = openPages();
+    for (const p of pages) trackBackgroundPage(p);
     if (pages.length === 0) {
       cleanup("No open pages in session");
       return;
@@ -1312,6 +1375,18 @@ export function attachSessionStream({
     supportsExtendedScreencast = true;
     bindCdpEvents(session);
 
+    pageFileChooserListener = (chooser) => {
+      if (disposed || suspended) return;
+      pendingFileChooser = { chooser, page: targetPage };
+      if (!clientWs.closed) {
+        clientWs.sendJson({
+          type: "fileChooserOpened",
+          multiple: Boolean(chooser?.isMultiple?.()),
+        });
+      }
+    };
+    activePage.on?.("filechooser", pageFileChooserListener);
+
     pageCloseListener = () => {
       if (disposed || suspended) return;
       const remaining = openPages();
@@ -1319,7 +1394,8 @@ export function attachSessionStream({
         cleanup("Active page closed");
         return;
       }
-      void attachToPage(0).then(() => {
+      const nextIdx = Math.min(activePageIndex, remaining.length - 1);
+      void attachToPage(nextIdx).then(() => {
         if (!disposed && !suspended) {
           clientWs.sendJson({
             type: "pagesChanged",
@@ -1332,6 +1408,11 @@ export function attachSessionStream({
     activePage.on?.("close", pageCloseListener);
 
     const vp = typeof activePage.viewportSize === "function" ? activePage.viewportSize() : null;
+    if (typeof activePage.title === "function") {
+      const quickTitle = await withTimeout(activePage.title().catch(() => ""), 200, "");
+      if (quickTitle) pageTitles.set(activePage, String(quickTitle).slice(0, 128));
+    }
+    if (disposed || suspended || myGen !== attachGeneration) return;
     clientWs.sendJson({
       type: "ready",
       pageIndex: activePageIndex,
@@ -1339,7 +1420,7 @@ export function attachSessionStream({
       pages: describePages(),
       viewport: vp || { width: 1280, height: 800 },
       viewerId,
-      capabilities: { ping: true, clipboard: true },
+      capabilities: { ping: true, clipboard: true, tabs: true, capturePng: true, upload: true, timeline: true },
     });
     if (started) {
       enableRequiredDomains();
@@ -1348,8 +1429,9 @@ export function attachSessionStream({
     }
   }
 
-  const onContextPage = () => {
+  const onContextPage = (newPg) => {
     if (disposed || suspended) return;
+    if (newPg) trackBackgroundPage(newPg);
     clientWs.sendJson({
       type: "pagesChanged",
       pages: describePages(),
@@ -1364,6 +1446,7 @@ export function attachSessionStream({
     suspended = true;
     attachGeneration += 1;
     context?.off?.("page", onContextPage);
+    clearBackgroundPageListeners();
     await detachCurrentCdp();
     activePage = null;
     activePageIndex = 0;
@@ -1384,6 +1467,7 @@ export function attachSessionStream({
     disposed = true;
     stopTelemetryTimer();
     context?.off?.("page", onContextPage);
+    clearBackgroundPageListeners();
     sentAtBySeq.clear();
     rttSamples = [];
     void detachCurrentCdp();
@@ -1898,6 +1982,158 @@ export function attachSessionStream({
       void handleSetViewport(msg);
       return;
     }
+    if (msg.type === "newPage") {
+      void (async () => {
+        const replyId = msg.id ?? null;
+        if (!isTakeoverHeld(viewerId)) {
+          clientWs.sendJson({
+            type: "pageCreated",
+            id: replyId,
+            error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before opening a new tab" },
+          });
+          return;
+        }
+        if (!context || typeof context.newPage !== "function" || suspended) {
+          clientWs.sendJson({ type: "pageCreated", id: replyId, error: { message: "Browser context unavailable" } });
+          return;
+        }
+        try {
+          notifyInputActivityThrottled();
+          const curVp = typeof activePage?.viewportSize === "function" ? activePage.viewportSize() : null;
+          const next = await context.newPage();
+          if (next.isClosed?.()) {
+            clientWs.sendJson({
+              type: "pageCreated",
+              id: replyId,
+              error: { code: ERROR_CODES.MAX_PAGES_EXCEEDED, message: "Maximum tabs per session reached" },
+            });
+            return;
+          }
+          await next.setViewportSize?.(curVp || { width: 1280, height: 800 }).catch(() => {});
+          trackBackgroundPage(next);
+          if (typeof msg.url === "string" && /^https?:\/\//i.test(msg.url.trim())) {
+            await next.goto(msg.url.trim(), { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
+          }
+          const updated = openPages();
+          const idx = Math.max(0, updated.indexOf(next));
+          getTakeoverJournal?.()?.recordTabEvent("opened", typeof next.url === "function" ? next.url() : "", idx);
+          await attachToPage(idx);
+          if (!disposed && !clientWs.closed) {
+            clientWs.sendJson({
+              type: "pageCreated",
+              id: replyId,
+              pageIndex: activePageIndex,
+              pages: describePages(),
+              error: null,
+            });
+          }
+        } catch (err) {
+          if (!disposed && !clientWs.closed) {
+            clientWs.sendJson({
+              type: "pageCreated",
+              id: replyId,
+              error: { message: err instanceof Error ? err.message : String(err) },
+            });
+          }
+        }
+      })();
+      return;
+    }
+    if (msg.type === "closePage") {
+      void (async () => {
+        const replyId = msg.id ?? null;
+        if (!isTakeoverHeld(viewerId)) {
+          clientWs.sendJson({
+            type: "pageClosed",
+            id: replyId,
+            error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before closing tabs" },
+          });
+          return;
+        }
+        const pages = openPages();
+        if (pages.length <= 1) {
+          clientWs.sendJson({
+            type: "pageClosed",
+            id: replyId,
+            error: { message: "Cannot close the last open tab; terminate the session instead" },
+          });
+          return;
+        }
+        const idx = msg.pageIndex !== undefined && msg.pageIndex !== null ? Number(msg.pageIndex) : activePageIndex;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= pages.length) {
+          clientWs.sendJson({ type: "pageClosed", id: replyId, error: { message: "Invalid tab index" } });
+          return;
+        }
+        try {
+          notifyInputActivityThrottled();
+          const target = pages[idx];
+          const closedUrl = typeof target.url === "function" ? target.url() : "";
+          getTakeoverJournal?.()?.recordTabEvent("closed", closedUrl, idx);
+          await target.close();
+          if (!disposed && !clientWs.closed) {
+            clientWs.sendJson({
+              type: "pageClosed",
+              id: replyId,
+              remaining: openPages().length,
+              pages: describePages(),
+              activePageIndex,
+              error: null,
+            });
+          }
+        } catch (err) {
+          if (!disposed && !clientWs.closed) {
+            clientWs.sendJson({
+              type: "pageClosed",
+              id: replyId,
+              error: { message: err instanceof Error ? err.message : String(err) },
+            });
+          }
+        }
+      })();
+      return;
+    }
+    if (msg.type === "capturePng") {
+      void (async () => {
+        const replyId = msg.id ?? null;
+        if (!cdpSession || disposed) {
+          clientWs.sendJson({ type: "pngCaptured", id: replyId, data: "", error: "No active page" });
+          return;
+        }
+        try {
+          const res = await withTimeout(
+            cdpSession.send("Page.captureScreenshot", { format: "png" }),
+            10_000,
+            null
+          );
+          if (disposed || clientWs.closed) return;
+          if (!res || typeof res.data !== "string" || !res.data) {
+            clientWs.sendJson({ type: "pngCaptured", id: replyId, data: "", error: "PNG capture failed" });
+            return;
+          }
+          clientWs.sendJson({ type: "pngCaptured", id: replyId, data: res.data, error: null });
+        } catch (err) {
+          if (!disposed && !clientWs.closed) {
+            clientWs.sendJson({
+              type: "pngCaptured",
+              id: replyId,
+              data: "",
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      })();
+      return;
+    }
+    if (msg.type === "getTimeline") {
+      const replyId = msg.id ?? null;
+      const events = typeof getActionHistory === "function" ? getActionHistory() : [];
+      clientWs.sendJson({
+        type: "timelineSnapshot",
+        id: replyId,
+        events: Array.isArray(events) ? events.slice(-200) : [],
+      });
+      return;
+    }
     if (msg.type === "start" || msg.type === "reconfigure") {
       const prevQuality = cfg.requestedQuality;
       const prevWidth = cfg.requestedMaxWidth;
@@ -2127,6 +2363,28 @@ export function attachSessionStream({
           at: String(action.at || new Date().toISOString()),
         });
       }
+    },
+    notifyTimelineEvent(event) {
+      if (!disposed && !clientWs.closed && event && typeof event === "object") {
+        clientWs.sendJson({
+          type: "timelineEvent",
+          event,
+        });
+      }
+    },
+    consumePendingFileChooser() {
+      if (!pendingFileChooser || pendingFileChooser.page?.isClosed?.()) {
+        pendingFileChooser = null;
+        return null;
+      }
+      const out = pendingFileChooser;
+      pendingFileChooser = null;
+      return out;
+    },
+    getActivePage() {
+      if (activePage && !activePage.isClosed?.()) return activePage;
+      const pages = openPages();
+      return pages[Math.min(activePageIndex, Math.max(0, pages.length - 1))] || null;
     },
     get activePageIndex() {
       return activePageIndex;

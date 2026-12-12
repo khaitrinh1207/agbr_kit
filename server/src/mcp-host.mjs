@@ -386,12 +386,28 @@ export class McpHost {
       }
       try {
         const allowLoopback = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
+        const cfg = session.contextConfig || {};
+        const pendingStorageState = cfg.storageState;
         const acquired = await this.pool.acquireContext({
           proxyUrl: session.proxyUrl,
           allowLoopbackNetwork: allowLoopback,
           timezoneId: session.timezoneId || "",
           locale: session.locale || "",
+          storageState: pendingStorageState,
+          device: cfg.device || "",
+          viewport: cfg.viewport,
+          userAgent: cfg.userAgent || "",
+          isMobile: cfg.isMobile,
+          hasTouch: cfg.hasTouch,
+          deviceScaleFactor: cfg.deviceScaleFactor,
+          colorScheme: cfg.colorScheme || "",
+          geolocation: cfg.geolocation,
+          permissions: cfg.permissions,
         });
+        // Consume one-shot storageState immediately so credentials/cookies are not retained in heap.
+        if (session.contextConfig && Object.prototype.hasOwnProperty.call(session.contextConfig, "storageState")) {
+          delete session.contextConfig.storageState;
+        }
         if (session.closed) {
           await acquired.release();
           releaseSlot();
@@ -425,12 +441,112 @@ export class McpHost {
     }
   }
 
+  async reapplyLoopbackPermission(session) {
+    if (!session || session.closed || !session.setLoopbackPermission) return;
+    const allow = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
+    if (allow) {
+      await this.#enqueueLoopbackPermission(session, true);
+    }
+  }
+
+  recordAction(session, entry) {
+    if (!session || !entry || typeof entry !== "object") return;
+    if (!Array.isArray(session.actionHistory)) {
+      session.actionHistory = [];
+    }
+    const item = {
+      kind: entry.kind === "takeover" ? "takeover" : "agent",
+      name: sanitizeLabel(entry.name || "", 64),
+      ...(entry.detail ? { detail: sanitizeLabel(entry.detail, 128) } : {}),
+      ...(entry.summary ? { summary: sanitizeLabel(entry.summary, 240) } : {}),
+      at: String(entry.at || new Date().toISOString()),
+    };
+    session.actionHistory.push(item);
+    if (session.actionHistory.length > 200) {
+      session.actionHistory.shift();
+    }
+    session.activeStream?.notifyTimelineEvent?.(item);
+  }
+
+  codeModeStats() {
+    if (this.codeExecutor && typeof this.codeExecutor.stats === "function") {
+      return this.codeExecutor.stats();
+    }
+    return { total: 0, idle: 0, queued: 0 };
+  }
+
   async resetSessionContext(
     session,
-    { timezoneId = "", locale = "", flushDownloads = null, onContextReplaced = null, ensureInitialPage = null } = {}
+    {
+      timezoneId = "",
+      locale = "",
+      storageState = undefined,
+      device = undefined,
+      viewport = undefined,
+      userAgent = undefined,
+      isMobile = undefined,
+      hasTouch = undefined,
+      deviceScaleFactor = undefined,
+      colorScheme = undefined,
+      geolocation = undefined,
+      permissions = undefined,
+      flushDownloads = null,
+      onContextReplaced = null,
+      ensureInitialPage = null,
+    } = {}
   ) {
     const resolvedTimezoneId = timezoneId || this.defaultTimezoneId || "";
     const resolvedLocale = locale || this.defaultLocale || "";
+    const applyContextConfig = () => {
+      const nextCfg = { ...(session.contextConfig || {}) };
+      if (device !== undefined) {
+        if (device === null || device === "") {
+          delete nextCfg.device;
+        } else {
+          nextCfg.device = String(device);
+        }
+      }
+      if (viewport !== undefined) {
+        if (viewport === null) delete nextCfg.viewport;
+        else nextCfg.viewport = viewport;
+      }
+      if (userAgent !== undefined) {
+        if (userAgent === null || userAgent === "") delete nextCfg.userAgent;
+        else nextCfg.userAgent = String(userAgent);
+      }
+      if (isMobile !== undefined) {
+        if (isMobile === null) delete nextCfg.isMobile;
+        else nextCfg.isMobile = Boolean(isMobile);
+      }
+      if (hasTouch !== undefined) {
+        if (hasTouch === null) delete nextCfg.hasTouch;
+        else nextCfg.hasTouch = Boolean(hasTouch);
+      }
+      if (deviceScaleFactor !== undefined) {
+        if (deviceScaleFactor === null) delete nextCfg.deviceScaleFactor;
+        else nextCfg.deviceScaleFactor = deviceScaleFactor;
+      }
+      if (colorScheme !== undefined) {
+        if (colorScheme === null || colorScheme === "") delete nextCfg.colorScheme;
+        else nextCfg.colorScheme = String(colorScheme);
+      }
+      if (geolocation !== undefined) {
+        if (geolocation === null) delete nextCfg.geolocation;
+        else nextCfg.geolocation = geolocation;
+      }
+      if (permissions !== undefined) {
+        if (permissions === null) delete nextCfg.permissions;
+        else nextCfg.permissions = permissions;
+      }
+      if (storageState !== undefined && storageState !== null) {
+        nextCfg.storageState = storageState;
+      } else {
+        delete nextCfg.storageState;
+      }
+      session.contextConfig = nextCfg;
+      return nextCfg;
+    };
+
     // Serialize concurrent resetSessionContext calls so two resets never race on context/slot teardown.
     while (session.resetInFlight) {
       await session.resetInFlight.catch(() => {});
@@ -457,11 +573,14 @@ export class McpHost {
     if (!session.context) {
       session.timezoneId = resolvedTimezoneId;
       session.locale = resolvedLocale;
+      const cfg = applyContextConfig();
       return {
         ok: true,
         reset: false,
         timezoneId: resolvedTimezoneId || null,
         locale: resolvedLocale || null,
+        ...(cfg.device ? { device: cfg.device } : {}),
+        ...(cfg.colorScheme ? { colorScheme: cfg.colorScheme } : {}),
       };
     }
 
@@ -499,6 +618,7 @@ export class McpHost {
 
       session.timezoneId = resolvedTimezoneId;
       session.locale = resolvedLocale;
+      const cfg = applyContextConfig();
 
       if (session.closed) {
         session.contextPromise = null;
@@ -520,12 +640,26 @@ export class McpHost {
       const allowLoopback = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
       let acquired;
       try {
+        const pendingStorageState = cfg.storageState;
         acquired = await this.pool.acquireContext({
           proxyUrl: session.proxyUrl,
           allowLoopbackNetwork: allowLoopback,
           timezoneId: session.timezoneId || "",
           locale: session.locale || "",
+          storageState: pendingStorageState,
+          device: cfg.device || "",
+          viewport: cfg.viewport,
+          userAgent: cfg.userAgent || "",
+          isMobile: cfg.isMobile,
+          hasTouch: cfg.hasTouch,
+          deviceScaleFactor: cfg.deviceScaleFactor,
+          colorScheme: cfg.colorScheme || "",
+          geolocation: cfg.geolocation,
+          permissions: cfg.permissions,
         });
+        if (session.contextConfig && Object.prototype.hasOwnProperty.call(session.contextConfig, "storageState")) {
+          delete session.contextConfig.storageState;
+        }
       } catch (err) {
         // Release the admission slot on failure because session.context is now null; next ensureContext acquires cleanly.
         session.contextPromise = null;
@@ -592,6 +726,8 @@ export class McpHost {
         reset: true,
         timezoneId: session.timezoneId || null,
         locale: session.locale || null,
+        ...(cfg.device ? { device: cfg.device } : {}),
+        ...(cfg.colorScheme ? { colorScheme: cfg.colorScheme } : {}),
       };
     };
 
@@ -659,10 +795,12 @@ export class McpHost {
       agentVersion: sanitizeLabel(agentVersion, MAX_AGENT_FIELD_LEN),
       timezoneId: timezoneId || "",
       locale: locale || "",
+      contextConfig: {},
       createdAt: new Date(now).toISOString(),
       lastActiveAt: new Date(now).toISOString(),
       lastAgentActivityAt: now,
       lastAction: null,
+      actionHistory: [],
       expiresAt: now + this.sessionTtlMs,
       viewerPinStartedAt: 0,
       lastViewerHeartbeatAt: 0,
@@ -727,6 +865,8 @@ export class McpHost {
               runCodeTimeoutMs: this.runCodeTimeoutMs,
               defaultTimezoneId: this.defaultTimezoneId,
               defaultLocale: this.defaultLocale,
+              reapplyLoopbackPermission: () => this.reapplyLoopbackPermission(session),
+              recordAction: (entry) => this.recordAction(session, entry),
               waitForTakeoverRelease: (opts) =>
                 this.waitForTakeoverRelease(session.id, session.clientId, {
                   ...opts,
@@ -1205,6 +1345,12 @@ export class McpHost {
         wake(true);
       }
       session.takeover.acquireWaiters.clear();
+      this.recordAction(session, {
+        kind: "takeover",
+        name: "takeover_acquired",
+        detail: "Human took control",
+        at: new Date().toISOString(),
+      });
       session.activeStream?.notifyTakeover(true, "acquired");
       return {
         active: true,
@@ -1329,6 +1475,13 @@ export class McpHost {
       if (!session.lastCompletedTakeover || record.takeoverId >= session.lastCompletedTakeover.takeoverId) {
         session.lastCompletedTakeover = record;
       }
+      this.recordAction(session, {
+        kind: "takeover",
+        name: "takeover_released",
+        detail: String(reason || "released"),
+        summary: record.humanActions?.summary || "",
+        at: record.releasedAt || new Date().toISOString(),
+      });
       if (waiters.length > 0) {
         let consumedCount = 0;
         for (const wake of waiters) {
@@ -1712,6 +1865,15 @@ export class McpHost {
     };
   }
 
+  async closeLiveSession(sessionId, clientId) {
+    const session = this.getSessionForClient(sessionId, clientId);
+    await this.closeSession(session.id);
+    return {
+      ok: true,
+      id: session.id,
+    };
+  }
+
   heartbeatLiveSessions(clientId, rawSessionIds) {
     if (!clientId) {
       throw new StructuredError({
@@ -1856,6 +2018,7 @@ export class McpHost {
               ? new Date(session.viewerPinStartedAt + this.viewerPinMaxMs).toISOString()
               : "",
           takeoverActive: session.takeover.active,
+          takeoverWaitActive: session.takeover.acquireWaiters.size > 0,
           hasContext: Boolean(session.context || session.resetInFlight),
           streamActive: Boolean(session.activeStream),
           hdActive: Boolean(session.activeStream?.isHd?.()),

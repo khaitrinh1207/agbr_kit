@@ -2402,3 +2402,205 @@ test("Live View real Chromium E2E: live.html <-> attachSessionStream <-> Chromiu
     server.close();
   }
 });
+
+test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeaders/filter/cURL, shortcuts modal, PNG capture, upload & close session", async () => {
+  const browser = await chromium.launch({ headless: true });
+  const closedIds = [];
+  const uploadedFiles = [];
+  const wsActions = [];
+  let sessions = [
+    {
+      id: "sess-w3",
+      sessionName: "Wave 3 Studio",
+      agentName: "antigravity",
+      toolMode: "code",
+      status: "live",
+      running: false,
+      takeoverActive: false,
+      takeoverWaitActive: false,
+      hasContext: true,
+      viewport: { width: 1280, height: 800 },
+      pages: [
+        { index: 0, url: "https://app.test/home", title: "Home" },
+        { index: 1, url: "https://app.test/settings", title: "Settings" },
+      ],
+      activePageIndex: 0,
+    },
+  ];
+  const frameBytes = await makeRealTestImageBytes(browser, 1280, 800, "#102030", "jpeg");
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    if (u.pathname === "/") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(LIVE_HTML.replaceAll("__AGBR_CSP_NONCE__", "w3-nonce"));
+      return;
+    }
+    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(LOGO_PNG);
+      return;
+    }
+    if (u.pathname === "/api/live/sessions") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ sessions, health: { ok: true, workers: { active: 1, warm: 1, max: 4 }, sessions: { active: sessions.length, queued: 0 }, memoryWorkingSetPct: 22, shmPct: 5, filesFreeMiB: 4096 } }));
+      return;
+    }
+    if (u.pathname === "/api/live/heartbeat") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, extended: sessions.map((s) => s.id), expired: [] }));
+      return;
+    }
+    if (u.pathname === "/api/live/takeover/sess-w3" && req.method === "POST") {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        const parsed = JSON.parse(body || "{}");
+        if (sessions[0]) sessions[0].takeoverActive = Boolean(parsed.active);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ active: Boolean(parsed.active) }));
+      });
+      return;
+    }
+    if (u.pathname === "/api/live/upload/sess-w3" && req.method === "POST") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        uploadedFiles.push({
+          filename: req.headers["x-agbr-filename"],
+          bytes: Buffer.concat(chunks).length,
+        });
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, attached: true, via: "file-input", name: "demo.txt", sizeBytes: 5 }));
+      });
+      return;
+    }
+    if (u.pathname === "/api/live/close/sess-w3" && req.method === "POST") {
+      closedIds.push("sess-w3");
+      sessions = [];
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, id: "sess-w3" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    const ws = acceptWebSocket(req, socket, head);
+    if (!ws) return;
+    ws.sendJson({
+      type: "ready",
+      pageIndex: 0,
+      url: "https://app.test/home",
+      pages: sessions[0]?.pages || [],
+      viewport: { width: 1280, height: 800 },
+      viewerId: "v-w3",
+      capabilities: { ping: true, clipboard: true, tabs: true, capturePng: true, upload: true, timeline: true },
+    });
+    ws.onText((raw) => {
+      const msg = JSON.parse(raw);
+      wsActions.push(msg.type);
+      if (msg.type === "start" || msg.type === "reconfigure") {
+        ws.sendRawFrame(encodeBinaryScreencastWsFrame({
+          seq: 1, flags: 0, codec: CODEC_JPEG,
+          deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1,
+          sentAtMs: Date.now(), base64Data: frameBytes.toString("base64"),
+        }));
+        if (msg.enableNetwork) {
+          ws.sendJson({
+            type: "net", reqId: "req-1", method: "GET", url: "https://app.test/api/orders",
+            status: 200, statusText: "OK", resourceType: "Fetch", durationMs: 42, encodedDataLength: 512,
+            reqHeaders: { accept: "application/json" }, resHeaders: { "content-type": "application/json", "x-trace": "t-9" },
+            hasPostData: false, postData: "", failed: false, ts: Date.now(),
+          });
+        }
+      } else if (msg.type === "newPage") {
+        const nextPages = [...(sessions[0]?.pages || []), { index: 2, url: "about:blank", title: "New Tab" }];
+        if (sessions[0]) sessions[0].pages = nextPages;
+        ws.sendJson({ type: "pageCreated", id: msg.id, pageIndex: 2, pages: nextPages, error: null });
+      } else if (msg.type === "closePage") {
+        const nextPages = (sessions[0]?.pages || []).filter((p) => p.index !== msg.pageIndex).map((p, i) => ({ ...p, index: i }));
+        if (sessions[0]) sessions[0].pages = nextPages;
+        ws.sendJson({ type: "pageClosed", id: msg.id, remaining: nextPages.length, pages: nextPages, activePageIndex: 0, error: null });
+      } else if (msg.type === "getTimeline") {
+        ws.sendJson({
+          type: "timelineSnapshot",
+          id: msg.id,
+          events: [
+            { kind: "agent", name: "goto", detail: "https://app.test/home", at: new Date().toISOString() },
+            { kind: "takeover", name: "takeover_released", summary: "Human clicked Submit", at: new Date().toISOString() },
+          ],
+        });
+      } else if (msg.type === "capturePng") {
+        ws.sendJson({ type: "pngCaptured", id: msg.id, data: frameBytes.toString("base64"), error: null });
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await ctx.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (e) => pageErrors.push(e.message));
+  try {
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector("#screen-canvas.visible", { timeout: 10_000 });
+
+    // 1. Keyboard shortcuts modal (?) opens and closes with Esc
+    await page.locator("#shortcuts-btn").click();
+    await page.waitForSelector("#shortcuts-modal.open");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#shortcuts-modal.open").count(), 0);
+
+    // 2. Open Inspector -> Network shows Response Headers & Copy as cURL, Timeline shows Agent + Human rows
+    await page.locator("#inspect-btn").click();
+    await page.locator('.insp-tab[data-itab="network"]').click();
+    await page.waitForSelector(".net-table tbody tr");
+    const netText = await page.locator(".net-detail").textContent();
+    assert.ok(netText.includes("Response Headers"), "Network detail must display Response Headers");
+    assert.ok(netText.includes("x-trace: t-9"), "Network detail must show response header values");
+    assert.ok(netText.includes("Copy as cURL"), "Network detail must show Copy as cURL button");
+
+    await page.locator('.insp-tab[data-itab="timeline"]').click();
+    await page.waitForSelector(".tl-row");
+    assert.equal(await page.locator(".tl-row").count(), 2);
+    assert.ok((await page.locator("#insp-timeline-list").textContent()).includes("Human clicked Submit"));
+    await page.locator("#close-inspector-btn").click();
+
+    // 3. PNG Capture button sends capturePng WS message
+    await page.locator("#screenshot-png-btn").click();
+    await page.waitForTimeout(100);
+    assert.ok(wsActions.includes("capturePng"), "PNG button must send capturePng over WS");
+
+    // 4. Takeover enables + new tab, tab close, and Takeover file upload
+    await page.locator("#takeover-btn").click();
+    await page.waitForSelector("#new-tab-btn");
+    assert.equal(await page.locator(".tab-btn").count(), 2);
+    await page.locator("#new-tab-btn").click();
+    await page.waitForFunction(() => document.querySelectorAll(".tab-btn").length === 3);
+    await page.locator(".tab-btn").nth(2).locator(".tab-close").click();
+    await page.waitForFunction(() => document.querySelectorAll(".tab-btn").length === 2);
+
+    // Upload file via #live-file-input
+    await page.locator("#live-file-input").setInputFiles({
+      name: "report.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("hello"),
+    });
+    await page.waitForFunction(() => document.getElementById("toast")?.textContent?.includes("Uploaded"));
+    assert.equal(uploadedFiles.length, 1);
+    assert.equal(uploadedFiles[0].bytes, 5);
+
+    // 5. Terminate session button in sidebar closes session cleanly
+    await page.locator('.session-row[data-session-id="sess-w3"]').hover();
+    await page.locator('.session-row[data-session-id="sess-w3"] .srow-act-close').click();
+    await page.waitForFunction(() => document.querySelectorAll(".session-row").length === 0);
+    assert.deepEqual(closedIds, ["sess-w3"]);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await ctx.close();
+    await browser.close();
+    server.close();
+  }
+});

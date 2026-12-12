@@ -78,8 +78,13 @@ export function createBrowserServer(options = {}) {
   const filesBaseDir =
     options.filesBaseDir || process.env.AGBR_FILES_DIR || process.env.AGBR_FILES_ROOT || "/run/agbr-files";
 
-  const files = options.files || new FileStagingStore({ baseDir: filesBaseDir });
   const admission = options.admission || new AdmissionController({ filesDir: filesBaseDir });
+  const files =
+    options.files ||
+    new FileStagingStore({
+      baseDir: filesBaseDir,
+      minFreeMiB: admission.minFilesFreeMiB,
+    });
   const trustStore = options.trustStore || new LoopbackTrustStore();
   const loopbackCaPath = options.loopbackCaPath || path.join(path.dirname(socketPath), "loopback-ca.pem");
   const pool =
@@ -147,6 +152,9 @@ export function createBrowserServer(options = {}) {
     if (snap.thresholds && typeof snap.thresholds === "object") {
       payload.thresholds = snap.thresholds;
     }
+    if (typeof mcpHost.codeModeStats === "function") {
+      payload.codeMode = mcpHost.codeModeStats();
+    }
     return payload;
   }
 
@@ -193,7 +201,10 @@ export function createBrowserServer(options = {}) {
     if (req.method === "POST" && pathname === "/internal/loopback-ca") {
       const body = await readJsonBody(req, { maxBytes: 64 * 1024, emptyValue: {} });
       const runSync = async () => {
-        const installRes = trustStore.installPEM(body.certPem);
+        const installRes =
+          typeof trustStore.installPEMAsync === "function"
+            ? await trustStore.installPEMAsync(body.certPem)
+            : trustStore.installPEM(body.certPem);
         const fingerprint =
           installRes.fingerprint ||
           crypto.createHash("sha256").update(`${String(body.certPem || "").trim()}\n`).digest("hex");
@@ -320,6 +331,92 @@ export function createBrowserServer(options = {}) {
       sendJsonResponse(res, {
         statusCode: 200,
         payload: result,
+        headers: { "Cache-Control": "no-store" },
+      });
+      return;
+    }
+
+    const closeMatch = pathname.match(/^\/api\/live\/close\/([^/]+)$/);
+    if (req.method === "POST" && closeMatch) {
+      const sessionId = decodePathSegment(closeMatch[1]);
+      const result = await mcpHost.closeLiveSession(sessionId, clientId);
+      sendJsonResponse(res, {
+        statusCode: 200,
+        payload: result,
+        headers: { "Cache-Control": "no-store" },
+      });
+      return;
+    }
+
+    const liveUploadMatch = pathname.match(/^\/api\/live\/upload\/([^/]+)$/);
+    if (req.method === "POST" && liveUploadMatch) {
+      const sessionId = decodePathSegment(liveUploadMatch[1]);
+      const session = mcpHost.getSessionForClient(sessionId, clientId);
+      const viewerId = String(url.searchParams.get("viewerId") || "").trim();
+      if (
+        !session.takeover.active ||
+        !session.takeover.ready ||
+        (viewerId && session.takeover.viewerId && session.takeover.viewerId !== viewerId)
+      ) {
+        throw new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP,
+          code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
+          message: "Take control before uploading files from Live View",
+          httpStatus: 409,
+        });
+      }
+      const entry = await files.stageUploadRequest(req, sessionId);
+      let attached = false;
+      let via = "staged";
+      const streamChooser = session.activeStream?.consumePendingFileChooser?.() || null;
+      const cmChooser =
+        !streamChooser &&
+        session.codeModeSession?.pendingFileChooser &&
+        !session.codeModeSession.pendingFileChooser.page?.isClosed?.()
+          ? session.codeModeSession.pendingFileChooser
+          : null;
+      if (streamChooser?.chooser) {
+        await streamChooser.chooser.setFiles([entry.remotePath]);
+        attached = true;
+        via = "filechooser";
+      } else if (cmChooser?.chooser) {
+        session.codeModeSession.pendingFileChooser = null;
+        await cmChooser.chooser.setFiles([entry.remotePath]);
+        attached = true;
+        via = "filechooser";
+      } else {
+        const activePg =
+          session.activeStream?.getActivePage?.() ||
+          session.context?.pages?.().filter((p) => !p.isClosed?.())[session.activePageIndex || 0] ||
+          null;
+        if (activePg && typeof activePg.locator === "function") {
+          const focused = activePg.locator('input[type="file"]:focus');
+          if ((await focused.count().catch(() => 0)) === 1) {
+            await focused.setInputFiles([entry.remotePath], { timeout: 5_000 });
+            attached = true;
+            via = "focused-input";
+          } else {
+            const allInputs = activePg.locator('input[type="file"]');
+            const totalInputs = await allInputs.count().catch(() => 0);
+            if (totalInputs === 1) {
+              await allInputs.first().setInputFiles([entry.remotePath], { timeout: 5_000 });
+              attached = true;
+              via = "file-input";
+            }
+          }
+        }
+      }
+      mcpHost.touchTakeover(session);
+      sendJsonResponse(res, {
+        statusCode: 201,
+        payload: {
+          ok: true,
+          attached,
+          via,
+          name: entry.name,
+          handleId: entry.handleId,
+          sizeBytes: entry.sizeBytes,
+        },
         headers: { "Cache-Control": "no-store" },
       });
       return;
@@ -529,6 +626,7 @@ export function createBrowserServer(options = {}) {
         session.takeover.active && session.takeover.ready && session.takeover.viewerId === viewerId
           ? session.takeover.journal
           : null,
+      getActionHistory: () => session.actionHistory || [],
       onDispose: () => {
         if (session.activeStream === streamHandle) {
           session.activeStream = null;
@@ -544,8 +642,8 @@ export function createBrowserServer(options = {}) {
   const server = http.createServer((req, res) => {
     handleHttpRequest(req, res).catch((err) => sendStructuredError(res, err));
   });
-  // Keep requestTimeout above MAX_TAKEOVER_WAIT_MS (300s) so full-budget takeover-wait requests do not hit Node's 300s default.
-  server.requestTimeout = 315_000;
+  // Keep requestTimeout above both MAX_TAKEOVER_WAIT_MS (300s) and RUN_CODE_TIMEOUT_MS.
+  server.requestTimeout = Math.max(315_000, (mcpHost.runCodeTimeoutMs || 60_000) + 15_000);
   server.on("upgrade", handleLiveStreamUpgrade);
 
   async function start() {
@@ -577,7 +675,22 @@ export function createBrowserServer(options = {}) {
     await mcpHost.close();
     admission.close();
     await pool.close();
-    await new Promise((resolve) => server.close(() => resolve()));
+    server.closeIdleConnections?.();
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(forceTimer);
+        resolve();
+      };
+      const forceTimer = setTimeout(() => {
+        server.closeAllConnections?.();
+        finish();
+      }, 2_000);
+      forceTimer.unref?.();
+      server.close(finish);
+    });
     try {
       fs.unlinkSync(socketPath);
     } catch {

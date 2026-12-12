@@ -10,7 +10,7 @@ const DEFAULT_CPU_BUDGET_MS = 2_000;
 const DEFAULT_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_OPS = 200;
 const MAX_INTERRUPT_TICKS = 500_000;
-const MAX_RPC_ARGS_BYTES = 256 * 1024;
+const MAX_RPC_ARGS_BYTES = 1024 * 1024;
 const MAX_RESULT_JSON_BYTES = 4 * 1024 * 1024;
 const MAX_CONSOLE_ENTRIES = 100;
 const MAX_CONSOLE_BYTES = 16 * 1024;
@@ -139,18 +139,21 @@ const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
     return false;
   }
 
-  // Maps pattern/target-accepting SDK methods to the argument index that accepts RegExp values.
-  const PATTERN_ARG_INDEX = objectCreate(null);
+  // Maps pattern/target-accepting SDK methods to the argument indices that accept RegExp values.
+  const PATTERN_ARG_INDICES = objectCreate(null);
   const patternArg0 = [
     "snapshot", "text", "html", "value", "attr", "count", "isVisible",
-    "screenshot", "click", "fill", "type", "select", "check", "hover",
-    "scroll", "setInputFiles", "waitFor",
-    "waitForURL", "waitForResponse", "waitForText", "saveResponseBody"
+    "allTexts", "allAttrs", "boundingBox", "isChecked", "isDisabled", "isEditable",
+    "screenshot", "click", "dblclick", "fill", "type", "clear", "focus",
+    "select", "check", "hover", "scroll", "setInputFiles", "waitFor",
+    "waitForURL", "waitForResponse", "waitForText", "saveResponseBody",
+    "clearCookies", "mockRoute", "abortRoute", "modifyRoute", "unroute", "network"
   ];
   for (let i = 0; i < patternArg0.length; i += 1) {
-    PATTERN_ARG_INDEX[patternArg0[i]] = 0;
+    PATTERN_ARG_INDICES[patternArg0[i]] = [0];
   }
-  PATTERN_ARG_INDEX.press = 1;
+  PATTERN_ARG_INDICES.press = [1];
+  PATTERN_ARG_INDICES.dragAndDrop = [0, 1];
 
   function serializeEvalFunction(fn) {
     const raw = strTrim.call(fnToString.call(fn));
@@ -250,7 +253,7 @@ const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
   }
 
   return function serializeRpcArgs(methodName, args) {
-    const patternPos = PATTERN_ARG_INDEX[methodName];
+    const patternPositions = PATTERN_ARG_INDICES[methodName];
     const seen = new IntrinsicSet();
     const out = [];
     for (let i = 0; i < args.length; i += 1) {
@@ -262,7 +265,15 @@ const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
         }
         throw new IntrinsicTypeError("browser." + methodName + "() does not accept function arguments (only browser.eval(fn, arg?) accepts a function as arg 0)");
       }
-      const allowRegExp = patternPos !== undefined && i === patternPos;
+      let allowRegExp = false;
+      if (patternPositions) {
+        for (let p = 0; p < patternPositions.length; p += 1) {
+          if (patternPositions[p] === i) {
+            allowRegExp = true;
+            break;
+          }
+        }
+      }
       const cloned = cloneValue(arg, 0, methodName, allowRegExp, seen);
       out[i] = cloned === undefined ? null : cloned;
     }
@@ -431,14 +442,23 @@ async function runExecution(msg) {
     parentPort.postMessage({ type: "done", execId, ok: true, result, logs, dirty: false });
   }
 
-  function finishError(message, errorCode = "tool_execution_failed", forceRecycle = false) {
+  function finishError(message, errorCode = "tool_execution_failed", forceRecycle = false, errorMeta = null) {
     if (finished) return;
     finished = true;
     const msgText = String(message);
     const dirty = forceRecycle || cpuLimitHit || /out of memory/i.test(msgText);
     // Recycle worker thread after interrupt/OOM/abort instead of risking JS_FreeRuntime abort().
     disposeAll(dirty);
-    parentPort.postMessage({ type: "done", execId, ok: false, error: msgText, errorCode, logs, dirty });
+    parentPort.postMessage({
+      type: "done",
+      execId,
+      ok: false,
+      error: msgText,
+      errorCode,
+      ...(errorMeta ? { errorMeta } : {}),
+      logs,
+      dirty,
+    });
   }
 
   function formatVmError(errHandle) {
@@ -484,11 +504,10 @@ async function runExecution(msg) {
     }
   }
 
-  function toGuestHandle(value) {
-    if (value === null) return vm.null;
-    if (value === undefined) return vm.undefined;
-    const jsonText = JSON.stringify(value);
-    if (jsonText.length > MAX_RESULT_JSON_BYTES) {
+  function toGuestHandleFromJson(jsonText) {
+    if (jsonText === undefined || jsonText === "undefined") return vm.undefined;
+    if (jsonText === "null") return vm.null;
+    if (Buffer.byteLength(jsonText, "utf8") > MAX_RESULT_JSON_BYTES) {
       throw new Error("RPC return value exceeds 4 MiB guest materialization limit");
     }
     const strHandle = vm.newString(jsonText);
@@ -505,6 +524,21 @@ async function runExecution(msg) {
     }
   }
 
+  function extractErrorMeta(errHandle) {
+    try {
+      const metaHandle = vm.getProp(errHandle, "__agbrMeta");
+      try {
+        if (vm.typeof(metaHandle) !== "string") return null;
+        const parsed = JSON.parse(vm.getString(metaHandle));
+        return parsed && typeof parsed === "object" ? parsed : null;
+      } finally {
+        metaHandle.dispose();
+      }
+    } catch {
+      return null;
+    }
+  }
+
   function flushPendingFinish() {
     if (!pendingFinish || finished) return false;
     const pf = pendingFinish;
@@ -512,7 +546,7 @@ async function runExecution(msg) {
     if (pf.ok) {
       finishSuccess(pf.result);
     } else {
-      finishError(pf.error, pf.errorCode);
+      finishError(pf.error, pf.errorCode, false, pf.errorMeta || null);
     }
     return true;
   }
@@ -544,12 +578,19 @@ async function runExecution(msg) {
     }
     if (!finished && cpuLimitHit) {
       finishError(`Guest script exceeded CPU budget (${cpuBudgetMs}ms)`, "run_code_timeout");
+      return;
+    }
+    if (!finished && !pendingFinish && pendingDeferreds.size === 0 && !runtime.hasPendingJob()) {
+      finishError(
+        "Guest script returned a Promise that never settled (no pending browser operations)",
+        "tool_execution_failed"
+      );
     }
   }
 
   // Install bounded console object inside guest realm.
   const consoleObj = trackHandle(vm.newObject());
-  for (const level of ["log", "info", "warn", "error"]) {
+  for (const level of ["log", "info", "warn", "error", "debug"]) {
     const fn = trackHandle(
       vm.newFunction(level, (...argHandles) => {
         if (logs.length >= MAX_CONSOLE_ENTRIES || logBytes >= MAX_CONSOLE_BYTES) return;
@@ -563,7 +604,7 @@ async function runExecution(msg) {
           }
         });
         const text = parts.join(" ").slice(0, 1024);
-        logBytes += text.length;
+        logBytes += Buffer.byteLength(text, "utf8");
         logs.push({ level, text });
       })
     );
@@ -649,13 +690,14 @@ async function runExecution(msg) {
         ok: false,
         error: cpuLimitHit ? `Guest script exceeded CPU budget (${cpuBudgetMs}ms)` : formatVmError(errHandle),
         errorCode: cpuLimitHit ? "run_code_timeout" : "tool_execution_failed",
+        errorMeta: cpuLimitHit ? null : extractErrorMeta(errHandle),
       };
     })
   );
 
   activeExecution = {
     execId,
-    handleRpcResult({ callId, ok, valueJson, errorMessage }) {
+    handleRpcResult({ callId, ok, valueJson, errorMessage, errorMeta }) {
       if (finished) return;
       const entry = pendingDeferreds.get(callId);
       if (!entry) return;
@@ -664,12 +706,16 @@ async function runExecution(msg) {
       beginSlice();
       try {
         if (ok) {
-          const parsed = valueJson === undefined || valueJson === "undefined" ? undefined : JSON.parse(valueJson);
-          const valHandle = parsed === undefined ? vm.undefined : toGuestHandle(parsed);
+          const valHandle = toGuestHandleFromJson(valueJson);
           entry.deferred.resolve(valHandle);
           if (valHandle !== vm.undefined && valHandle !== vm.null) valHandle.dispose();
         } else {
           const errHandle = vm.newError(String(errorMessage || "Browser operation failed"));
+          if (errorMeta && typeof errorMeta === "object") {
+            const metaStr = vm.newString(JSON.stringify(errorMeta));
+            vm.setProp(errHandle, "__agbrMeta", metaStr);
+            metaStr.dispose();
+          }
           entry.deferred.reject(errHandle);
           errHandle.dispose();
         }

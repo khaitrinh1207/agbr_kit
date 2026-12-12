@@ -874,3 +874,122 @@ test("attachSessionStream masks network URL/postData secrets, answers ping/pong,
 
   handle.cleanup("done");
 });
+
+test("Wave 3 stream: newPage/closePage Takeover gating, capturePng, timeline snapshot/events, background tab close, and full-URL cookies", async () => {
+  let takeoverHeld = false;
+  let lastCookieUrls = null;
+  const makeMockPage = (urlStr, titleStr) => {
+    const evs = new Map();
+    let closed = false;
+    return {
+      url: () => urlStr,
+      title: async () => titleStr,
+      isClosed: () => closed,
+      viewportSize: () => ({ width: 1280, height: 800 }),
+      setViewportSize: async () => {},
+      on: (e, fn) => {
+        const arr = evs.get(e) || [];
+        arr.push(fn);
+        evs.set(e, arr);
+      },
+      off: (e, fn) => {
+        const arr = evs.get(e) || [];
+        evs.set(e, arr.filter((x) => x !== fn));
+      },
+      close: async () => {
+        closed = true;
+        for (const fn of [...(evs.get("close") || [])]) fn();
+      },
+    };
+  };
+
+  const p0 = makeMockPage("https://app.test/sub/path", "Sub Page");
+  const pages = [p0];
+  const ctxEvs = new Map();
+  const cdp = new EventEmitter();
+  cdp.send = async (method, params) => {
+    if (method === "Page.captureScreenshot" && params?.format === "png") {
+      return { data: Buffer.from("FAKE_PNG").toString("base64") };
+    }
+    return {};
+  };
+  cdp.detach = async () => {};
+  const context = {
+    pages: () => pages.filter((p) => !p.isClosed()),
+    on: (e, fn) => {
+      const arr = ctxEvs.get(e) || [];
+      arr.push(fn);
+      ctxEvs.set(e, arr);
+    },
+    off: (e, fn) => {
+      const arr = ctxEvs.get(e) || [];
+      ctxEvs.set(e, arr.filter((x) => x !== fn));
+    },
+    newPage: async () => {
+      const next = makeMockPage("about:blank", "New Tab");
+      pages.push(next);
+      for (const fn of ctxEvs.get("page") || []) fn(next);
+      return next;
+    },
+    cookies: async (urls) => {
+      lastCookieUrls = urls;
+      return [{ name: "sid", value: "x", domain: "app.test", path: "/sub", httpOnly: true, secure: true }];
+    },
+    newCDPSession: async () => cdp,
+  };
+
+  const history = [{ kind: "agent", name: "goto", detail: "https://app.test/sub/path", at: "2026-01-01T00:00:00Z" }];
+  const ws = makeMockClientWs();
+  const handle = attachSessionStream({
+    clientWs: ws,
+    context,
+    viewerId: "v-w3",
+    isTakeoverHeld: () => takeoverHeld,
+    getActionHistory: () => history,
+    initialFrameFallbackMs: 60_000,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+
+  // 1. Storage snapshot queries full pageUrl (not truncated origin) so path-scoped cookies work!
+  ws.emitText({ type: "getStorageSnapshot", id: 10 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(lastCookieUrls, ["https://app.test/sub/path"]);
+
+  // 2. capturePng & getTimeline work in read-only mode
+  ws.emitText({ type: "capturePng", id: 11 });
+  ws.emitText({ type: "getTimeline", id: 12 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(ws.sentJson.some((m) => m.type === "pngCaptured" && m.id === 11 && m.data === Buffer.from("FAKE_PNG").toString("base64")));
+  const tl = ws.sentJson.find((m) => m.type === "timelineSnapshot" && m.id === 12);
+  assert.equal(tl?.events?.length, 1);
+  handle.notifyTimelineEvent({ kind: "takeover", name: "takeover_acquired", at: "2026-01-01T00:00:05Z" });
+  assert.ok(ws.sentJson.some((m) => m.type === "timelineEvent" && m.event?.name === "takeover_acquired"));
+
+  // 3. newPage / closePage rejected when Takeover is not held
+  ws.emitText({ type: "newPage", id: 13 });
+  ws.emitText({ type: "closePage", id: 14, pageIndex: 0 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(ws.sentJson.some((m) => m.type === "pageCreated" && m.id === 13 && m.error?.code === "human_takeover_active"));
+  assert.ok(ws.sentJson.some((m) => m.type === "pageClosed" && m.id === 14 && m.error?.code === "human_takeover_active"));
+
+  // 4. Takeover held: cannot close last remaining tab, CAN open new tab, CAN close background tab
+  takeoverHeld = true;
+  ws.emitText({ type: "closePage", id: 15, pageIndex: 0 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(ws.sentJson.some((m) => m.type === "pageClosed" && m.id === 15 && /last open tab/i.test(m.error?.message || "")));
+
+  ws.emitText({ type: "newPage", id: 16 });
+  await new Promise((r) => setTimeout(r, 30));
+  const created = ws.sentJson.find((m) => m.type === "pageCreated" && m.id === 16);
+  assert.equal(created?.error, null);
+  assert.equal(created?.pages?.length, 2);
+
+  // Closing background tab 0 emits pagesChanged and preserves remaining tab
+  ws.emitText({ type: "closePage", id: 17, pageIndex: 0 });
+  await new Promise((r) => setTimeout(r, 30));
+  const closedMsg = ws.sentJson.find((m) => m.type === "pageClosed" && m.id === 17);
+  assert.equal(closedMsg?.error, null);
+  assert.equal(closedMsg?.remaining, 1);
+
+  handle.cleanup("done");
+});

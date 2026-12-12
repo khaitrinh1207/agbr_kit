@@ -743,6 +743,13 @@ func (s *Server) handleLiveAPI(w http.ResponseWriter, r *http.Request) {
 			s.writeIdleClosedJSON(w, http.StatusGone)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/api/live/upload/") {
+			if r.ContentLength > protocol.MaxUploadFileBytes {
+				http.Error(w, "Uploaded file exceeds 50 MiB limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, protocol.MaxUploadFileBytes)
+		}
 	} else if isWebSocketUpgrade(r) {
 		wsState, ok := s.tryEnterWS()
 		if !ok {
@@ -906,7 +913,7 @@ func isLivePostRoute(p string) bool {
 		return true
 	}
 	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
-	if len(parts) == 4 && parts[0] == "api" && parts[1] == "live" && (parts[2] == "takeover" || parts[2] == "rename") {
+	if len(parts) == 4 && parts[0] == "api" && parts[1] == "live" && (parts[2] == "takeover" || parts[2] == "rename" || parts[2] == "close" || parts[2] == "upload") {
 		seg := parts[3]
 		return seg != "" && seg != "." && seg != ".." && !strings.ContainsAny(seg, "/\\")
 	}

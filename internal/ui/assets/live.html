@@ -507,6 +507,12 @@
   .srow-hover-actions .srow-act-pin.is-pinned {
     background: var(--accent-soft); border-color: var(--line-focus); color: var(--accent); font-weight: 650;
   }
+  .srow-hover-actions .srow-act-close {
+    color: var(--text-muted); padding: 0 5px; font-weight: 700;
+  }
+  .srow-hover-actions .srow-act-close:hover {
+    background: var(--rose-soft); color: var(--rose-text); border-color: rgba(251, 113, 133, 0.36);
+  }
 
   .rename-input {
     width: 100%; height: 22px; padding: 0 6px; font: inherit; font-size: 12.5px; font-weight: 600;
@@ -592,6 +598,37 @@
     background: var(--accent-soft); color: var(--accent);
   }
   .tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tab-close {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 15px; height: 15px; border-radius: 4px; margin-left: 2px;
+    font-size: 12px; line-height: 1; color: var(--text-muted); flex-shrink: 0;
+    transition: background 120ms var(--ease-ui), color 120ms var(--ease-ui);
+  }
+  .tab-close:hover { background: var(--rose-soft); color: var(--rose-text); }
+  .tab-new-btn {
+    border: 1px solid transparent; background: transparent; color: var(--text-muted);
+    width: 24px; height: 24px; border-radius: 7px; cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 500;
+    transition: background 150ms var(--ease-ui), color 150ms var(--ease-ui), border-color 150ms var(--ease-ui);
+  }
+  .tab-new-btn:hover { background: var(--bg-hover); color: var(--text); border-color: var(--line); }
+  .nav-tools { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
+  .nav-tools .btn-sm.btn-icon { border-radius: 9999px; height: 26px; width: 26px; }
+  .btn-rec-video.is-recording {
+    background: var(--rose-soft); border-color: rgba(251, 113, 133, 0.48); color: var(--rose-text);
+  }
+  .btn-rec-video.is-recording svg.ic { fill: currentColor; }
+  .btn-upload-highlight {
+    background: var(--amber-soft); border-color: rgba(251, 191, 36, 0.48); color: var(--amber-text);
+  }
+  .file-drop-overlay {
+    display: none; position: absolute; inset: 12px; z-index: 9;
+    border: 2px dashed var(--amber); border-radius: 10px;
+    background: rgba(15, 18, 29, 0.78); backdrop-filter: blur(8px);
+    align-items: center; justify-content: center; flex-direction: column; gap: 6px;
+    color: var(--amber-text); font-weight: 650; font-size: 13px; pointer-events: none;
+  }
+  .browser-viewport.file-drag-over .file-drop-overlay { display: flex; }
 
   .nav-row {
     height: 34px; display: flex; align-items: center; gap: 6px; padding: 0 10px;
@@ -1118,15 +1155,65 @@
 
   /* --- On-Demand Inspector Drawer (Collapsed by default) --- */
   .inspector {
-    display: none; flex-direction: column; flex-shrink: 0;
+    display: none; flex-direction: column; flex-shrink: 0; position: relative;
     background: var(--bg-chrome); border-top: 1px solid var(--line-strong);
-    height: 256px; min-height: 160px; max-height: 60vh;
+    height: 256px; min-height: 140px; max-height: 75vh;
   }
   .inspector.open { display: flex; }
+  .inspector-resizer {
+    position: absolute; top: -4px; left: 0; right: 0; height: 8px;
+    cursor: ns-resize; z-index: 6;
+  }
+  .inspector-resizer:hover, .inspector-resizer.dragging {
+    background: linear-gradient(to bottom, transparent 2px, var(--accent) 3px, var(--accent) 5px, transparent 6px);
+  }
   .content-split.dock-right .inspector {
     border-top: none; border-left: 1px solid var(--line-strong);
-    height: auto; max-height: none; width: clamp(380px, 40%, 460px);
+    height: auto !important; max-height: none; width: clamp(380px, 40%, 460px); min-width: 340px; max-width: 70vw;
   }
+  .content-split.dock-right .insp-tab-long { display: none; }
+  .content-split.dock-right .inspector-resizer {
+    top: 0; bottom: 0; left: -4px; right: auto; width: 8px; height: auto;
+    cursor: ew-resize;
+  }
+  .content-split.dock-right .inspector-resizer:hover,
+  .content-split.dock-right .inspector-resizer.dragging {
+    background: linear-gradient(to right, transparent 2px, var(--accent) 3px, var(--accent) 5px, transparent 6px);
+  }
+  .insp-filter-input {
+    height: 22px; width: 150px; padding: 0 8px; border-radius: 9999px;
+    border: 1px solid var(--line); background: var(--bg-input); color: var(--text);
+    font: inherit; font-size: 11px; flex-shrink: 0;
+  }
+  .insp-filter-input:focus { outline: none; border-color: var(--line-focus); background: var(--bg-elevated); }
+  .tl-row {
+    display: flex; align-items: baseline; gap: 10px; padding: 6px 12px;
+    border-bottom: 1px solid var(--line); font-size: 11.5px;
+  }
+  .tl-row.is-takeover { background: var(--amber-soft); }
+  .tl-badge {
+    font-size: 9.5px; font-weight: 700; text-transform: uppercase; padding: 1px 6px; border-radius: 9999px;
+    background: var(--bg-input); border: 1px solid var(--line); color: var(--text-secondary); flex-shrink: 0;
+  }
+  .tl-row.is-takeover .tl-badge { color: var(--amber-text); border-color: rgba(251, 191, 36, 0.36); }
+  .tl-name { font-weight: 650; color: var(--text); flex-shrink: 0; }
+  .tl-detail { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  .net-detail-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .modal-backdrop {
+    display: none; position: fixed; inset: 0; z-index: 60;
+    background: rgba(5, 7, 12, 0.62); backdrop-filter: blur(4px);
+    align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .shortcuts-card {
+    width: min(460px, 100%); background: var(--bg-popover); border: 1px solid var(--line-strong);
+    border-radius: 13px; box-shadow: var(--shadow-popover); overflow: hidden; color: var(--text);
+  }
+  .shortcuts-grid {
+    padding: 12px 14px; display: grid; grid-template-columns: 1fr auto; gap: 8px 16px; font-size: 12px;
+    align-items: center;
+  }
+  .shortcuts-desc { color: var(--text-secondary); }
   .content-split.dock-right .inspector-bar { padding: 0 6px; gap: 2px; }
   .content-split.dock-right .insp-tab { padding: 0 5px; font-size: 11px; gap: 4px; }
   .content-split.dock-right .insp-target { display: none; }
@@ -1549,8 +1636,11 @@
         <svg class="ic vps-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
       </button>
 
-      <button class="btn btn-inspect" id="inspect-btn" type="button" title="Console, Network &amp; Storage Inspector">
+      <button class="btn btn-inspect" id="inspect-btn" type="button" title="Console, Network, Storage &amp; Timeline Inspector (Alt+I)">
         Inspect <span class="count-pill hidden" id="err-badge">0</span>
+      </button>
+      <button class="btn btn-ghost btn-icon" id="shortcuts-btn" type="button" title="Keyboard Shortcuts (?)" aria-label="Keyboard Shortcuts">
+        <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
       </button>
       <button class="btn btn-ghost btn-icon" id="theme-btn" type="button" title="Switch Theme" aria-label="Switch Theme">
         <svg class="ic" id="theme-ic-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
@@ -1617,8 +1707,23 @@
               <option value="1440x900">1440×900</option>
               <option value="1920x1080">1920×1080</option>
               <option value="390x844">390×844</option>
+              <option value="custom">Custom…</option>
             </select>
             <svg class="ic select-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </div>
+          <div class="nav-tools">
+            <button class="btn btn-ghost btn-sm btn-icon" id="upload-file-btn" type="button" title="Upload file to page (Takeover)" aria-label="Upload file" disabled>
+              <svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            </button>
+            <button class="btn btn-ghost btn-sm btn-icon" id="screenshot-png-btn" type="button" title="Save lossless PNG screenshot (Alt+S)" aria-label="Save PNG screenshot" disabled>
+              <svg class="ic" viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+            </button>
+            <button class="btn btn-ghost btn-sm btn-icon btn-rec-video" id="record-webm-btn" type="button" title="Record stream to WebM" aria-label="Record WebM" aria-pressed="false" disabled>
+              <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg>
+            </button>
+            <button class="btn btn-ghost btn-sm btn-icon" id="fullscreen-btn" type="button" title="Fullscreen (Alt+F)" aria-label="Toggle Fullscreen">
+              <svg class="ic" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+            </button>
           </div>
         </div>
       </div>
@@ -1628,6 +1733,7 @@
           <div class="browser-window hidden-window" id="focus-browser-window">
             <div class="browser-viewport screen-surface" id="focus-browser-viewport">
               <canvas id="screen-canvas" width="1280" height="800"></canvas>
+              <div class="file-drop-overlay" id="file-drop-overlay">Drop file to upload into browser</div>
               <div class="tile-scrim" aria-hidden="true"></div>
               <div class="tile-dock dock-primary" id="focus-dock" role="toolbar" aria-label="Screen controls">
                 <button class="dock-btn dock-btn-cta btn-takeover" id="takeover-btn" type="button" aria-label="Take Control" aria-pressed="false" data-tip="Take Control" disabled>
@@ -1657,10 +1763,12 @@
         <section class="grid-stage layout-spotlight" id="grid-stage"></section>
 
         <section class="inspector" id="inspector" aria-label="Inspector">
+          <div class="inspector-resizer" id="inspector-resizer" aria-hidden="true" title="Drag to resize Inspector"></div>
           <div class="inspector-bar">
             <button class="insp-tab active" type="button" data-itab="console">Console <span class="count-pill hidden" id="insp-err-pill">0</span></button>
             <button class="insp-tab" type="button" data-itab="network">Network <span class="dot dot-muted" id="insp-net-dot"></span></button>
-            <button class="insp-tab" type="button" data-itab="storage">Storage &amp; Session</button>
+            <button class="insp-tab" type="button" data-itab="storage">Storage<span class="insp-tab-long"> &amp; Session</span></button>
+            <button class="insp-tab" type="button" data-itab="timeline">Timeline</button>
             <span class="insp-target" id="insp-target">No session</span>
             <button class="btn btn-ghost btn-sm insp-dock-btn" id="dock-toggle-btn" type="button">Dock right</button>
             <button class="btn btn-ghost btn-sm btn-icon" id="close-inspector-btn" type="button" title="Close Inspector" aria-label="Close Inspector">
@@ -1871,14 +1979,44 @@
             <span id="lp-sidebar-label">Hide sidebar</span>
           </span>
         </button>
+        <button type="button" class="layout-act-row" id="lp-toggle-notify">
+          <span class="layout-act-left">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span id="lp-notify-label">Takeover alerts</span>
+          </span>
+          <span class="layout-act-badge" id="lp-notify-badge">Off</span>
+        </button>
       </div>
     </div>
   </div>
   <div class="pop-foot">
-    <span><kbd>Alt+1</kbd> Focus · <kbd>Alt+2</kbd> Grid · <kbd>Esc</kbd> Close</span>
+    <span><kbd>Alt+1</kbd> Focus · <kbd>Alt+2</kbd> Grid · <kbd>?</kbd> Shortcuts</span>
   </div>
 </section>
 
+<div class="modal-backdrop" id="shortcuts-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+  <div class="shortcuts-card">
+    <div class="pop-head">
+      <div class="pop-title-group"><span class="pop-title">Keyboard Shortcuts</span></div>
+      <button class="btn btn-ghost btn-sm btn-icon" id="close-shortcuts-btn" type="button" aria-label="Close Shortcuts">
+        <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="shortcuts-grid">
+      <span class="shortcuts-desc">Switch to Focus / Grid mode</span><span><kbd>Alt+1</kbd> / <kbd>Alt+2</kbd></span>
+      <span class="shortcuts-desc">Toggle Takeover Control</span><span><kbd>Alt+T</kbd></span>
+      <span class="shortcuts-desc">Toggle Inspector Drawer</span><span><kbd>Alt+I</kbd></span>
+      <span class="shortcuts-desc">Toggle HD Stream Quality</span><span><kbd>Alt+H</kbd></span>
+      <span class="shortcuts-desc">Toggle Sidebar</span><span><kbd>Alt+B</kbd></span>
+      <span class="shortcuts-desc">Toggle Fullscreen</span><span><kbd>Alt+F</kbd></span>
+      <span class="shortcuts-desc">Capture Lossless PNG Screenshot</span><span><kbd>Alt+S</kbd></span>
+      <span class="shortcuts-desc">Show / Hide Keyboard Shortcuts</span><span><kbd>?</kbd></span>
+      <span class="shortcuts-desc">Close Popovers &amp; Modals</span><span><kbd>Esc</kbd></span>
+    </div>
+  </div>
+</div>
+
+<input type="file" id="live-file-input" class="hidden" aria-hidden="true">
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <textarea id="ime-proxy" aria-label="Remote browser keyboard and IME input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
 
@@ -1947,6 +2085,9 @@
     inspectorDock: "bottom",
     inspectorTab: "console",
     consoleFilter: "all",
+    consoleSearch: "",
+    networkSearch: "",
+    networkTypeFilter: "all",
     storageSubTab: "cookies",
     networkRecording: true,
     selectedNetId: null,
@@ -1955,6 +2096,10 @@
     theme: "dark",
     authStatus: "ok", // ok | unauthorized | offline | idle_closed
     openPopover: null, // null | "vps" | "layout"
+    shortcutsOpen: false,
+    desktopAlerts: false,
+    notifiedWaitIds: new Set(),
+    recordingSessionId: null,
   };
 
   // Per-session runtime state (persistent WS + persistent canvas + inspector buffers)
@@ -1993,6 +2138,17 @@
   const lpResetOrderBtn = document.getElementById("lp-reset-order");
   const lpToggleSidebarBtn = document.getElementById("lp-toggle-sidebar");
   const lpSidebarLabelEl = document.getElementById("lp-sidebar-label");
+  const lpToggleNotifyBtn = document.getElementById("lp-toggle-notify");
+  const lpNotifyBadgeEl = document.getElementById("lp-notify-badge");
+  const shortcutsBtn = document.getElementById("shortcuts-btn");
+  const shortcutsModalEl = document.getElementById("shortcuts-modal");
+  const closeShortcutsBtn = document.getElementById("close-shortcuts-btn");
+  const uploadFileBtn = document.getElementById("upload-file-btn");
+  const screenshotPngBtn = document.getElementById("screenshot-png-btn");
+  const recordWebmBtn = document.getElementById("record-webm-btn");
+  const fullscreenBtn = document.getElementById("fullscreen-btn");
+  const liveFileInputEl = document.getElementById("live-file-input");
+  const inspectorResizerEl = document.getElementById("inspector-resizer");
   const vpsTelemetryBtn = document.getElementById("vps-telemetry-btn");
   const vpsPopoverEl = document.getElementById("vps-popover");
   const healthDotEl = document.getElementById("health-dot");
@@ -3029,6 +3185,8 @@
       networkRows: [],
       networkById: new Map(),
       responseBodies: new Map(),
+      timelineEvents: [],
+      timelineLoaded: false,
       storageSnapshot: null,
       revealedValues: new Map(),
       pendingReveals: new Map(),
@@ -3267,9 +3425,79 @@
         updateFooterHUD();
         if (state.inspectorOpen && state.inspectorTab === "storage") {
           requestStorageSnapshot(st);
+        } else if (state.inspectorOpen && state.inspectorTab === "timeline") {
+          requestTimelineSnapshot(st);
         }
       }
       if (state.openPopover === "vps") renderVpsPopover();
+      return;
+    }
+
+    if (msg.type === "pageCreated") {
+      if (msg.error?.message) {
+        showToast(msg.error.message);
+      } else {
+        if (Array.isArray(msg.pages)) st.pages = msg.pages;
+        if (typeof msg.pageIndex === "number") st.activePageIndex = msg.pageIndex;
+        if (st.id === tabTargetSessionId()) renderTabs();
+      }
+      return;
+    }
+
+    if (msg.type === "pageClosed") {
+      if (msg.error?.message) {
+        showToast(msg.error.message);
+      } else {
+        if (Array.isArray(msg.pages)) st.pages = msg.pages;
+        if (typeof msg.activePageIndex === "number") st.activePageIndex = msg.activePageIndex;
+        if (st.id === tabTargetSessionId()) renderTabs();
+      }
+      return;
+    }
+
+    if (msg.type === "pngCaptured") {
+      if (msg.error || !msg.data) {
+        showToast(msg.error || "Screenshot capture failed");
+        return;
+      }
+      try {
+        const bin = atob(msg.data);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: "image/png" });
+        const name = `agbr-screenshot-${Date.now()}.png`;
+        triggerBlobDownload(blob, name);
+        showToast(`Saved ${name}`);
+      } catch {
+        showToast("Failed saving PNG screenshot");
+      }
+      return;
+    }
+
+    if (msg.type === "fileChooserOpened") {
+      if (state.takeoverId === st.id) {
+        uploadFileBtn.classList.add("btn-upload-highlight");
+        setTimeout(() => uploadFileBtn.classList.remove("btn-upload-highlight"), 4000);
+        showToast("File chooser opened — click Upload or drop a file onto the screen");
+      }
+      return;
+    }
+
+    if (msg.type === "timelineSnapshot") {
+      st.timelineEvents = Array.isArray(msg.events) ? msg.events : [];
+      st.timelineLoaded = true;
+      if (st.id === state.focusId && state.inspectorOpen && state.inspectorTab === "timeline") {
+        renderInspectorBody();
+      }
+      return;
+    }
+
+    if (msg.type === "timelineEvent" && msg.event && typeof msg.event === "object") {
+      st.timelineEvents.push(msg.event);
+      if (st.timelineEvents.length > 200) st.timelineEvents.shift();
+      if (st.id === state.focusId && state.inspectorOpen && state.inspectorTab === "timeline") {
+        updateTimelineListInPlace(st);
+      }
       return;
     }
 
@@ -3354,7 +3582,7 @@
       if (st.id === state.focusId) {
         updateErrorBadge();
         if (state.inspectorOpen && state.inspectorTab === "console") {
-          renderInspectorBody();
+          updateConsoleListInPlace(st);
         }
       }
       return;
@@ -3391,7 +3619,7 @@
         }
       }
       if (st.id === state.focusId && state.inspectorOpen && state.inspectorTab === "network") {
-        renderInspectorBody();
+        updateNetworkSplitInPlace(st);
       }
       return;
     }
@@ -3402,7 +3630,7 @@
         if (msg.encodedDataLength > 0) existing.encodedDataLength = msg.encodedDataLength;
         if (msg.durationMs > 0) existing.durationMs = msg.durationMs;
         if (st.id === state.focusId && state.inspectorOpen && state.inspectorTab === "network") {
-          renderInspectorBody();
+          updateNetworkSplitInPlace(st);
         }
       }
       return;
@@ -3416,7 +3644,7 @@
         error: msg.error || null,
       });
       if (st.id === state.focusId && state.inspectorOpen && state.inspectorTab === "network") {
-        renderInspectorBody();
+        updateNetworkSplitInPlace(st);
       }
       return;
     }
@@ -3537,6 +3765,7 @@
   }
 
   function closeStream(sessionId, { skipRender = false } = {}) {
+    if (state.recordingSessionId === sessionId) stopWebmRecording();
     const st = streams.get(sessionId);
     if (!st) return;
     streams.delete(sessionId);
@@ -4430,7 +4659,18 @@
             renderAll();
           });
 
-          acts.append(renBtn, visBtn, pinBtn);
+          const closeBtn = document.createElement("button");
+          closeBtn.type = "button";
+          closeBtn.className = "btn btn-ghost btn-xs srow-act-close";
+          closeBtn.textContent = "×";
+          closeBtn.title = "Terminate session and free VPS RAM";
+          closeBtn.setAttribute("aria-label", "Terminate session");
+          closeBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void closeSessionById(s.id);
+          });
+
+          acts.append(renBtn, visBtn, pinBtn, closeBtn);
           refs.top.replaceChildren(nameEl, acts);
           refs.nameEl = nameEl;
           refs.visBtn = visBtn;
@@ -4511,6 +4751,13 @@
     const st = targetSid ? streams.get(targetSid) : null;
     const pages = st?.pages?.length ? st.pages : (s?.pages || []);
     const activeIdx = st ? st.activePageIndex : (s?.activePageIndex || 0);
+    const isTk = Boolean(
+      targetSid &&
+        state.takeoverId === targetSid &&
+        st?.ws &&
+        st.ws.readyState === WebSocket.OPEN &&
+        st.ready
+    );
 
     tabsRowEl.replaceChildren();
     for (const pg of pages) {
@@ -4529,6 +4776,25 @@
       sp.textContent = formatTabLabel(pg);
       btn.title = pg.url || "";
       btn.append(idx, sp);
+      if (isTk && pages.length > 1) {
+        const cls = document.createElement("span");
+        cls.className = "tab-close";
+        cls.setAttribute("role", "button");
+        cls.setAttribute("aria-label", `Close tab ${pg.index + 1}`);
+        cls.title = "Close tab";
+        cls.textContent = "×";
+        cls.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const cur = targetSid ? streams.get(targetSid) : null;
+          if (cur?.ws && cur.ws.readyState === WebSocket.OPEN) {
+            cur.ws.send(JSON.stringify({ type: "closePage", id: reqIdSeq++, pageIndex: pg.index }));
+          }
+          if (state.takeoverId === targetSid) {
+            imeProxyEl.focus({ preventScroll: true });
+          }
+        });
+        btn.append(cls);
+      }
       btn.addEventListener("click", () => {
         const cur = targetSid ? streams.get(targetSid) : null;
         if (cur?.ws && cur.ws.readyState === WebSocket.OPEN) {
@@ -4539,6 +4805,26 @@
         }
       });
       tabsRowEl.append(btn);
+    }
+
+    if (isTk) {
+      const newBtn = document.createElement("button");
+      newBtn.type = "button";
+      newBtn.id = "new-tab-btn";
+      newBtn.className = "tab-new-btn";
+      newBtn.textContent = "+";
+      newBtn.title = "Open new tab";
+      newBtn.setAttribute("aria-label", "New tab");
+      newBtn.addEventListener("click", () => {
+        const cur = targetSid ? streams.get(targetSid) : null;
+        if (cur?.ws && cur.ws.readyState === WebSocket.OPEN) {
+          cur.ws.send(JSON.stringify({ type: "newPage", id: reqIdSeq++ }));
+        }
+        if (state.takeoverId === targetSid) {
+          imeProxyEl.focus({ preventScroll: true });
+        }
+      });
+      tabsRowEl.append(newBtn);
     }
 
     const curPage = pages.find((p) => p.index === activeIdx);
@@ -4560,6 +4846,13 @@
     reloadBtn.disabled = !isTk;
     urlInputEl.disabled = !isTk;
     vpPresetSelect.disabled = !isTk;
+    uploadFileBtn.disabled = !isTk;
+    screenshotPngBtn.disabled = !isConnected;
+    const isRec = state.recordingSessionId !== null;
+    recordWebmBtn.disabled = !isConnected && !isRec;
+    recordWebmBtn.classList.toggle("is-recording", isRec);
+    recordWebmBtn.setAttribute("aria-pressed", String(isRec));
+    recordWebmBtn.title = isRec ? "Stop WebM recording and download" : "Record stream to WebM";
 
     const vpW = st?.frameMeta?.deviceWidth || s?.viewport?.width || 1280;
     const vpH = st?.frameMeta?.deviceHeight || s?.viewport?.height || 800;
@@ -5105,6 +5398,494 @@
     return thead;
   }
 
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  function requestTimelineSnapshot(st) {
+    if (!st?.ws || st.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      st.ws.send(JSON.stringify({ type: "getTimeline", id: reqIdSeq++ }));
+    } catch { /* ignore */ }
+  }
+
+  async function closeSessionById(sessionId) {
+    const s = byId(sessionId);
+    const label = s ? displayNameOf(s) : sessionId;
+    try {
+      const resp = await fetch(`/api/live/close/${encodeURIComponent(sessionId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!resp.ok) {
+        let msg = `HTTP ${resp.status}`;
+        try {
+          const j = await resp.json();
+          if (j?.message) msg = j.message;
+        } catch { /* ignore */ }
+        showToast(`Failed to close "${label}": ${msg}`);
+        return;
+      }
+      if (state.takeoverId === sessionId) setTakeoverUI(null, "session_closed");
+      if (state.recordingSessionId === sessionId) stopWebmRecording();
+      closeStream(sessionId, { skipRender: true });
+      state.sessions = state.sessions.filter((item) => item.id !== sessionId);
+      state.pinnedOrder = state.pinnedOrder.filter((id) => id !== sessionId);
+      state.hdIds = state.hdIds.filter((id) => id !== sessionId);
+      state.hiddenIds.delete(sessionId);
+      if (state.focusId === sessionId) {
+        state.focusId = state.sessions.find((item) => !state.hiddenIds.has(item.id))?.id || null;
+      }
+      showToast(`Terminated session "${label}"`);
+      renderAll();
+      void pollSessions();
+    } catch {
+      showToast(`Failed to close "${label}"`);
+    }
+  }
+
+  async function uploadLiveFile(file) {
+    if (!file) return;
+    const sid = state.takeoverId;
+    if (!sid || sid !== state.focusId) {
+      showToast("Take control before uploading files");
+      return;
+    }
+    const st = streams.get(sid);
+    const viewerQ = st?.viewerId ? `?viewerId=${encodeURIComponent(st.viewerId)}` : "";
+    const encName = `UTF-8''${encodeURIComponent(file.name || "upload.bin")}`;
+    try {
+      showToast(`Uploading ${file.name}…`);
+      const resp = await fetch(`/api/live/upload/${encodeURIComponent(sid)}${viewerQ}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": file.type || "application/octet-stream",
+          "X-AGBR-Filename": encName,
+        },
+        body: file,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(`Upload failed: ${data?.message || `HTTP ${resp.status}`}`);
+        return;
+      }
+      if (data.attached) {
+        showToast(`Uploaded "${file.name}" (${data.via})`);
+      } else {
+        showToast(`Staged "${file.name}" — click a file input on page first to attach`);
+      }
+      if (state.takeoverId === sid) imeProxyEl.focus({ preventScroll: true });
+    } catch {
+      showToast(`Upload failed for "${file.name}"`);
+    }
+  }
+
+  function captureLosslessPng() {
+    const sid = state.focusId;
+    const st = sid ? streams.get(sid) : null;
+    if (!st?.ws || st.ws.readyState !== WebSocket.OPEN || !st.ready) {
+      showToast("No connected stream to capture");
+      return;
+    }
+    try {
+      st.ws.send(JSON.stringify({ type: "capturePng", id: reqIdSeq++ }));
+    } catch {
+      showToast("Failed requesting PNG capture");
+    }
+  }
+
+  let activeRecorder = null;
+  let activeRecordChunks = [];
+
+  function stopWebmRecording() {
+    if (!activeRecorder) {
+      state.recordingSessionId = null;
+      updateChromeControls();
+      return;
+    }
+    const rec = activeRecorder;
+    activeRecorder = null;
+    state.recordingSessionId = null;
+    try {
+      if (rec.state !== "inactive") rec.stop();
+    } catch { /* ignore */ }
+    updateChromeControls();
+  }
+
+  function toggleWebmRecording() {
+    if (activeRecorder) {
+      stopWebmRecording();
+      return;
+    }
+    const sid = state.focusId;
+    const st = sid ? streams.get(sid) : null;
+    if (!st || !st.canvas || typeof st.canvas.captureStream !== "function" || typeof MediaRecorder === "undefined") {
+      showToast("WebM recording is unsupported in this browser");
+      return;
+    }
+    try {
+      const mediaStream = st.canvas.captureStream(15);
+      const mimeTypes = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+      const mimeType = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+      const recorder = mimeType ? new MediaRecorder(mediaStream, { mimeType }) : new MediaRecorder(mediaStream);
+      activeRecordChunks = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) activeRecordChunks.push(ev.data);
+      };
+      recorder.onstop = () => {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        if (activeRecordChunks.length > 0) {
+          const blob = new Blob(activeRecordChunks, { type: mimeType || "video/webm" });
+          const fname = `agbr-recording-${Date.now()}.webm`;
+          triggerBlobDownload(blob, fname);
+          showToast(`Saved ${fname} (${formatBytes(blob.size)})`);
+        }
+        activeRecordChunks = [];
+      };
+      recorder.start(500);
+      activeRecorder = recorder;
+      state.recordingSessionId = sid;
+      updateChromeControls();
+      showToast("Recording WebM — click again to save");
+    } catch {
+      showToast("Could not start WebM recording");
+    }
+  }
+
+  function toggleFullscreen() {
+    const target = state.mode === "grid" ? gridStageEl : focusBrowserWinEl;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen?.().catch(() => {});
+    } else if (target && typeof target.requestFullscreen === "function") {
+      void target.requestFullscreen().catch(() => {});
+    }
+  }
+
+  function setShortcutsOpen(open) {
+    state.shortcutsOpen = Boolean(open);
+    shortcutsModalEl.classList.toggle("open", state.shortcutsOpen);
+    if (!state.shortcutsOpen && state.takeoverId !== null) {
+      imeProxyEl.focus({ preventScroll: true });
+    }
+  }
+
+  function matchesNetworkTypeFilter(resourceType, filter) {
+    if (filter === "all") return true;
+    const rt = String(resourceType || "").toLowerCase();
+    if (filter === "xhr") return rt === "xhr" || rt === "fetch";
+    if (filter === "doc") return rt === "document";
+    if (filter === "js") return rt === "script";
+    if (filter === "css") return rt === "stylesheet";
+    if (filter === "img") return rt === "image" || rt === "media";
+    return true;
+  }
+
+  function shellSingleQuote(s) {
+    return `'${String(s ?? "").replace(/'/g, "'\\''")}'`;
+  }
+
+  function buildCurlCommand(row) {
+    const parts = ["curl", "-X", String(row.method || "GET").toUpperCase(), shellSingleQuote(row.url || "")];
+    for (const [k, v] of Object.entries(row.reqHeaders || {})) {
+      parts.push("-H", shellSingleQuote(`${k}: ${v}`));
+    }
+    if (row.postData) {
+      parts.push("--data-raw", shellSingleQuote(row.postData));
+    }
+    return parts.join(" ");
+  }
+
+  function exportNetworkHar(st, s) {
+    const entries = (st.networkRows || []).map((n) => {
+      const bodyEntry = st.responseBodies.get(n.reqId);
+      const reqHeaders = Object.entries(n.reqHeaders || {}).map(([name, value]) => ({ name, value: String(value) }));
+      const resHeaders = Object.entries(n.resHeaders || {}).map(([name, value]) => ({ name, value: String(value) }));
+      return {
+        startedDateTime: new Date(n.ts || Date.now()).toISOString(),
+        time: Number(n.durationMs || 0),
+        request: {
+          method: n.method || "GET",
+          url: n.url || "",
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: reqHeaders,
+          queryString: [],
+          headersSize: -1,
+          bodySize: n.postData ? n.postData.length : 0,
+          ...(n.postData ? { postData: { mimeType: "text/plain", text: n.postData } } : {}),
+        },
+        response: {
+          status: Number(n.status || 0),
+          statusText: n.statusText || "",
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: resHeaders,
+          content: {
+            size: Number(n.encodedDataLength || 0),
+            mimeType: n.resHeaders?.["content-type"] || n.resHeaders?.["Content-Type"] || "",
+            ...(bodyEntry && !bodyEntry.error ? { text: bodyEntry.body } : {}),
+          },
+          redirectURL: "",
+          headersSize: -1,
+          bodySize: Number(n.encodedDataLength || 0),
+        },
+        cache: {},
+        timings: { send: 0, wait: Number(n.durationMs || 0), receive: 0 },
+      };
+    });
+    const har = {
+      log: {
+        version: "1.2",
+        creator: { name: "agbr-kit Live View", version: "1.0" },
+        entries,
+      },
+    };
+    const blob = new Blob([JSON.stringify(har, null, 2)], { type: "application/json" });
+    const safeLabel = displayNameOf(s).replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 32) || "session";
+    const fname = `agbr-network-${safeLabel}-${Date.now()}.har`;
+    triggerBlobDownload(blob, fname);
+    showToast(`Exported ${entries.length} requests to ${fname}`);
+  }
+
+  function populateConsoleList(listEl, st) {
+    const prevTop = listEl.scrollTop;
+    const atBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight <= 24;
+    const q = state.consoleSearch.trim().toLowerCase();
+    const rows = st.consoleLogs.filter((l) => {
+      if (state.consoleFilter !== "all" && l.level !== state.consoleFilter) return false;
+      if (q && !String(l.text || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+    listEl.replaceChildren();
+    if (rows.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = q ? "No console messages match your filter." : "Listening to Runtime & Log events (auto-disabled when drawer closes).";
+      listEl.append(empty);
+      return;
+    }
+    for (const l of rows) {
+      const row = document.createElement("div");
+      row.className = "log-row" + (l.level === "error" ? " err" : l.level === "warn" ? " warn" : "");
+      const lvl = document.createElement("span");
+      lvl.className = `lvl lvl-${l.level}`;
+      lvl.textContent = l.level.toUpperCase();
+      const ts = document.createElement("span");
+      ts.style.color = "var(--text-muted)";
+      ts.textContent = formatTimeHMS(l.ts);
+      const tx = document.createElement("span");
+      tx.textContent = l.text;
+      row.append(lvl, ts, tx);
+      listEl.append(row);
+    }
+    listEl.scrollTop = atBottom ? listEl.scrollHeight : prevTop;
+  }
+
+  function updateConsoleListInPlace(st) {
+    const listEl = document.getElementById("insp-console-list");
+    if (listEl) {
+      populateConsoleList(listEl, st);
+    } else {
+      renderInspectorBody();
+    }
+  }
+
+  function populateNetworkSplit(splitEl, st) {
+    const prevTw = splitEl.querySelector(".net-table-wrap");
+    const prevTop = prevTw ? prevTw.scrollTop : 0;
+    const atBottom = !prevTw || prevTw.scrollHeight - prevTw.scrollTop - prevTw.clientHeight <= 24;
+    const prevDet = splitEl.querySelector(".net-detail");
+    const prevDetTop = prevDet ? prevDet.scrollTop : 0;
+
+    const q = state.networkSearch.trim().toLowerCase();
+    const filtered = st.networkRows.filter((n) => {
+      if (!matchesNetworkTypeFilter(n.resourceType, state.networkTypeFilter)) return false;
+      if (q && !String(n.url || "").toLowerCase().includes(q) && !String(n.method || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const tw = document.createElement("div");
+    tw.className = "net-table-wrap";
+    const tbl = document.createElement("table");
+    tbl.className = "net-table";
+    tbl.append(makeTableHeader(["Status", "Method", "Path", "Type", "Size", "Time", "Waterfall"]));
+    const tbody = document.createElement("tbody");
+
+    const maxDur = Math.max(50, ...filtered.map((n) => n.durationMs || 0));
+    const sel = filtered.find((n) => n.reqId === state.selectedNetId) || filtered[filtered.length - 1] || null;
+    for (const n of filtered) {
+      const tr = document.createElement("tr");
+      if (sel && sel.reqId === n.reqId) tr.className = "selected";
+      const isErr = Boolean(n.failed || n.status >= 400);
+
+      const tdSt = document.createElement("td");
+      tdSt.className = isErr ? "st-err" : "st-ok";
+      tdSt.textContent = n.status ? String(n.status) : "ERR";
+
+      const tdM = document.createElement("td");
+      tdM.textContent = n.method;
+
+      const tdP = document.createElement("td");
+      tdP.textContent = formatPathFromUrl(n.url);
+      tdP.title = n.url;
+
+      const tdT = document.createElement("td");
+      tdT.style.color = "var(--text-muted)";
+      tdT.textContent = n.resourceType;
+
+      const tdSz = document.createElement("td");
+      tdSz.textContent = formatBytes(n.encodedDataLength);
+
+      const tdMs = document.createElement("td");
+      tdMs.textContent = `${n.durationMs} ms`;
+
+      const tdWf = document.createElement("td");
+      const track = document.createElement("span");
+      track.className = "wf-track";
+      const fill = document.createElement("span");
+      fill.className = "wf-fill" + (isErr ? " is-err" : "");
+      fill.style.width = `${Math.max(4, Math.min(100, Math.round((n.durationMs / maxDur) * 100)))}%`;
+      track.append(fill);
+      tdWf.append(track);
+
+      tr.append(tdSt, tdM, tdP, tdT, tdSz, tdMs, tdWf);
+      tr.addEventListener("click", () => {
+        state.selectedNetId = n.reqId;
+        requestResponseBody(st, n.reqId);
+        updateNetworkSplitInPlace(st);
+      });
+      tbody.append(tr);
+    }
+    tbl.append(tbody);
+    tw.append(tbl);
+
+    const det = document.createElement("div");
+    det.className = "net-detail";
+    if (sel) {
+      const head = document.createElement("div");
+      head.className = "net-detail-head";
+      const urlTitle = document.createElement("span");
+      urlTitle.className = "kv-sec-title";
+      urlTitle.style.marginBottom = "0";
+      urlTitle.textContent = `${sel.method} ${sel.status || "ERR"} · ${sel.resourceType}`;
+      const curlBtn = document.createElement("button");
+      curlBtn.type = "button";
+      curlBtn.className = "btn btn-ghost btn-xs";
+      curlBtn.textContent = "Copy as cURL";
+      curlBtn.addEventListener("click", () => copyStorageValue(buildCurlCommand(sel), "cURL command"));
+      head.append(urlTitle, curlBtn);
+      det.append(head);
+
+      const addSection = (title, text) => {
+        const wrap = document.createElement("div");
+        const h = document.createElement("div");
+        h.className = "kv-sec-title";
+        h.textContent = title;
+        const pre = document.createElement("pre");
+        pre.className = "kv-pre";
+        pre.textContent = text;
+        wrap.append(h, pre);
+        det.append(wrap);
+      };
+      const reqHdrs = Object.entries(sel.reqHeaders || {}).map(([k, v]) => `${k}: ${v}`).join("\n") || "(none)";
+      addSection("Request Headers (Sensitive Masked)", reqHdrs);
+      const resHdrs = Object.entries(sel.resHeaders || {}).map(([k, v]) => `${k}: ${v}`).join("\n") || "(none)";
+      addSection("Response Headers (Sensitive Masked)", resHdrs);
+      if (sel.postData) addSection("Request Payload", sel.postData);
+      const bodyEntry = st.responseBodies.get(sel.reqId);
+      if (!bodyEntry) {
+        const wrap = document.createElement("div");
+        const h = document.createElement("div");
+        h.className = "kv-sec-title";
+        h.textContent = "Response Body (On-Demand)";
+        const loadBtn = document.createElement("button");
+        loadBtn.type = "button";
+        loadBtn.className = "btn btn-sm";
+        loadBtn.textContent = "Load response body (128 KiB cap)";
+        loadBtn.addEventListener("click", () => requestResponseBody(st, sel.reqId));
+        wrap.append(h, loadBtn);
+        det.append(wrap);
+      } else {
+        const suffix = bodyEntry.truncated ? "\n\n... [truncated at 128 KiB]" : "";
+        addSection(
+          "Response Body (On-Demand)",
+          bodyEntry.error ? `Error: ${bodyEntry.error}` : (bodyEntry.body || "(empty)") + suffix
+        );
+      }
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = q || state.networkTypeFilter !== "all"
+        ? "No requests match current filter."
+        : "Select a request row to view headers & on-demand body.";
+      det.append(empty);
+    }
+
+    splitEl.replaceChildren(tw, det);
+    tw.scrollTop = atBottom ? tw.scrollHeight : prevTop;
+    det.scrollTop = prevDetTop;
+  }
+
+  function updateNetworkSplitInPlace(st) {
+    const splitEl = document.getElementById("insp-net-split");
+    if (splitEl) {
+      populateNetworkSplit(splitEl, st);
+    } else {
+      renderInspectorBody();
+    }
+  }
+
+  function populateTimelineList(listEl, st) {
+    const prevTop = listEl.scrollTop;
+    const atBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight <= 24;
+    const items = st.timelineEvents || [];
+    listEl.replaceChildren();
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = "No agent actions or Takeover transitions recorded yet.";
+      listEl.append(empty);
+      return;
+    }
+    for (const ev of items) {
+      const row = document.createElement("div");
+      row.className = "tl-row" + (ev.kind === "takeover" ? " is-takeover" : "");
+      const badge = document.createElement("span");
+      badge.className = "tl-badge";
+      badge.textContent = ev.kind === "takeover" ? "Human" : "Agent";
+      const ts = document.createElement("span");
+      ts.style.color = "var(--text-muted)";
+      ts.textContent = formatTimeHMS(ev.at);
+      const nm = document.createElement("span");
+      nm.className = "tl-name";
+      nm.textContent = ev.name || "action";
+      const dt = document.createElement("span");
+      dt.className = "tl-detail";
+      dt.textContent = ev.summary || ev.detail || "";
+      dt.title = dt.textContent;
+      row.append(badge, ts, nm, dt);
+      listEl.append(row);
+    }
+    listEl.scrollTop = atBottom ? listEl.scrollHeight : prevTop;
+  }
+
+  function updateTimelineListInPlace(st) {
+    const listEl = document.getElementById("insp-timeline-list");
+    if (listEl) {
+      populateTimelineList(listEl, st);
+    } else {
+      renderInspectorBody();
+    }
+  }
+
   function renderInspectorBody() {
     inspBodyEl.replaceChildren();
     const s = byId(state.focusId);
@@ -5112,7 +5893,7 @@
     if (!s || !st) {
       const msg = document.createElement("div");
       msg.className = "empty-note";
-      msg.textContent = "Attach to an active session to inspect Console, Network, and Storage.";
+      msg.textContent = "Attach to an active session to inspect Console, Network, Storage, and Timeline.";
       inspBodyEl.append(msg);
       return;
     }
@@ -5128,6 +5909,15 @@
         b.addEventListener("click", () => { state.consoleFilter = k; renderInspectorBody(); });
         sb.append(b);
       }
+      const searchInp = document.createElement("input");
+      searchInp.type = "search";
+      searchInp.className = "insp-filter-input";
+      searchInp.placeholder = "Filter logs…";
+      searchInp.value = state.consoleSearch;
+      searchInp.addEventListener("input", (e) => {
+        state.consoleSearch = e.target.value;
+        updateConsoleListInPlace(st);
+      });
       const clr = document.createElement("button");
       clr.type = "button";
       clr.className = "btn btn-ghost btn-xs";
@@ -5137,34 +5927,14 @@
         st.consoleLogs = [];
         st.errorCount = 0;
         updateErrorBadge();
-        renderInspectorBody();
+        updateConsoleListInPlace(st);
       });
-      sb.append(clr);
+      sb.append(searchInp, clr);
 
       const list = document.createElement("div");
+      list.id = "insp-console-list";
       list.className = "insp-content";
-      const rows = st.consoleLogs.filter((l) => state.consoleFilter === "all" || l.level === state.consoleFilter);
-      if (rows.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "empty-note";
-        empty.textContent = "Listening to Runtime & Log events (auto-disabled when drawer closes).";
-        list.append(empty);
-      } else {
-        for (const l of rows) {
-          const row = document.createElement("div");
-          row.className = "log-row" + (l.level === "error" ? " err" : l.level === "warn" ? " warn" : "");
-          const lvl = document.createElement("span");
-          lvl.className = `lvl lvl-${l.level}`;
-          lvl.textContent = l.level.toUpperCase();
-          const ts = document.createElement("span");
-          ts.style.color = "var(--text-muted)";
-          ts.textContent = formatTimeHMS(l.ts);
-          const tx = document.createElement("span");
-          tx.textContent = l.text;
-          row.append(lvl, ts, tx);
-          list.append(row);
-        }
-      }
+      populateConsoleList(list, st);
       inspBodyEl.append(sb, list);
       return;
     }
@@ -5178,7 +5948,7 @@
       if (state.networkRecording) {
         const rDot = document.createElement("span");
         rDot.className = "rec-dot";
-        recBtn.append(rDot, document.createTextNode("Recording (8 MiB cap)"));
+        recBtn.append(rDot, document.createTextNode("Recording"));
       } else {
         recBtn.textContent = "Paused";
       }
@@ -5187,6 +5957,43 @@
         reconcileActiveStreams();
         renderInspector();
       });
+      const searchInp = document.createElement("input");
+      searchInp.type = "search";
+      searchInp.className = "insp-filter-input";
+      searchInp.placeholder = "Filter URL…";
+      searchInp.value = state.networkSearch;
+      searchInp.addEventListener("input", (e) => {
+        state.networkSearch = e.target.value;
+        updateNetworkSplitInPlace(st);
+      });
+      sb.append(recBtn, searchInp);
+
+      for (const [k, lbl] of [
+        ["all", "All"],
+        ["xhr", "XHR/Fetch"],
+        ["doc", "Doc"],
+        ["js", "JS"],
+        ["css", "CSS"],
+        ["img", "Img"],
+      ]) {
+        const pb = document.createElement("button");
+        pb.type = "button";
+        pb.className = "sub-pill" + (state.networkTypeFilter === k ? " active" : "");
+        pb.textContent = lbl;
+        pb.addEventListener("click", () => {
+          state.networkTypeFilter = k;
+          renderInspectorBody();
+        });
+        sb.append(pb);
+      }
+
+      const harBtn = document.createElement("button");
+      harBtn.type = "button";
+      harBtn.className = "btn btn-ghost btn-xs";
+      harBtn.style.marginLeft = "auto";
+      harBtn.textContent = "Export HAR";
+      harBtn.addEventListener("click", () => exportNetworkHar(st, s));
+
       const clrBtn = document.createElement("button");
       clrBtn.type = "button";
       clrBtn.className = "btn btn-ghost btn-xs";
@@ -5196,116 +6003,39 @@
         st.networkById.clear();
         st.responseBodies.clear();
         state.selectedNetId = null;
-        renderInspectorBody();
+        updateNetworkSplitInPlace(st);
       });
-      const note = document.createElement("span");
-      note.style.marginLeft = "auto";
-      note.textContent = "Disabled when closed · 128 KiB on-demand body";
-      sb.append(recBtn, clrBtn, note);
+      sb.append(harBtn, clrBtn);
 
       const split = document.createElement("div");
+      split.id = "insp-net-split";
       split.className = "net-split";
-      const tw = document.createElement("div");
-      tw.className = "net-table-wrap";
-      const tbl = document.createElement("table");
-      tbl.className = "net-table";
-      tbl.append(makeTableHeader(["Status", "Method", "Path", "Type", "Size", "Time", "Waterfall"]));
-      const tbody = document.createElement("tbody");
-
-      const maxDur = Math.max(50, ...st.networkRows.map((n) => n.durationMs || 0));
-      const sel = st.networkRows.find((n) => n.reqId === state.selectedNetId) || st.networkRows[st.networkRows.length - 1] || null;
-      for (const n of st.networkRows) {
-        const tr = document.createElement("tr");
-        if (sel && sel.reqId === n.reqId) tr.className = "selected";
-        const isErr = Boolean(n.failed || n.status >= 400);
-
-        const tdSt = document.createElement("td");
-        tdSt.className = isErr ? "st-err" : "st-ok";
-        tdSt.textContent = n.status ? String(n.status) : "ERR";
-
-        const tdM = document.createElement("td");
-        tdM.textContent = n.method;
-
-        const tdP = document.createElement("td");
-        tdP.textContent = formatPathFromUrl(n.url);
-        tdP.title = n.url;
-
-        const tdT = document.createElement("td");
-        tdT.style.color = "var(--text-muted)";
-        tdT.textContent = n.resourceType;
-
-        const tdSz = document.createElement("td");
-        tdSz.textContent = formatBytes(n.encodedDataLength);
-
-        const tdMs = document.createElement("td");
-        tdMs.textContent = `${n.durationMs} ms`;
-
-        const tdWf = document.createElement("td");
-        const track = document.createElement("span");
-        track.className = "wf-track";
-        const fill = document.createElement("span");
-        fill.className = "wf-fill" + (isErr ? " is-err" : "");
-        fill.style.width = `${Math.max(4, Math.min(100, Math.round((n.durationMs / maxDur) * 100)))}%`;
-        track.append(fill);
-        tdWf.append(track);
-
-        tr.append(tdSt, tdM, tdP, tdT, tdSz, tdMs, tdWf);
-        tr.addEventListener("click", () => {
-          state.selectedNetId = n.reqId;
-          requestResponseBody(st, n.reqId);
-          renderInspectorBody();
-        });
-        tbody.append(tr);
-      }
-      tbl.append(tbody);
-      tw.append(tbl);
-
-      const det = document.createElement("div");
-      det.className = "net-detail";
-      if (sel) {
-        const addSection = (title, text) => {
-          const wrap = document.createElement("div");
-          const h = document.createElement("div");
-          h.className = "kv-sec-title";
-          h.textContent = title;
-          const pre = document.createElement("pre");
-          pre.className = "kv-pre";
-          pre.textContent = text;
-          wrap.append(h, pre);
-          det.append(wrap);
-        };
-        const reqHdrs = Object.entries(sel.reqHeaders || {}).map(([k, v]) => `${k}: ${v}`).join("\n") || "(none)";
-        addSection("Request Headers (Sensitive Masked)", reqHdrs);
-        if (sel.postData) addSection("Request Payload", sel.postData);
-        const bodyEntry = st.responseBodies.get(sel.reqId);
-        if (!bodyEntry) {
-          const wrap = document.createElement("div");
-          const h = document.createElement("div");
-          h.className = "kv-sec-title";
-          h.textContent = "Response Body (On-Demand)";
-          const loadBtn = document.createElement("button");
-          loadBtn.type = "button";
-          loadBtn.className = "btn btn-sm";
-          loadBtn.textContent = "Load response body (128 KiB cap)";
-          loadBtn.addEventListener("click", () => requestResponseBody(st, sel.reqId));
-          wrap.append(h, loadBtn);
-          det.append(wrap);
-        } else {
-          const suffix = bodyEntry.truncated ? "\n\n... [truncated at 128 KiB]" : "";
-          addSection(
-            "Response Body (On-Demand)",
-            bodyEntry.error ? `Error: ${bodyEntry.error}` : (bodyEntry.body || "(empty)") + suffix
-          );
-        }
-      } else {
-        const empty = document.createElement("div");
-        empty.className = "empty-note";
-        empty.textContent = "Select a request row to view headers & on-demand body.";
-        det.append(empty);
-      }
-
-      split.append(tw, det);
+      populateNetworkSplit(split, st);
       inspBodyEl.append(sb, split);
+      return;
+    }
+
+    if (state.inspectorTab === "timeline") {
+      if (!st.timelineLoaded && st.ready) {
+        requestTimelineSnapshot(st);
+      }
+      const sb = document.createElement("div");
+      sb.className = "insp-subbar";
+      const lbl = document.createElement("span");
+      lbl.textContent = "Agent actions & Takeover journal";
+      const refBtn = document.createElement("button");
+      refBtn.type = "button";
+      refBtn.className = "btn btn-ghost btn-xs";
+      refBtn.style.marginLeft = "auto";
+      refBtn.textContent = "Refresh";
+      refBtn.addEventListener("click", () => requestTimelineSnapshot(st));
+      sb.append(lbl, refBtn);
+
+      const list = document.createElement("div");
+      list.id = "insp-timeline-list";
+      list.className = "insp-content";
+      populateTimelineList(list, st);
+      inspBodyEl.append(sb, list);
       return;
     }
 
@@ -5716,6 +6446,26 @@
       }
       state.sessions = nextSessions;
       state.health = data.health || null;
+
+      // Notify user when any agent calls browser_wait_for_release({ waitForAcquire: true })
+      const waitingNow = state.sessions.filter((s) => Boolean(s.takeoverWaitActive) && !s.takeoverActive);
+      document.title = waitingNow.length > 0 ? "⏳ Takeover requested — agbr-kit" : "agbr-kit — Live View";
+      const waitingSet = new Set(waitingNow.map((s) => s.id));
+      for (const oldId of [...state.notifiedWaitIds]) {
+        if (!waitingSet.has(oldId)) state.notifiedWaitIds.delete(oldId);
+      }
+      for (const wsess of waitingNow) {
+        if (!state.notifiedWaitIds.has(wsess.id)) {
+          state.notifiedWaitIds.add(wsess.id);
+          const msg = `Agent on "${displayNameOf(wsess)}" is waiting for human Takeover`;
+          showToast(msg);
+          if (state.desktopAlerts && typeof Notification === "function" && Notification.permission === "granted") {
+            try {
+              new Notification("agbr-kit Takeover Requested", { body: msg });
+            } catch { /* ignore */ }
+          }
+        }
+      }
 
       if (typeof state.health?.memoryWorkingSetPct === "number" && Number.isFinite(state.health.memoryWorkingSetPct)) {
         state.ramHistory.push(state.health.memoryWorkingSetPct);
@@ -6212,6 +6962,91 @@
     toggleSidebar();
   });
 
+  lpToggleNotifyBtn.addEventListener("click", async () => {
+    if (!state.desktopAlerts) {
+      if (typeof Notification === "function" && Notification.permission === "default") {
+        try {
+          await Notification.requestPermission();
+        } catch { /* ignore */ }
+      }
+      state.desktopAlerts = true;
+      showToast("Takeover desktop alerts enabled");
+    } else {
+      state.desktopAlerts = false;
+      showToast("Takeover desktop alerts disabled");
+    }
+    lpNotifyBadgeEl.textContent = state.desktopAlerts ? "On" : "Off";
+    try { localStorage.setItem("agbr-desktop-alerts", state.desktopAlerts ? "1" : "0"); } catch { /* ignore */ }
+  });
+
+  shortcutsBtn.addEventListener("click", () => setShortcutsOpen(!state.shortcutsOpen));
+  closeShortcutsBtn.addEventListener("click", () => setShortcutsOpen(false));
+  shortcutsModalEl.addEventListener("click", (e) => {
+    if (e.target === shortcutsModalEl) setShortcutsOpen(false);
+  });
+
+  uploadFileBtn.addEventListener("click", () => {
+    if (state.takeoverId !== state.focusId) return;
+    liveFileInputEl.value = "";
+    liveFileInputEl.click();
+  });
+  liveFileInputEl.addEventListener("change", () => {
+    const file = liveFileInputEl.files?.[0];
+    if (file) void uploadLiveFile(file);
+  });
+  screenshotPngBtn.addEventListener("click", () => captureLosslessPng());
+  recordWebmBtn.addEventListener("click", () => toggleWebmRecording());
+  fullscreenBtn.addEventListener("click", () => toggleFullscreen());
+
+  // File drag-and-drop onto Focus viewport during Takeover
+  focusBrowserViewportEl.addEventListener("dragover", (e) => {
+    if (state.takeoverId !== state.focusId) return;
+    if (!e.dataTransfer?.types || !Array.from(e.dataTransfer.types).includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    focusBrowserViewportEl.classList.add("file-drag-over");
+  });
+  focusBrowserViewportEl.addEventListener("dragleave", (e) => {
+    if (!focusBrowserViewportEl.contains(e.relatedTarget)) {
+      focusBrowserViewportEl.classList.remove("file-drag-over");
+    }
+  });
+  focusBrowserViewportEl.addEventListener("drop", (e) => {
+    if (!focusBrowserViewportEl.classList.contains("file-drag-over")) return;
+    e.preventDefault();
+    focusBrowserViewportEl.classList.remove("file-drag-over");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) void uploadLiveFile(file);
+  });
+
+  // Drag-resizable Inspector divider
+  inspectorResizerEl.addEventListener("pointerdown", (e) => {
+    if (!state.inspectorOpen) return;
+    e.preventDefault();
+    inspectorResizerEl.classList.add("dragging");
+    const isRight = state.inspectorDock === "right";
+    const startPos = isRight ? e.clientX : e.clientY;
+    const rect = inspectorEl.getBoundingClientRect();
+    const startSize = isRight ? rect.width : rect.height;
+    const onMove = (ev) => {
+      const delta = startPos - (isRight ? ev.clientX : ev.clientY);
+      if (isRight) {
+        const nextW = Math.max(280, Math.min(Math.round(window.innerWidth * 0.7), Math.round(startSize + delta)));
+        inspectorEl.style.width = `${nextW}px`;
+      } else {
+        const nextH = Math.max(140, Math.min(Math.round(window.innerHeight * 0.75), Math.round(startSize + delta)));
+        inspectorEl.style.height = `${nextH}px`;
+      }
+    };
+    const onUp = () => {
+      inspectorResizerEl.classList.remove("dragging");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  });
+
   document.addEventListener("pointerdown", (e) => {
     if (!state.openPopover) return;
     if (
@@ -6230,9 +7065,26 @@
   });
 
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.shortcutsOpen) {
+      e.preventDefault();
+      setShortcutsOpen(false);
+      return;
+    }
     if (e.key === "Escape" && state.openPopover) {
       e.preventDefault();
       closeAllPopovers({ restoreImeFocus: true });
+      return;
+    }
+    if (
+      e.key === "?" &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !isLocalEditableTarget(e.target) &&
+      e.target !== imeProxyEl
+    ) {
+      e.preventDefault();
+      setShortcutsOpen(!state.shortcutsOpen);
       return;
     }
     if (
@@ -6274,6 +7126,24 @@
         renderAll();
         closeAllPopovers({ restoreImeFocus: true });
         if (state.takeoverId !== null) imeProxyEl.focus({ preventScroll: true });
+      } else if (e.code === "KeyT") {
+        e.preventDefault();
+        if (state.focusId) void handleScreenTakeoverClick(state.focusId);
+      } else if (e.code === "KeyI") {
+        e.preventDefault();
+        inspectBtn.click();
+      } else if (e.code === "KeyH") {
+        e.preventDefault();
+        if (state.focusId) toggleHD(state.focusId);
+      } else if (e.code === "KeyB") {
+        e.preventDefault();
+        toggleSidebar();
+      } else if (e.code === "KeyF") {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (e.code === "KeyS") {
+        e.preventDefault();
+        captureLosslessPng();
       }
     }
   });
@@ -6294,9 +7164,26 @@
     const val = vpPresetSelect.value;
     vpPresetSelect.value = "";
     if (!val || state.takeoverId !== state.focusId) return;
-    const [w, h] = val.split("x").map(Number);
     const st = streams.get(state.focusId);
-    if (st?.ws && st.ws.readyState === WebSocket.OPEN && w > 0 && h > 0) {
+    if (!st?.ws || st.ws.readyState !== WebSocket.OPEN) return;
+    let w = 0;
+    let h = 0;
+    if (val === "custom") {
+      const curW = st.frameMeta?.deviceWidth || 1280;
+      const curH = st.frameMeta?.deviceHeight || 800;
+      const raw = window.prompt("Custom viewport (WIDTHxHEIGHT, 320..3840 × 240..2160):", `${curW}x${curH}`);
+      if (!raw) return;
+      const m = String(raw).trim().match(/^(\d{3,4})\s*[x×, ]\s*(\d{3,4})$/i);
+      if (!m) {
+        showToast("Invalid viewport format (use WIDTHxHEIGHT, e.g. 1366x768)");
+        return;
+      }
+      w = Math.min(3840, Math.max(320, Number(m[1])));
+      h = Math.min(2160, Math.max(240, Number(m[2])));
+    } else {
+      [w, h] = val.split("x").map(Number);
+    }
+    if (w > 0 && h > 0) {
       st.ws.send(JSON.stringify({ type: "setViewport", id: reqIdSeq++, width: w, height: h }));
     }
   });
@@ -6326,9 +7213,11 @@
     state.inspectorOpen = !state.inspectorOpen;
     reconcileActiveStreams();
     renderInspector();
-    if (state.inspectorOpen && state.inspectorTab === "storage") {
-      const st = state.focusId ? streams.get(state.focusId) : null;
-      if (st?.ready) requestStorageSnapshot(st);
+    const st = state.focusId ? streams.get(state.focusId) : null;
+    if (state.inspectorOpen && state.inspectorTab === "storage" && st?.ready) {
+      requestStorageSnapshot(st);
+    } else if (state.inspectorOpen && state.inspectorTab === "timeline" && st?.ready) {
+      requestTimelineSnapshot(st);
     }
   });
 
@@ -6340,6 +7229,8 @@
 
   dockToggleBtn.addEventListener("click", () => {
     state.inspectorDock = state.inspectorDock === "bottom" ? "right" : "bottom";
+    inspectorEl.style.width = "";
+    inspectorEl.style.height = "";
     renderInspector();
   });
 
@@ -6348,9 +7239,11 @@
       state.inspectorTab = tabBtn.dataset.itab;
       reconcileActiveStreams();
       renderInspector();
-      if (state.inspectorOpen && state.inspectorTab === "storage") {
-        const st = state.focusId ? streams.get(state.focusId) : null;
-        if (st?.ready) requestStorageSnapshot(st);
+      const st = state.focusId ? streams.get(state.focusId) : null;
+      if (state.inspectorOpen && state.inspectorTab === "storage" && st?.ready) {
+        requestStorageSnapshot(st);
+      } else if (state.inspectorOpen && state.inspectorTab === "timeline" && st?.ready) {
+        requestTimelineSnapshot(st);
       }
     });
   });
@@ -6405,6 +7298,10 @@
     if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
     const savedLayout = localStorage.getItem("agbr-grid-layout");
     if (savedLayout && VALID_GRID_LAYOUTS.has(savedLayout)) state.gridLayout = savedLayout;
+    if (localStorage.getItem("agbr-desktop-alerts") === "1") {
+      state.desktopAlerts = true;
+      lpNotifyBadgeEl.textContent = "On";
+    }
   } catch { /* ignore */ }
 
   // Kick off polling, visibility-backed batched heartbeat, and WS ping/pong liveness watchdog

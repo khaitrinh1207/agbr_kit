@@ -31,6 +31,30 @@ const DEFAULT_VIEWPORT = { width: 1280, height: 800 };
 const VALID_REGEXP_FLAGS_RE = /^[gimsuvy]*$/;
 const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "networkidle"]);
 const VALID_SCROLL_POSITIONS = new Set(["center", "nearest", "start", "end"]);
+const VALID_MODIFIERS = new Set(["Alt", "Control", "ControlOrMeta", "Meta", "Shift"]);
+const VALID_ABORT_ERRORS = new Set([
+  "aborted",
+  "accessdenied",
+  "addressunreachable",
+  "blockedbyclient",
+  "blockedbyresponse",
+  "connectionaborted",
+  "connectionclosed",
+  "connectionfailed",
+  "connectionrefused",
+  "connectionreset",
+  "internetdisconnected",
+  "namenotresolved",
+  "timedout",
+  "failed",
+]);
+const VALID_COLOR_SCHEMES = new Set(["light", "dark", "no-preference"]);
+const VALID_REDUCED_MOTION = new Set(["reduce", "no-preference"]);
+const VALID_FORCED_COLORS = new Set(["active", "none"]);
+const VALID_MEDIA_TYPES = new Set(["screen", "print"]);
+const MAX_ACTIVE_ROUTES = 50;
+const MAX_DIALOG_QUEUE = 50;
+const MAX_ROUTE_DELAY_MS = 10_000;
 
 const MIME_TO_EXT = Object.freeze({
   "application/pdf": ".pdf",
@@ -64,23 +88,39 @@ export const SDK_METHODS = Object.freeze([
   "html",
   "value",
   "attr",
+  "allTexts",
+  "allAttrs",
+  "boundingBox",
   "count",
   "isVisible",
+  "isChecked",
+  "isDisabled",
+  "isEditable",
   "screenshot",
+  "pdf",
+  "startTracing",
+  "stopTracing",
   "click",
+  "dblclick",
   "fill",
   "type",
+  "clear",
+  "focus",
   "select",
   "check",
   "hover",
   "press",
   "scroll",
+  "dragAndDrop",
+  "mouseClick",
+  "mouseMove",
   "setInputFiles",
   "waitFor",
   "waitForLoadState",
   "waitForURL",
   "waitForResponse",
   "waitForText",
+  "waitForPopup",
   "waitForDownload",
   "saveResponseBody",
   "sleep",
@@ -92,8 +132,26 @@ export const SDK_METHODS = Object.freeze([
   "console",
   "network",
   "websockets",
+  "dialogs",
+  "clearDiagnostics",
+  "metrics",
   "cookies",
+  "addCookies",
   "clearCookies",
+  "storageState",
+  "mockRoute",
+  "abortRoute",
+  "modifyRoute",
+  "unroute",
+  "routes",
+  "setExtraHTTPHeaders",
+  "setOffline",
+  "emulateMedia",
+  "setGeolocation",
+  "grantPermissions",
+  "clearPermissions",
+  "clipboardRead",
+  "clipboardWrite",
   "handleDialog",
   "downloads",
   "setSessionName",
@@ -210,6 +268,14 @@ function summarizeTargetForHud(target, depth = 0) {
     const inner = summarizeTargetForHud(target.target, depth + 1);
     return sanitizeLabel(inner ? `${target.frame} > ${inner}` : target.frame, 64);
   }
+  if (target.within && target.target) {
+    const outer = summarizeTargetForHud(target.within, depth + 1);
+    const inner = summarizeTargetForHud(target.target, depth + 1);
+    return sanitizeLabel(outer && inner ? `${outer} >> ${inner}` : inner || outer, 64);
+  }
+  if (typeof target.selector === "string" && target.selector) {
+    return sanitizeLabel(target.selector, 64);
+  }
   if (typeof target.ref === "string" && target.ref) {
     return sanitizeLabel(`ref:${target.ref}`, 32);
   }
@@ -250,7 +316,10 @@ export function formatSafeActionDetail(method, args) {
   return "";
 }
 
-function resolveTargetLocator(root, target) {
+function resolveTargetLocator(root, target, depth = 0) {
+  if (depth > 8) {
+    throw new Error("Target nesting exceeds maximum depth (8)");
+  }
   if (typeof target === "string") {
     return root.locator(target);
   }
@@ -260,11 +329,23 @@ function resolveTargetLocator(root, target) {
   if (typeof target.frame === "string" && target.frame) {
     const inner = target.target;
     if (!inner) throw new Error("Frame target requires an inner `target`");
-    return resolveTargetLocator(root.frameLocator(target.frame), inner);
+    return resolveTargetLocator(root.frameLocator(target.frame), inner, depth + 1);
+  }
+  if (target.within !== undefined && target.within !== null) {
+    const inner = target.target;
+    if (!inner) throw new Error("Scoped `within` target requires an inner `target`");
+    const parentLoc = resolveTargetLocator(root, target.within, depth + 1);
+    let scoped = resolveTargetLocator(parentLoc, inner, depth + 1);
+    if (typeof target.nth === "number" && Number.isFinite(target.nth)) {
+      scoped = scoped.nth(Math.trunc(target.nth));
+    }
+    return scoped;
   }
 
   let locator;
-  if (typeof target.ref === "string" && target.ref) {
+  if (typeof target.selector === "string" && target.selector) {
+    locator = root.locator(target.selector);
+  } else if (typeof target.ref === "string" && target.ref) {
     locator = root.locator(`aria-ref=${target.ref}`);
   } else if (typeof target.role === "string" && target.role) {
     const roleOpts = {};
@@ -282,13 +363,81 @@ function resolveTargetLocator(root, target) {
   } else if (isPatternLike(target.text)) {
     locator = root.getByText(revivePattern(target.text), { exact: Boolean(target.exact) });
   } else {
-    throw new Error("Unsupported target descriptor; expected selector string, ref, role, label, placeholder, testId, text, or frame");
+    throw new Error(
+      "Unsupported target descriptor; expected selector string, ref, role, label, placeholder, testId, text, selector, within, or frame"
+    );
+  }
+
+  const filterOpts = {};
+  let hasFilter = false;
+  if (target.hasText !== undefined && target.hasText !== null) {
+    filterOpts.hasText = revivePattern(target.hasText);
+    hasFilter = true;
+  }
+  if (target.hasNotText !== undefined && target.hasNotText !== null) {
+    filterOpts.hasNotText = revivePattern(target.hasNotText);
+    hasFilter = true;
+  }
+  if (target.has !== undefined && target.has !== null) {
+    filterOpts.has = resolveTargetLocator(root, target.has, depth + 1);
+    hasFilter = true;
+  }
+  if (target.hasNot !== undefined && target.hasNot !== null) {
+    filterOpts.hasNot = resolveTargetLocator(root, target.hasNot, depth + 1);
+    hasFilter = true;
+  }
+  if (hasFilter && typeof locator.filter === "function") {
+    locator = locator.filter(filterOpts);
   }
 
   if (typeof target.nth === "number" && Number.isFinite(target.nth)) {
     return locator.nth(Math.trunc(target.nth));
   }
   return locator;
+}
+
+function normalizeModifiers(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out = [];
+  for (const m of raw) {
+    const s = String(m || "").trim();
+    if (!VALID_MODIFIERS.has(s)) {
+      throw new TypeError(`Invalid modifier "${s}" (expected Alt, Control, ControlOrMeta, Meta, or Shift)`);
+    }
+    if (!out.includes(s)) out.push(s);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizePosition(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const x = Number(raw.x);
+  const y = Number(raw.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new TypeError("position requires finite numeric x and y");
+  }
+  return { x, y };
+}
+
+function compileRouteMatcher(rawPattern) {
+  const revived = revivePattern(rawPattern);
+  if (revived instanceof RegExp) {
+    return {
+      matcher: revived,
+      label: revived.toString(),
+    };
+  }
+  if (typeof revived !== "string" || !revived.trim()) {
+    throw new TypeError("Route pattern must be a non-empty string or RegExp");
+  }
+  const str = revived.trim();
+  if (str.includes("*") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(str)) {
+    return { matcher: str, label: str };
+  }
+  return {
+    matcher: (url) => url.href.includes(str),
+    label: str,
+  };
 }
 
 function buildUrlResponseMatcher(rawPattern, opts = {}) {
@@ -329,19 +478,30 @@ function parseTabIndex(raw) {
 }
 
 export class CodeModeSession {
-  constructor({ session, ensureContext, resetContext = null, files, defaultTimezoneId = "", defaultLocale = "" }) {
+  constructor({
+    session,
+    ensureContext,
+    resetContext = null,
+    files,
+    defaultTimezoneId = "",
+    defaultLocale = "",
+    reapplyLoopbackPermission = null,
+    recordAction = null,
+  }) {
     this.session = session;
     this.ensureContext = ensureContext;
     this.resetContextFn = resetContext;
     this.files = files;
     this.defaultTimezoneId = defaultTimezoneId || "";
     this.defaultLocale = defaultLocale || "";
+    this.reapplyLoopbackPermission = reapplyLoopbackPermission;
+    this.recordAction = recordAction;
 
     this.activePageIndex = 0;
     this.contextBound = false;
     this.attachedPages = new WeakSet();
     this.pendingFileChooser = null;
-    this.nextDialogAction = null;
+    this.dialogActionQueue = [];
     this.downloadTasks = new WeakMap();
     this.pendingDownloads = new Set();
     this.savedDownloads = [];
@@ -349,6 +509,11 @@ export class CodeModeSession {
     this.pageConsoleLogs = new WeakMap();
     this.pageNetworkLogs = new WeakMap();
     this.pageWsLogs = new WeakMap();
+    this.pageDialogLogs = new WeakMap();
+    this.requestStartTimes = new WeakMap();
+    this.activeRoutes = [];
+    this.nextRouteId = 1;
+    this.tracingActive = false;
   }
 
   #setActivePageIndex(idx) {
@@ -359,7 +524,9 @@ export class CodeModeSession {
   #resetStateForNewContext() {
     this.contextBound = false;
     this.pendingFileChooser = null;
-    this.nextDialogAction = null;
+    this.dialogActionQueue = [];
+    this.activeRoutes = [];
+    this.tracingActive = false;
     this.#setActivePageIndex(0);
   }
 
@@ -491,14 +658,27 @@ export class CodeModeSession {
     const consoleArr = [];
     const networkArr = [];
     const wsArr = [];
+    const dialogArr = [];
     this.pageConsoleLogs.set(page, consoleArr);
     this.pageNetworkLogs.set(page, networkArr);
     this.pageWsLogs.set(page, wsArr);
+    this.pageDialogLogs.set(page, dialogArr);
 
     page.on?.("console", (msg) => {
+      const loc = typeof msg.location === "function" ? msg.location() : null;
+      const hasLoc = Boolean(loc && loc.url);
       pushRing(consoleArr, {
         level: String(msg.type?.() || "log"),
         text: String(msg.text?.() || "").slice(0, MAX_LOG_TEXT_CHARS),
+        ...(hasLoc
+          ? {
+              location: {
+                url: maskSensitiveUrl(String(loc.url)).slice(0, 256),
+                lineNumber: Number(loc.lineNumber || 0),
+                columnNumber: Number(loc.columnNumber || 0),
+              },
+            }
+          : {}),
         ts: Date.now(),
       });
     });
@@ -509,24 +689,40 @@ export class CodeModeSession {
         ts: Date.now(),
       });
     });
+    page.on?.("request", (req) => {
+      this.requestStartTimes.set(req, Date.now());
+    });
     page.on?.("response", (resp) => {
       const req = resp.request?.();
+      const now = Date.now();
+      const startedAt = req ? this.requestStartTimes.get(req) : undefined;
+      if (req) this.requestStartTimes.delete(req);
+      const headers = typeof resp.headers === "function" ? resp.headers() : {};
+      const contentType = String(headers["content-type"] || "").split(";")[0].trim().slice(0, 96);
       pushRing(networkArr, {
         method: String(req?.method?.() || "GET"),
         url: maskSensitiveUrl(String(resp.url?.() || "")).slice(0, MAX_LOG_TEXT_CHARS),
         status: Number(resp.status?.() || 0),
         ok: Boolean(resp.ok?.()),
-        ts: Date.now(),
+        resourceType: String(req?.resourceType?.() || ""),
+        ...(contentType ? { contentType } : {}),
+        durationMs: typeof startedAt === "number" ? Math.max(0, now - startedAt) : 0,
+        ts: now,
       });
     });
     page.on?.("requestfailed", (req) => {
+      const now = Date.now();
+      const startedAt = this.requestStartTimes.get(req);
+      this.requestStartTimes.delete(req);
       pushRing(networkArr, {
         method: String(req.method?.() || "GET"),
         url: maskSensitiveUrl(String(req.url?.() || "")).slice(0, MAX_LOG_TEXT_CHARS),
         status: 0,
         ok: false,
+        resourceType: String(req.resourceType?.() || ""),
+        durationMs: typeof startedAt === "number" ? Math.max(0, now - startedAt) : 0,
         error: String(req.failure?.()?.errorText || "Request failed").slice(0, 160),
-        ts: Date.now(),
+        ts: now,
       });
     });
     page.on?.("websocket", (ws) => {
@@ -590,13 +786,21 @@ export class CodeModeSession {
       this.pageConsoleLogs.delete(page);
       this.pageNetworkLogs.delete(page);
       this.pageWsLogs.delete(page);
+      this.pageDialogLogs.delete(page);
     });
     page.on?.("dialog", async (dialog) => {
-      const rule = this.nextDialogAction;
-      this.nextDialogAction = null;
+      const rule = this.dialogActionQueue.length > 0 ? this.dialogActionQueue.shift() : null;
+      const handledAction = rule?.action === "accept" ? "accept" : "dismiss";
+      pushRing(dialogArr, {
+        type: String(dialog.type?.() || "alert"),
+        message: maskSensitiveText(String(dialog.message?.() || "")).slice(0, MAX_LOG_TEXT_CHARS),
+        defaultValue: maskSensitiveText(String(dialog.defaultValue?.() || "")).slice(0, 200),
+        action: handledAction,
+        ts: Date.now(),
+      });
       try {
-        if (rule?.action === "accept") {
-          await dialog.accept(rule.promptText);
+        if (handledAction === "accept") {
+          await dialog.accept(rule?.promptText);
         } else {
           await dialog.dismiss();
         }
@@ -742,6 +946,7 @@ export class CodeModeSession {
       at: new Date().toISOString(),
     };
     this.session.lastAction = action;
+    this.recordAction?.({ kind: "agent", ...action });
     this.session.activeStream?.notifyAgentAction?.(action);
 
     // Short-circuit metadata-only calls BEFORE ensurePage() so they never eagerly spawn Chromium.
@@ -766,7 +971,32 @@ export class CodeModeSession {
           : validateLocale(opts.locale) || this.defaultLocale
         : this.session.locale || "";
 
+      const extraCtxOpts = {};
+      for (const k of [
+        "storageState",
+        "device",
+        "viewport",
+        "userAgent",
+        "isMobile",
+        "hasTouch",
+        "deviceScaleFactor",
+        "colorScheme",
+        "geolocation",
+        "permissions",
+      ]) {
+        if (Object.prototype.hasOwnProperty.call(opts, k)) {
+          extraCtxOpts[k] = opts[k];
+        }
+      }
+
       if (!this.session.context && !this.session.contextPromise) {
+        if (this.resetContextFn) {
+          return await this.resetContextFn({
+            timezoneId: nextTz,
+            locale: nextLoc,
+            ...extraCtxOpts,
+          });
+        }
         this.session.timezoneId = nextTz;
         this.session.locale = nextLoc;
         return { ok: true, reset: false, timezoneId: nextTz || null, locale: nextLoc || null };
@@ -774,9 +1004,14 @@ export class CodeModeSession {
       if (!this.resetContextFn) {
         throw new Error("resetContext is not supported in this host configuration");
       }
+      if (this.tracingActive && this.session.context?.tracing) {
+        await this.session.context.tracing.stop().catch(() => {});
+        this.tracingActive = false;
+      }
       return await this.resetContextFn({
         timezoneId: nextTz,
         locale: nextLoc,
+        ...extraCtxOpts,
         flushDownloads: () => this.flushDownloads(),
         onContextReplaced: () => this.#resetStateForNewContext(),
         ensureInitialPage: () => this.ensurePage(),
@@ -819,12 +1054,20 @@ export class CodeModeSession {
         );
         return { url: page.url(), title: await page.title().catch(() => "") };
       }
-      case "back":
-        await this.#raceAbort(page.goBack({ timeout: DEFAULT_NAV_TIMEOUT_MS }), signal, stopPageLoad);
+      case "back": {
+        const opts = asObj(args[0]);
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
+        const waitUntil = VALID_WAIT_UNTIL.has(opts.waitUntil) ? opts.waitUntil : "domcontentloaded";
+        await this.#raceAbort(page.goBack({ waitUntil, timeout }), signal, stopPageLoad);
         return { url: page.url() };
-      case "forward":
-        await this.#raceAbort(page.goForward({ timeout: DEFAULT_NAV_TIMEOUT_MS }), signal, stopPageLoad);
+      }
+      case "forward": {
+        const opts = asObj(args[0]);
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
+        const waitUntil = VALID_WAIT_UNTIL.has(opts.waitUntil) ? opts.waitUntil : "domcontentloaded";
+        await this.#raceAbort(page.goForward({ waitUntil, timeout }), signal, stopPageLoad);
         return { url: page.url() };
+      }
       case "url":
         return page.url();
       case "title":
@@ -871,13 +1114,67 @@ export class CodeModeSession {
         return resolveTargetLocator(page, args[0]).getAttribute(String(args[1] || ""), {
           timeout: DEFAULT_ACTION_TIMEOUT_MS,
         });
+      case "allTexts": {
+        const opts = asObj(args[1]);
+        const maxItems = clampNumber(opts.maxItems, 1, 1000, 500);
+        const maxChars = clampNumber(opts.maxChars, 100, 128_000, DEFAULT_TEXT_CAP);
+        const loc = resolveTargetLocator(page, args[0]);
+        const raw = await loc.allInnerTexts();
+        const out = [];
+        let total = 0;
+        for (let i = 0; i < Math.min(raw.length, maxItems); i += 1) {
+          const item = String(raw[i] ?? "");
+          if (total + item.length > maxChars) {
+            const rem = Math.max(0, maxChars - total);
+            if (rem > 0) out.push(`${item.slice(0, rem)}... [truncated]`);
+            break;
+          }
+          out.push(item);
+          total += item.length;
+        }
+        return out;
+      }
+      case "allAttrs": {
+        const attrName = String(args[1] || "").trim();
+        if (!attrName) throw new TypeError("allAttrs requires a non-empty attribute name");
+        const opts = asObj(args[2]);
+        const maxItems = clampNumber(opts.maxItems, 1, 1000, 500);
+        const loc = resolveTargetLocator(page, args[0]);
+        const vals = await loc.evaluateAll(
+          (els, arg) => els.slice(0, arg.maxItems).map((el) => el.getAttribute(arg.attrName)),
+          { attrName, maxItems }
+        );
+        return vals;
+      }
+      case "boundingBox": {
+        const opts = asObj(args[1]);
+        const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        return resolveTargetLocator(page, args[0]).boundingBox({ timeout });
+      }
       case "count":
         return resolveTargetLocator(page, args[0]).count();
       case "isVisible":
         return resolveTargetLocator(page, args[0]).isVisible();
+      case "isChecked": {
+        const opts = asObj(args[1]);
+        const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        return resolveTargetLocator(page, args[0]).isChecked({ timeout });
+      }
+      case "isDisabled": {
+        const opts = asObj(args[1]);
+        const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        return resolveTargetLocator(page, args[0]).isDisabled({ timeout });
+      }
+      case "isEditable": {
+        const opts = asObj(args[1]);
+        const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        return resolveTargetLocator(page, args[0]).isEditable({ timeout });
+      }
       case "screenshot": {
         const opts = asObj(args[0]);
         const attach = opts.attach !== false;
+        const format = String(opts.format || "jpeg").trim().toLowerCase() === "png" ? "png" : "jpeg";
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         // Reserve image slot synchronously so concurrent Promise.all calls cannot bypass MAX_ATTACHED_IMAGES.
         if (attach) {
           if (execCtx.reservedImages >= MAX_ATTACHED_IMAGES) {
@@ -885,8 +1182,17 @@ export class CodeModeSession {
           }
           execCtx.reservedImages += 1;
         }
-        const quality = clampNumber(opts.quality, 20, 95, 70);
-        const shotOpts = { type: "jpeg", quality, fullPage: Boolean(opts.fullPage) };
+        const shotOpts = {
+          type: format,
+          fullPage: Boolean(opts.fullPage),
+          timeout,
+        };
+        if (format === "jpeg") {
+          shotOpts.quality = clampNumber(opts.quality, 20, 95, 70);
+        }
+        if (Array.isArray(opts.mask) && opts.mask.length > 0) {
+          shotOpts.mask = opts.mask.slice(0, 20).map((t) => resolveTargetLocator(page, t));
+        }
         let buf;
         try {
           buf = await this.#raceAbort(
@@ -905,25 +1211,164 @@ export class CodeModeSession {
           execCtx.attachedImages.push({
             type: "image",
             data: buf.toString("base64"),
-            mimeType: "image/jpeg",
+            mimeType: format === "png" ? "image/png" : "image/jpeg",
           });
         }
-        return { attached: attach, index, bytes: buf.length };
+        let savedDownload = null;
+        if (opts.save) {
+          if (buf.length > this.files.maxFileBytes) {
+            throw new StructuredError({
+              layer: LAYERS.SANDBOX,
+              code: ERROR_CODES.FILE_TOO_LARGE,
+              message: `Screenshot (${buf.length} bytes) exceeds maximum file size`,
+              httpStatus: 413,
+            });
+          }
+          const ext = format === "png" ? ".png" : ".jpg";
+          const suggested =
+            typeof opts.save === "string" && opts.save.trim()
+              ? opts.save.trim()
+              : `screenshot-${Date.now()}${ext}`;
+          savedDownload = await this.files.commitDownload(this.session.id, suggested, (tmpPath) =>
+            fsp.writeFile(tmpPath, buf, { mode: 0o600 })
+          );
+          this.#recordSavedDownload(savedDownload);
+        }
+        return {
+          attached: attach,
+          index,
+          bytes: buf.length,
+          format,
+          ...(savedDownload ? { download: savedDownload } : {}),
+        };
+      }
+      case "pdf": {
+        const opts = asObj(args[0]);
+        if (typeof page.pdf !== "function") {
+          throw new Error("page.pdf() is not supported by this browser driver");
+        }
+        const pdfOpts = {
+          printBackground: opts.printBackground !== false,
+          landscape: Boolean(opts.landscape),
+          preferCSSPageSize: Boolean(opts.preferCSSPageSize),
+        };
+        if (typeof opts.format === "string" && opts.format.trim()) pdfOpts.format = opts.format.trim();
+        if (opts.width !== undefined && opts.width !== null) pdfOpts.width = opts.width;
+        if (opts.height !== undefined && opts.height !== null) pdfOpts.height = opts.height;
+        if (opts.scale !== undefined && opts.scale !== null) {
+          const s = Number(opts.scale);
+          if (!Number.isFinite(s) || s < 0.1 || s > 2) {
+            throw new TypeError("pdf scale must be between 0.1 and 2");
+          }
+          pdfOpts.scale = s;
+        }
+        if (typeof opts.pageRanges === "string" && opts.pageRanges.trim()) {
+          pdfOpts.pageRanges = opts.pageRanges.trim();
+        }
+        if (opts.margin && typeof opts.margin === "object" && !Array.isArray(opts.margin)) {
+          const margin = {};
+          for (const side of ["top", "right", "bottom", "left"]) {
+            if (opts.margin[side] !== undefined && opts.margin[side] !== null) {
+              margin[side] = opts.margin[side];
+            }
+          }
+          if (Object.keys(margin).length > 0) pdfOpts.margin = margin;
+        }
+        const buf = await this.#raceAbort(page.pdf(pdfOpts), signal);
+        this.#assertOperational(signal);
+        if (buf.length > this.files.maxFileBytes) {
+          throw new StructuredError({
+            layer: LAYERS.SANDBOX,
+            code: ERROR_CODES.FILE_TOO_LARGE,
+            message: `PDF (${buf.length} bytes) exceeds maximum file size`,
+            httpStatus: 413,
+          });
+        }
+        const rawName = typeof opts.filename === "string" && opts.filename.trim() ? opts.filename.trim() : `page-${Date.now()}.pdf`;
+        const filename = rawName.toLowerCase().endsWith(".pdf") ? rawName : `${rawName}.pdf`;
+        const entry = await this.files.commitDownload(this.session.id, filename, (tmpPath) =>
+          fsp.writeFile(tmpPath, buf, { mode: 0o600 })
+        );
+        this.#recordSavedDownload(entry);
+        return { ...entry, format: pdfOpts.format || "Letter" };
+      }
+      case "startTracing": {
+        const opts = asObj(args[0]);
+        if (!context.tracing || typeof context.tracing.start !== "function") {
+          throw new Error("Tracing is not supported by this browser context");
+        }
+        if (this.tracingActive) {
+          throw new Error("Tracing is already active; call browser.stopTracing() first");
+        }
+        await context.tracing.start({
+          screenshots: opts.screenshots !== false,
+          snapshots: opts.snapshots !== false,
+          sources: Boolean(opts.sources),
+          ...(typeof opts.title === "string" && opts.title.trim() ? { title: opts.title.trim().slice(0, 128) } : {}),
+        });
+        this.tracingActive = true;
+        return { ok: true, active: true };
+      }
+      case "stopTracing": {
+        const opts = asObj(args[0]);
+        if (!this.tracingActive || !context.tracing || typeof context.tracing.stop !== "function") {
+          throw new Error("Tracing is not active; call browser.startTracing() first");
+        }
+        const rawName =
+          typeof opts.filename === "string" && opts.filename.trim() ? opts.filename.trim() : `trace-${Date.now()}.zip`;
+        const filename = rawName.toLowerCase().endsWith(".zip") ? rawName : `${rawName}.zip`;
+        try {
+          const entry = await this.files.commitDownload(this.session.id, filename, (tmpPath) =>
+            context.tracing.stop({ path: tmpPath })
+          );
+          this.tracingActive = false;
+          this.#recordSavedDownload(entry);
+          return entry;
+        } catch (err) {
+          this.tracingActive = false;
+          await context.tracing.stop().catch(() => {});
+          throw err;
+        }
       }
       case "click": {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
         const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal);
-        await this.#raceAbort(
-          loc.click({
-            button: opts.button || "left",
-            clickCount: clampNumber(opts.clickCount, 1, 3, 1),
-            force: Boolean(opts.force),
-            timeout: Math.max(100, rem),
-          }),
-          signal
-        );
+        const clickOpts = {
+          button: opts.button || "left",
+          clickCount: clampNumber(opts.clickCount, 1, 3, 1),
+          force: Boolean(opts.force),
+          timeout: Math.max(100, rem),
+        };
+        const modifiers = normalizeModifiers(opts.modifiers);
+        if (modifiers) clickOpts.modifiers = modifiers;
+        const position = normalizePosition(opts.position);
+        if (position) clickOpts.position = position;
+        if (opts.delay !== undefined && opts.delay !== null) {
+          clickOpts.delay = clampNumber(opts.delay, 0, 2000, 0);
+        }
+        await this.#raceAbort(loc.click(clickOpts), signal);
+        return { ok: true };
+      }
+      case "dblclick": {
+        const opts = asObj(args[1]);
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const loc = resolveTargetLocator(page, args[0]);
+        const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal);
+        const dblOpts = {
+          button: opts.button || "left",
+          force: Boolean(opts.force),
+          timeout: Math.max(100, rem),
+        };
+        const modifiers = normalizeModifiers(opts.modifiers);
+        if (modifiers) dblOpts.modifiers = modifiers;
+        const position = normalizePosition(opts.position);
+        if (position) dblOpts.position = position;
+        if (opts.delay !== undefined && opts.delay !== null) {
+          dblOpts.delay = clampNumber(opts.delay, 0, 2000, 0);
+        }
+        await this.#raceAbort(loc.dblclick(dblOpts), signal);
         return { ok: true };
       }
       case "fill": {
@@ -951,6 +1396,22 @@ export class CodeModeSession {
           }),
           signal
         );
+        return { ok: true };
+      }
+      case "clear": {
+        const opts = asObj(args[1]);
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const loc = resolveTargetLocator(page, args[0]);
+        const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal);
+        await this.#raceAbort(loc.clear({ force: Boolean(opts.force), timeout: Math.max(100, rem) }), signal);
+        return { ok: true };
+      }
+      case "focus": {
+        const opts = asObj(args[1]);
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const loc = resolveTargetLocator(page, args[0]);
+        const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal);
+        await this.#raceAbort(loc.focus({ timeout: Math.max(100, rem) }), signal);
         return { ok: true };
       }
       case "select": {
@@ -985,6 +1446,31 @@ export class CodeModeSession {
       case "scroll": {
         const opts = asObj(args[0]);
         if (opts.target) {
+          const hasDelta =
+            (opts.x !== undefined && opts.x !== null) || (opts.y !== undefined && opts.y !== null);
+          const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+          const loc = resolveTargetLocator(page, opts.target);
+          if (hasDelta) {
+            const dx = Number(opts.x ?? 0);
+            const dy = Number(opts.y ?? 0);
+            if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+              throw new TypeError("scroll x and y deltas must be finite numbers");
+            }
+            const pos = await loc.evaluate(
+              (el, arg) => {
+                if (typeof el.scrollBy === "function") {
+                  el.scrollBy({ left: arg.dx, top: arg.dy, behavior: "instant" });
+                } else {
+                  el.scrollLeft = (el.scrollLeft || 0) + arg.dx;
+                  el.scrollTop = (el.scrollTop || 0) + arg.dy;
+                }
+                return { scrollLeft: Number(el.scrollLeft || 0), scrollTop: Number(el.scrollTop || 0) };
+              },
+              { dx, dy },
+              { timeout }
+            );
+            return { ok: true, ...pos };
+          }
           const block = opts.block === undefined || opts.block === null ? "center" : String(opts.block);
           const inline = opts.inline === undefined || opts.inline === null ? "nearest" : String(opts.inline);
           if (!VALID_SCROLL_POSITIONS.has(block)) {
@@ -993,8 +1479,6 @@ export class CodeModeSession {
           if (!VALID_SCROLL_POSITIONS.has(inline)) {
             throw new TypeError(`Invalid scroll inline "${inline}" (expected center, nearest, start, or end)`);
           }
-          const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
-          const loc = resolveTargetLocator(page, opts.target);
           await loc.evaluate(
             (el, arg) => {
               if (typeof el.scrollIntoView === "function") {
@@ -1013,6 +1497,55 @@ export class CodeModeSession {
           await page.mouse.wheel(x, y);
         }
         return { ok: true };
+      }
+      case "dragAndDrop": {
+        const opts = asObj(args[2]);
+        const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const sourceLoc = resolveTargetLocator(page, args[0]);
+        const targetLoc = resolveTargetLocator(page, args[1]);
+        const rem = await this.#waitLocatorAbortable(sourceLoc, opts.force ? "attached" : "visible", timeout, signal);
+        const dragOpts = {
+          force: Boolean(opts.force),
+          timeout: Math.max(100, rem),
+        };
+        const sp = normalizePosition(opts.sourcePosition);
+        if (sp) dragOpts.sourcePosition = sp;
+        const tp = normalizePosition(opts.targetPosition);
+        if (tp) dragOpts.targetPosition = tp;
+        await this.#raceAbort(sourceLoc.dragTo(targetLoc, dragOpts), signal);
+        return { ok: true };
+      }
+      case "mouseClick": {
+        const x = Number(args[0]);
+        const y = Number(args[1]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          throw new TypeError("mouseClick requires finite numeric x and y coordinates");
+        }
+        const opts = asObj(args[2]);
+        await this.#raceAbort(
+          page.mouse.click(x, y, {
+            button: opts.button || "left",
+            clickCount: clampNumber(opts.clickCount, 1, 3, 1),
+            delay: clampNumber(opts.delay, 0, 2000, 0),
+          }),
+          signal
+        );
+        return { ok: true, x, y };
+      }
+      case "mouseMove": {
+        const x = Number(args[0]);
+        const y = Number(args[1]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          throw new TypeError("mouseMove requires finite numeric x and y coordinates");
+        }
+        const opts = asObj(args[2]);
+        await this.#raceAbort(
+          page.mouse.move(x, y, {
+            steps: clampNumber(opts.steps, 1, 50, 1),
+          }),
+          signal
+        );
+        return { ok: true, x, y };
       }
       case "setInputFiles": {
         const [target, uploadHandles] = args;
@@ -1166,6 +1699,26 @@ export class CodeModeSession {
         }
         return { ok: true };
       }
+      case "waitForPopup": {
+        const opts = asObj(args[0]);
+        const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
+        const popup = await this.#raceAbort(page.waitForEvent("popup", { timeout }), signal);
+        this.#assertOperational(signal);
+        this.#bindPage(popup);
+        const updatedPages = this.#openPages(context);
+        const idx = updatedPages.indexOf(popup);
+        const switchTo = opts.switchTo !== false;
+        if (switchTo && idx >= 0) {
+          this.#setActivePageIndex(idx);
+          await popup.bringToFront?.().catch(() => {});
+        }
+        return {
+          index: idx >= 0 ? idx : this.activePageIndex,
+          url: popup.url(),
+          title: await popup.title().catch(() => ""),
+          switched: Boolean(switchTo && idx >= 0),
+        };
+      }
       case "waitForDownload": {
         const opts = asObj(args[0]);
         const timeout = clampNumber(opts.timeout, 200, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
@@ -1208,7 +1761,8 @@ export class CodeModeSession {
         };
       }
       case "eval": {
-        const [fnOrExpr, arg] = args;
+        const [fnOrExpr, arg, rawOpts] = args;
+        const opts = asObj(rawOpts);
         const expr = String(fnOrExpr || "")
           .trim()
           .replace(/;(\s*(?:\/\/[^\n]*\s*|\/\*[\s\S]*?\*\/\s*)*)$/, "$1");
@@ -1216,6 +1770,21 @@ export class CodeModeSession {
         const callArg = args.length >= 2 ? (arg === undefined ? "undefined" : JSON.stringify(arg)) : "";
         // Evaluate via Playwright's string expression path (CDP Runtime.evaluate) so strict page CSP without 'unsafe-eval' never blocks it.
         const script = `(() => {\n  const __bbTarget = (\n${expr}\n  );\n  return typeof __bbTarget === "function" ? __bbTarget(${callArg}) : __bbTarget;\n})()`;
+        if (typeof opts.frame === "string" && opts.frame.trim()) {
+          const handle = await page.locator(opts.frame.trim()).first().elementHandle({ timeout: DEFAULT_ACTION_TIMEOUT_MS });
+          if (!handle) {
+            throw new Error(`Frame element not found for selector "${opts.frame.trim()}"`);
+          }
+          try {
+            const frame = await handle.contentFrame();
+            if (!frame) {
+              throw new Error(`Element "${opts.frame.trim()}" does not have an accessible contentFrame`);
+            }
+            return await frame.evaluate(script);
+          } finally {
+            await handle.dispose().catch(() => {});
+          }
+        }
         return page.evaluate(script);
       }
       case "tabs": {
@@ -1234,7 +1803,13 @@ export class CodeModeSession {
         const [rawUrl] = args;
         const next = await context.newPage();
         if (next.isClosed?.()) {
-          throw new Error("Unable to open new tab (MAX_PAGES_PER_SESSION limit reached)");
+          throw new StructuredError({
+            layer: LAYERS.BROWSER,
+            code: ERROR_CODES.MAX_PAGES_EXCEEDED,
+            message: "Unable to open new tab (MAX_PAGES_PER_SESSION limit reached)",
+            remediation: "Close unused tabs with browser.closeTab(index) before opening another tab",
+            httpStatus: 429,
+          });
         }
         await next.setViewportSize?.(DEFAULT_VIEWPORT).catch(() => {});
         this.#bindPage(next);
@@ -1264,7 +1839,11 @@ export class CodeModeSession {
         }
         await pages[idx].close();
         const remaining = this.#openPages(context);
-        this.#setActivePageIndex(Math.max(0, Math.min(this.activePageIndex, remaining.length - 1)));
+        let nextActive = this.activePageIndex;
+        if (idx < nextActive) {
+          nextActive -= 1;
+        }
+        this.#setActivePageIndex(Math.max(0, Math.min(nextActive, remaining.length - 1)));
         return { remaining: remaining.length };
       }
       case "console": {
@@ -1281,7 +1860,10 @@ export class CodeModeSession {
         if (selected.length > 1) {
           items.sort((a, b) => a.ts - b.ts);
         }
-        if (opts.level) items = items.filter((e) => e.level === String(opts.level));
+        if (opts.level) {
+          const want = String(opts.level).toLowerCase() === "warn" ? "warning" : String(opts.level).toLowerCase();
+          items = items.filter((e) => String(e.level || "").toLowerCase() === want);
+        }
         return items.slice(-limit);
       }
       case "network": {
@@ -1302,8 +1884,125 @@ export class CodeModeSession {
           items = items.filter((e) => e.status >= Number(opts.statusMin));
         }
         if (opts.urlIncludes) items = items.filter((e) => e.url.includes(String(opts.urlIncludes)));
+        if (opts.urlPattern !== undefined && opts.urlPattern !== null) {
+          const pat = revivePattern(opts.urlPattern);
+          if (pat instanceof RegExp) {
+            items = items.filter((e) => {
+              pat.lastIndex = 0;
+              return pat.test(e.url);
+            });
+          } else if (typeof pat === "string" && pat) {
+            items = items.filter((e) => e.url.includes(pat));
+          }
+        }
+        if (opts.resourceType) {
+          const wantTypes = Array.isArray(opts.resourceType)
+            ? new Set(opts.resourceType.map((t) => String(t).trim().toLowerCase()))
+            : new Set([String(opts.resourceType).trim().toLowerCase()]);
+          items = items.filter((e) => wantTypes.has(String(e.resourceType || "").toLowerCase()));
+        }
         if (opts.failedOnly) items = items.filter((e) => !e.ok);
         return items.slice(-limit);
+      }
+      case "dialogs": {
+        const opts = asObj(args[0]);
+        const limit = clampNumber(opts.limit, 1, MAX_LOG_RING, 50);
+        const selected = this.#selectLogPages(pages, opts.tab);
+        const items = [];
+        for (const { pg, tabIndex } of selected) {
+          const buf = this.pageDialogLogs.get(pg) || [];
+          for (const entry of buf) {
+            items.push({ ...entry, tabIndex });
+          }
+        }
+        if (selected.length > 1) {
+          items.sort((a, b) => a.ts - b.ts);
+        }
+        return items.slice(-limit);
+      }
+      case "clearDiagnostics": {
+        const opts = asObj(args[0]);
+        const hasSpecific =
+          opts.console !== undefined ||
+          opts.network !== undefined ||
+          opts.websockets !== undefined ||
+          opts.dialogs !== undefined;
+        const clearConsole = hasSpecific ? Boolean(opts.console) : true;
+        const clearNetwork = hasSpecific ? Boolean(opts.network) : true;
+        const clearWs = hasSpecific ? Boolean(opts.websockets) : true;
+        const clearDialogs = hasSpecific ? Boolean(opts.dialogs) : true;
+        const selected = this.#selectLogPages(pages, opts.tab);
+        for (const { pg } of selected) {
+          if (clearConsole) {
+            const arr = this.pageConsoleLogs.get(pg);
+            if (arr) arr.length = 0;
+          }
+          if (clearNetwork) {
+            const arr = this.pageNetworkLogs.get(pg);
+            if (arr) arr.length = 0;
+          }
+          if (clearWs) {
+            const arr = this.pageWsLogs.get(pg);
+            if (arr) arr.length = 0;
+          }
+          if (clearDialogs) {
+            const arr = this.pageDialogLogs.get(pg);
+            if (arr) arr.length = 0;
+          }
+        }
+        return { ok: true, cleared: { console: clearConsole, network: clearNetwork, websockets: clearWs, dialogs: clearDialogs } };
+      }
+      case "metrics": {
+        const pageTiming = await page
+          .evaluate(() => {
+            const nav = performance.getEntriesByType?.("navigation")?.[0];
+            const paints = performance.getEntriesByType?.("paint") || [];
+            const fp = paints.find((p) => p.name === "first-paint");
+            const fcp = paints.find((p) => p.name === "first-contentful-paint");
+            return {
+              url: location.href,
+              domNodes: document.getElementsByTagName("*").length,
+              domContentLoadedMs: nav ? Math.round(nav.domContentLoadedEventEnd) : null,
+              loadMs: nav ? Math.round(nav.loadEventEnd) : null,
+              ttfbMs: nav ? Math.round(nav.responseStart) : null,
+              transferSize: nav && typeof nav.transferSize === "number" ? nav.transferSize : null,
+              firstPaintMs: fp ? Math.round(fp.startTime) : null,
+              firstContentfulPaintMs: fcp ? Math.round(fcp.startTime) : null,
+            };
+          })
+          .catch(() => ({ url: page.url() }));
+
+        let cdpMetrics = {};
+        if (typeof context.newCDPSession === "function") {
+          let cdp = null;
+          try {
+            cdp = await context.newCDPSession(page);
+            await cdp.send("Performance.enable");
+            const res = await cdp.send("Performance.getMetrics");
+            const keep = new Set([
+              "JSHeapUsedSize",
+              "JSHeapTotalSize",
+              "Nodes",
+              "JSEventListeners",
+              "Documents",
+              "Frames",
+              "LayoutCount",
+              "RecalcStyleCount",
+              "ScriptDuration",
+              "TaskDuration",
+            ]);
+            for (const m of res?.metrics || []) {
+              if (keep.has(m.name)) {
+                cdpMetrics[m.name] = m.value;
+              }
+            }
+          } catch {
+            cdpMetrics = {};
+          } finally {
+            await cdp?.detach?.().catch(() => {});
+          }
+        }
+        return { ...pageTiming, cdp: cdpMetrics };
       }
       case "websockets": {
         const opts = asObj(args[0]);
@@ -1337,18 +2036,434 @@ export class CodeModeSession {
         }
         return items.slice(-limit);
       }
-      case "cookies":
-        return context.cookies(Array.isArray(args[0]) ? args[0] : undefined);
-      case "clearCookies":
-        await context.clearCookies();
+      case "cookies": {
+        const urls =
+          typeof args[0] === "string" && args[0].trim()
+            ? [args[0].trim()]
+            : Array.isArray(args[0])
+            ? args[0]
+            : undefined;
+        return context.cookies(urls);
+      }
+      case "addCookies": {
+        const list = args[0];
+        if (!Array.isArray(list) || list.length === 0) {
+          throw new TypeError("addCookies requires a non-empty array of cookie objects");
+        }
+        if (list.length > 200) {
+          throw new TypeError("addCookies accepts at most 200 cookies per call");
+        }
+        const cleaned = list.map((c, idx) => {
+          if (!c || typeof c !== "object" || Array.isArray(c)) {
+            throw new TypeError(`Cookie at index ${idx} must be an object`);
+          }
+          if (typeof c.name !== "string" || !c.name) {
+            throw new TypeError(`Cookie at index ${idx} requires a non-empty string name`);
+          }
+          if (typeof c.value !== "string") {
+            throw new TypeError(`Cookie at index ${idx} requires a string value`);
+          }
+          const hasUrl = typeof c.url === "string" && c.url.trim().length > 0;
+          const hasDomain = typeof c.domain === "string" && c.domain.trim().length > 0;
+          if (!hasUrl && !hasDomain) {
+            throw new TypeError(`Cookie "${c.name}" requires either url or domain`);
+          }
+          const out = { name: c.name, value: c.value };
+          if (hasUrl) {
+            out.url = c.url.trim();
+          } else {
+            out.domain = c.domain.trim();
+            out.path = typeof c.path === "string" && c.path ? c.path : "/";
+          }
+          if (typeof c.expires === "number" && Number.isFinite(c.expires)) out.expires = c.expires;
+          if (typeof c.httpOnly === "boolean") out.httpOnly = c.httpOnly;
+          if (typeof c.secure === "boolean") out.secure = c.secure;
+          if (typeof c.sameSite === "string" && ["Strict", "Lax", "None"].includes(c.sameSite)) {
+            out.sameSite = c.sameSite;
+          }
+          return out;
+        });
+        await context.addCookies(cleaned);
+        return { added: cleaned.length };
+      }
+      case "clearCookies": {
+        const rawFilter = args[0];
+        if (rawFilter && typeof rawFilter === "object" && !Array.isArray(rawFilter)) {
+          const filter = {};
+          if (rawFilter.name !== undefined && rawFilter.name !== null) filter.name = revivePattern(rawFilter.name);
+          if (rawFilter.domain !== undefined && rawFilter.domain !== null) filter.domain = revivePattern(rawFilter.domain);
+          if (rawFilter.path !== undefined && rawFilter.path !== null) filter.path = revivePattern(rawFilter.path);
+          await context.clearCookies(filter);
+        } else {
+          await context.clearCookies();
+        }
         return { ok: true };
-      case "handleDialog":
-        this.nextDialogAction = { action: args[0] === "accept" ? "accept" : "dismiss", promptText: args[1] };
+      }
+      case "storageState": {
+        if (typeof context.storageState !== "function") {
+          throw new Error("storageState() is not supported by this browser context");
+        }
+        return await context.storageState();
+      }
+      case "mockRoute": {
+        if (typeof context.route !== "function") {
+          throw new Error("Route interception is not supported by this browser context");
+        }
+        if (this.activeRoutes.length >= MAX_ACTIVE_ROUTES) {
+          throw new Error(`Maximum ${MAX_ACTIVE_ROUTES} active routes reached; call browser.unroute() first`);
+        }
+        const { matcher, label } = compileRouteMatcher(args[0]);
+        const opts = asObj(args[1]);
+        const status = clampNumber(opts.status, 100, 599, 200);
+        const delayMs = clampNumber(opts.delayMs, 0, MAX_ROUTE_DELAY_MS, 0);
+        const times =
+          opts.times !== undefined && opts.times !== null ? clampNumber(opts.times, 1, 10_000, 1) : null;
+        const headers = {};
+        if (opts.headers && typeof opts.headers === "object" && !Array.isArray(opts.headers)) {
+          for (const [k, v] of Object.entries(opts.headers)) {
+            headers[String(k)] = String(v ?? "");
+          }
+        }
+        let body;
+        let contentType = typeof opts.contentType === "string" && opts.contentType.trim() ? opts.contentType.trim() : "";
+        if (opts.json !== undefined) {
+          body = JSON.stringify(opts.json);
+          if (!contentType) contentType = "application/json; charset=utf-8";
+        } else if (typeof opts.body === "string") {
+          body = opts.body;
+        } else if (opts.body !== undefined && opts.body !== null) {
+          body = String(opts.body);
+        } else {
+          body = "";
+        }
+        const id = `route-${this.nextRouteId++}`;
+        const entry = { id, kind: "mock", pattern: label, matcher, handler: null, hits: 0, times };
+        const handler = async (route) => {
+          if (entry.times !== null && entry.hits >= entry.times) {
+            await route.fallback();
+            return;
+          }
+          entry.hits += 1;
+          if (delayMs > 0) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+          const fulfillOpts = { status, body, headers };
+          if (contentType) fulfillOpts.contentType = contentType;
+          await route.fulfill(fulfillOpts);
+          if (entry.times !== null && entry.hits >= entry.times) {
+            const idx = this.activeRoutes.indexOf(entry);
+            if (idx >= 0) this.activeRoutes.splice(idx, 1);
+            await context.unroute(matcher, handler).catch(() => {});
+          }
+        };
+        entry.handler = handler;
+        await context.route(matcher, handler);
+        this.activeRoutes.push(entry);
+        return { id, kind: "mock", pattern: label };
+      }
+      case "abortRoute": {
+        if (typeof context.route !== "function") {
+          throw new Error("Route interception is not supported by this browser context");
+        }
+        if (this.activeRoutes.length >= MAX_ACTIVE_ROUTES) {
+          throw new Error(`Maximum ${MAX_ACTIVE_ROUTES} active routes reached; call browser.unroute() first`);
+        }
+        const { matcher, label } = compileRouteMatcher(args[0]);
+        const opts = asObj(args[1]);
+        const errorCode = String(opts.errorCode || "failed").trim().toLowerCase();
+        if (!VALID_ABORT_ERRORS.has(errorCode)) {
+          throw new TypeError(`Invalid abortRoute errorCode "${opts.errorCode}"`);
+        }
+        const resourceTypes = Array.isArray(opts.resourceTypes) && opts.resourceTypes.length > 0
+          ? new Set(opts.resourceTypes.map((r) => String(r).trim().toLowerCase()))
+          : null;
+        const id = `route-${this.nextRouteId++}`;
+        const entry = { id, kind: "abort", pattern: label, matcher, handler: null, hits: 0, times: null };
+        const handler = async (route) => {
+          if (resourceTypes) {
+            const rt = String(route.request?.()?.resourceType?.() || "").toLowerCase();
+            if (!resourceTypes.has(rt)) {
+              await route.fallback();
+              return;
+            }
+          }
+          entry.hits += 1;
+          await route.abort(errorCode);
+        };
+        entry.handler = handler;
+        await context.route(matcher, handler);
+        this.activeRoutes.push(entry);
+        return { id, kind: "abort", pattern: label, errorCode };
+      }
+      case "modifyRoute": {
+        if (typeof context.route !== "function") {
+          throw new Error("Route interception is not supported by this browser context");
+        }
+        if (this.activeRoutes.length >= MAX_ACTIVE_ROUTES) {
+          throw new Error(`Maximum ${MAX_ACTIVE_ROUTES} active routes reached; call browser.unroute() first`);
+        }
+        const { matcher, label } = compileRouteMatcher(args[0]);
+        const opts = asObj(args[1]);
+        const addHeaders = {};
+        if (opts.headers && typeof opts.headers === "object" && !Array.isArray(opts.headers)) {
+          for (const [k, v] of Object.entries(opts.headers)) {
+            addHeaders[String(k)] = String(v ?? "");
+          }
+        }
+        const removeSet = new Set(
+          Array.isArray(opts.removeHeaders) ? opts.removeHeaders.map((h) => String(h).trim().toLowerCase()) : []
+        );
+        const id = `route-${this.nextRouteId++}`;
+        const entry = { id, kind: "modify", pattern: label, matcher, handler: null, hits: 0, times: null };
+        const handler = async (route) => {
+          entry.hits += 1;
+          const orig = route.request?.()?.headers?.() || {};
+          const merged = {};
+          for (const [k, v] of Object.entries(orig)) {
+            if (!removeSet.has(k.toLowerCase())) {
+              merged[k] = v;
+            }
+          }
+          for (const [k, v] of Object.entries(addHeaders)) {
+            merged[k] = v;
+          }
+          await route.continue({ headers: merged });
+        };
+        entry.handler = handler;
+        await context.route(matcher, handler);
+        this.activeRoutes.push(entry);
+        return { id, kind: "modify", pattern: label };
+      }
+      case "unroute": {
+        const target = args[0];
+        let toRemove;
+        if (target === undefined || target === null || target === "") {
+          toRemove = [...this.activeRoutes];
+          this.activeRoutes = [];
+        } else {
+          const revived = revivePattern(target);
+          const wantLabel = revived instanceof RegExp ? revived.toString() : String(revived).trim();
+          toRemove = [];
+          const keep = [];
+          for (const entry of this.activeRoutes) {
+            if (entry.id === wantLabel || entry.pattern === wantLabel) {
+              toRemove.push(entry);
+            } else {
+              keep.push(entry);
+            }
+          }
+          this.activeRoutes = keep;
+        }
+        for (const entry of toRemove) {
+          await context.unroute?.(entry.matcher, entry.handler).catch(() => {});
+        }
+        return { removed: toRemove.length, remaining: this.activeRoutes.length };
+      }
+      case "routes": {
+        return this.activeRoutes.map((r) => ({
+          id: r.id,
+          kind: r.kind,
+          pattern: r.pattern,
+          hits: r.hits,
+          times: r.times,
+        }));
+      }
+      case "setExtraHTTPHeaders": {
+        const raw = args[0];
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new TypeError("setExtraHTTPHeaders requires an object of header key/value strings");
+        }
+        const clean = {};
+        const keys = Object.keys(raw);
+        if (keys.length > 50) {
+          throw new TypeError("setExtraHTTPHeaders accepts at most 50 headers");
+        }
+        for (const k of keys) {
+          clean[String(k)] = String(raw[k] ?? "");
+        }
+        await context.setExtraHTTPHeaders(clean);
+        return { ok: true, count: keys.length };
+      }
+      case "setOffline": {
+        const offline = Boolean(args[0]);
+        await context.setOffline(offline);
+        return { ok: true, offline };
+      }
+      case "emulateMedia": {
+        const opts = asObj(args[0]);
+        const mediaOpts = {};
+        if (Object.prototype.hasOwnProperty.call(opts, "colorScheme")) {
+          if (opts.colorScheme === null) mediaOpts.colorScheme = null;
+          else {
+            const v = String(opts.colorScheme).trim().toLowerCase();
+            if (!VALID_COLOR_SCHEMES.has(v)) throw new TypeError(`Invalid colorScheme "${opts.colorScheme}"`);
+            mediaOpts.colorScheme = v;
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(opts, "reducedMotion")) {
+          if (opts.reducedMotion === null) mediaOpts.reducedMotion = null;
+          else {
+            const v = String(opts.reducedMotion).trim().toLowerCase();
+            if (!VALID_REDUCED_MOTION.has(v)) throw new TypeError(`Invalid reducedMotion "${opts.reducedMotion}"`);
+            mediaOpts.reducedMotion = v;
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(opts, "forcedColors")) {
+          if (opts.forcedColors === null) mediaOpts.forcedColors = null;
+          else {
+            const v = String(opts.forcedColors).trim().toLowerCase();
+            if (!VALID_FORCED_COLORS.has(v)) throw new TypeError(`Invalid forcedColors "${opts.forcedColors}"`);
+            mediaOpts.forcedColors = v;
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(opts, "media")) {
+          if (opts.media === null) mediaOpts.media = null;
+          else {
+            const v = String(opts.media).trim().toLowerCase();
+            if (!VALID_MEDIA_TYPES.has(v)) throw new TypeError(`Invalid media "${opts.media}"`);
+            mediaOpts.media = v;
+          }
+        }
+        await page.emulateMedia(mediaOpts);
+        return { ok: true, ...mediaOpts };
+      }
+      case "setGeolocation": {
+        const raw = args[0];
+        if (raw === null || raw === undefined) {
+          await context.setGeolocation(null);
+          return { ok: true, geolocation: null };
+        }
+        if (typeof raw !== "object" || Array.isArray(raw)) {
+          throw new TypeError("setGeolocation requires { latitude, longitude, accuracy? } or null");
+        }
+        const latitude = Number(raw.latitude);
+        const longitude = Number(raw.longitude);
+        if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+          throw new TypeError("geolocation.latitude must be between -90 and 90");
+        }
+        if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+          throw new TypeError("geolocation.longitude must be between -180 and 180");
+        }
+        const geo = { latitude, longitude };
+        if (raw.accuracy !== undefined && raw.accuracy !== null) {
+          const acc = Number(raw.accuracy);
+          if (!Number.isFinite(acc) || acc < 0) throw new TypeError("geolocation.accuracy must be >= 0");
+          geo.accuracy = acc;
+        }
+        await context.setGeolocation(geo);
+        return { ok: true, geolocation: geo };
+      }
+      case "grantPermissions": {
+        const perms = args[0];
+        if (!Array.isArray(perms) || perms.length === 0) {
+          throw new TypeError("grantPermissions requires a non-empty array of permission names");
+        }
+        const clean = [];
+        for (const p of perms) {
+          const name = String(p || "").trim();
+          if (!name) continue;
+          if (name.toLowerCase() === "loopback-network") {
+            throw new TypeError("Permission 'loopback-network' is managed by server --local-ports policy");
+          }
+          if (!clean.includes(name)) clean.push(name);
+        }
+        if (clean.length === 0) {
+          throw new TypeError("grantPermissions requires at least one valid permission name");
+        }
+        const opts = asObj(args[1]);
+        const grantOpts = typeof opts.origin === "string" && opts.origin.trim() ? { origin: opts.origin.trim() } : undefined;
+        await context.grantPermissions(clean, grantOpts);
+        // Preserve additive loopback-network permission whenever --local-ports is enabled on this tunnel.
+        await this.reapplyLoopbackPermission?.();
+        return { ok: true, permissions: clean };
+      }
+      case "clearPermissions": {
+        await context.clearPermissions();
+        await this.reapplyLoopbackPermission?.();
         return { ok: true };
+      }
+      case "clipboardRead": {
+        await this.#grantAdditiveClipboardPermissions(context, page);
+        const text = await page.evaluate(async () => {
+          if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+            throw new Error("navigator.clipboard.readText is unavailable (requires secure context or localhost)");
+          }
+          return await navigator.clipboard.readText();
+        });
+        return { text: String(text ?? "") };
+      }
+      case "clipboardWrite": {
+        const value = String(args[0] ?? "");
+        if (Buffer.byteLength(value, "utf8") > 1024 * 1024) {
+          throw new TypeError("clipboardWrite payload exceeds 1 MiB limit");
+        }
+        await this.#grantAdditiveClipboardPermissions(context, page);
+        await page.evaluate(async (txt) => {
+          if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+            throw new Error("navigator.clipboard.writeText is unavailable (requires secure context or localhost)");
+          }
+          await navigator.clipboard.writeText(txt);
+        }, value);
+        return { ok: true, bytes: Buffer.byteLength(value, "utf8") };
+      }
+      case "handleDialog": {
+        const action = String(args[0] || "").trim().toLowerCase();
+        if (action !== "accept" && action !== "dismiss") {
+          throw new TypeError(`Invalid handleDialog action "${args[0]}" (expected "accept" or "dismiss")`);
+        }
+        if (this.dialogActionQueue.length >= MAX_DIALOG_QUEUE) {
+          this.dialogActionQueue.shift();
+        }
+        this.dialogActionQueue.push({
+          action,
+          promptText: args[1] !== undefined && args[1] !== null ? String(args[1]) : undefined,
+        });
+        return { ok: true, queued: this.dialogActionQueue.length };
+      }
       case "downloads":
         return [...this.savedDownloads];
       default:
         throw new Error(`Unknown browser SDK method: ${method}`);
+    }
+  }
+
+  async #grantAdditiveClipboardPermissions(context, page) {
+    if (typeof context.newCDPSession !== "function") return;
+    let origin = "";
+    try {
+      const u = new URL(String(page.url?.() || ""));
+      if (u.protocol === "http:" || u.protocol === "https:") origin = u.origin;
+    } catch {
+      return;
+    }
+    if (!origin) return;
+    let cdp = null;
+    try {
+      cdp = await context.newCDPSession(page);
+      const info = await cdp.send("Target.getTargetInfo").catch(() => null);
+      const browserContextId = typeof info?.targetInfo?.browserContextId === "string" ? info.targetInfo.browserContextId : "";
+      const base = browserContextId ? { origin, browserContextId } : { origin };
+      await Promise.all([
+        cdp.send("Browser.setPermission", {
+          permission: { name: "clipboard-read", allowWithoutSanitization: true },
+          setting: "granted",
+          ...base,
+        }),
+        cdp.send("Browser.setPermission", {
+          permission: { name: "clipboard-write", allowWithoutSanitization: false },
+          setting: "granted",
+          ...base,
+        }),
+        cdp.send("Browser.setPermission", {
+          permission: { name: "clipboard-write", allowWithoutSanitization: true },
+          setting: "granted",
+          ...base,
+        }),
+      ]);
+    } catch {
+      /* ignore if browser driver does not support CDP Browser.setPermission */
+    } finally {
+      await cdp?.detach?.().catch(() => {});
     }
   }
 }

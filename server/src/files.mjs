@@ -7,11 +7,25 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { readFreeDiskMiB } from "./admission.mjs";
-import { LAYERS, StructuredError, sendJson } from "./errors.mjs";
+import { ERROR_CODES, LAYERS, StructuredError, sendJson } from "./errors.mjs";
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_SESSION_BYTES = 200 * 1024 * 1024;
 export const DEFAULT_MIN_FREE_MIB = 1024;
+
+function decodeHeaderFilename(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (/^utf-8''/i.test(trimmed)) {
+    const encoded = trimmed.slice(7);
+    try {
+      return decodeURIComponent(encoded);
+    } catch {
+      return "";
+    }
+  }
+  return trimmed;
+}
 
 function isSafeSessionId(sessionId) {
   return typeof sessionId === "string" && /^[a-zA-Z0-9_-]{4,128}$/.test(sessionId);
@@ -144,13 +158,13 @@ export class FileStagingStore {
     return entry;
   }
 
-  async handleUpload(req, res, sessionId) {
-    const rawName = String(req.headers["x-agbr-filename"] || "");
+  async stageUploadRequest(req, sessionId) {
+    const rawName = decodeHeaderFilename(String(req.headers["x-agbr-filename"] || ""));
     const cleanName = sanitizeFilename(rawName);
     if (!cleanName) {
       throw new StructuredError({
         layer: LAYERS.SANDBOX,
-        code: "upload_outside_root",
+        code: ERROR_CODES.UPLOAD_OUTSIDE_ROOT,
         message: "Missing or invalid X-AGBR-Filename header",
         remediation: "Send a sanitized basename in X-AGBR-Filename",
         httpStatus: 400,
@@ -161,7 +175,7 @@ export class FileStagingStore {
     if (freeMiB < this.minFreeMiB) {
       throw new StructuredError({
         layer: LAYERS.SANDBOX,
-        code: "staging_disk_full",
+        code: ERROR_CODES.STAGING_DISK_FULL,
         message: `Staging free disk space (${freeMiB} MiB) is below ${this.minFreeMiB} MiB`,
         remediation: "Close idle sessions or free disk space on the server",
         httpStatus: 507,
@@ -176,7 +190,7 @@ export class FileStagingStore {
     if (!finalPath.startsWith(uploadsRoot + path.sep)) {
       throw new StructuredError({
         layer: LAYERS.SANDBOX,
-        code: "upload_outside_root",
+        code: ERROR_CODES.UPLOAD_OUTSIDE_ROOT,
         message: "Resolved upload path escapes session uploads directory",
         httpStatus: 400,
       });
@@ -185,18 +199,27 @@ export class FileStagingStore {
     const tmpPath = path.join(uploadsRoot, `.tmp-${safeId}-${process.pid}`);
     const hash = crypto.createHash("sha256");
     let writtenBytes = 0;
+    const maxFileMiB = Math.max(1, Math.floor(this.maxFileBytes / (1024 * 1024)));
 
     const out = fs.createWriteStream(tmpPath, { mode: 0o600, flags: "wx" });
     try {
       for await (const chunk of req) {
+        if (!this.sessionUsage.has(sessionId)) {
+          throw new StructuredError({
+            layer: LAYERS.BROWSER,
+            code: ERROR_CODES.CONTEXT_CLOSED,
+            message: "Session closed during file upload",
+            httpStatus: 404,
+          });
+        }
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         const nextFileBytes = writtenBytes + buf.length;
         if (nextFileBytes > this.maxFileBytes) {
           throw new StructuredError({
             layer: LAYERS.SANDBOX,
-            code: "file_too_large",
-            message: `Uploaded file exceeds maximum size of ${Math.floor(this.maxFileBytes / (1024 * 1024))} MiB`,
-            remediation: "Upload files smaller than 50 MiB",
+            code: ERROR_CODES.FILE_TOO_LARGE,
+            message: `Uploaded file exceeds maximum size of ${maxFileMiB} MiB`,
+            remediation: `Upload files smaller than ${maxFileMiB} MiB`,
             httpStatus: 413,
           });
         }
@@ -204,7 +227,7 @@ export class FileStagingStore {
         if (currentTotal + buf.length > this.maxSessionBytes) {
           throw new StructuredError({
             layer: LAYERS.SANDBOX,
-            code: "session_quota_exceeded",
+            code: ERROR_CODES.SESSION_QUOTA_EXCEEDED,
             message: `Session staging quota (${Math.floor(this.maxSessionBytes / (1024 * 1024))} MiB) exceeded`,
             remediation: "Start a new session or reduce uploaded file volume",
             httpStatus: 413,
@@ -223,6 +246,14 @@ export class FileStagingStore {
       await new Promise((resolve, reject) => {
         out.end((err) => (err ? reject(err) : resolve()));
       });
+      if (!this.sessionUsage.has(sessionId)) {
+        throw new StructuredError({
+          layer: LAYERS.BROWSER,
+          code: ERROR_CODES.CONTEXT_CLOSED,
+          message: "Session closed before upload finished",
+          httpStatus: 404,
+        });
+      }
       await fsp.rename(tmpPath, finalPath);
     } catch (err) {
       out.destroy();
@@ -248,13 +279,17 @@ export class FileStagingStore {
       registry.byHandle.set(handleId, entry);
       registry.byPath.set(finalPath, entry);
     }
+    return entry;
+  }
 
+  async handleUpload(req, res, sessionId) {
+    const entry = await this.stageUploadRequest(req, sessionId);
     sendJson(res, 201, {
-      remotePath: finalPath,
-      handleId,
-      name: storedName,
-      sizeBytes: writtenBytes,
-      sha256,
+      remotePath: entry.remotePath,
+      handleId: entry.handleId,
+      name: entry.name,
+      sizeBytes: entry.sizeBytes,
+      sha256: entry.sha256,
     });
   }
 
@@ -278,13 +313,15 @@ export class FileStagingStore {
     const stem = cleanName.slice(0, cleanName.length - ext.length) || "download";
     const tmpPath = path.join(downloadsRoot, `.tmp-${crypto.randomBytes(6).toString("hex")}`);
 
+    const maxFileMiB = Math.max(1, Math.floor(this.maxFileBytes / (1024 * 1024)));
+    let reservedBytes = 0;
     try {
       await saveToPath(tmpPath);
       const st = await fsp.lstat(tmpPath);
       if (!st.isFile() || st.isSymbolicLink()) {
         throw new StructuredError({
           layer: LAYERS.SANDBOX,
-          code: "upload_not_regular_file",
+          code: ERROR_CODES.UPLOAD_NOT_REGULAR_FILE,
           message: "Downloaded artifact is not a regular file",
           httpStatus: 403,
         });
@@ -292,22 +329,33 @@ export class FileStagingStore {
       if (st.size > this.maxFileBytes) {
         throw new StructuredError({
           layer: LAYERS.SANDBOX,
-          code: "file_too_large",
-          message: `Downloaded file exceeds maximum size of ${Math.floor(this.maxFileBytes / (1024 * 1024))} MiB`,
-          remediation: "Download files of 50 MiB or smaller",
+          code: ERROR_CODES.FILE_TOO_LARGE,
+          message: `Downloaded file exceeds maximum size of ${maxFileMiB} MiB`,
+          remediation: `Download files of ${maxFileMiB} MiB or smaller`,
           httpStatus: 413,
         });
       }
+      if (!this.sessionUsage.has(sessionId)) {
+        throw new StructuredError({
+          layer: LAYERS.BROWSER,
+          code: ERROR_CODES.CONTEXT_CLOSED,
+          message: "Session closed before download completed",
+          httpStatus: 404,
+        });
+      }
+      // Reserve quota synchronously BEFORE async rename/link to prevent concurrent TOCTOU over-commit.
       const currentTotal = this.sessionUsage.get(sessionId) || 0;
       if (currentTotal + st.size > this.maxSessionBytes) {
         throw new StructuredError({
           layer: LAYERS.SANDBOX,
-          code: "session_quota_exceeded",
+          code: ERROR_CODES.SESSION_QUOTA_EXCEEDED,
           message: `Session staging quota (${Math.floor(this.maxSessionBytes / (1024 * 1024))} MiB) exceeded`,
           remediation: "Start a new session or reduce downloaded file volume",
           httpStatus: 413,
         });
       }
+      this.sessionUsage.set(sessionId, currentTotal + st.size);
+      reservedBytes = st.size;
 
       // Atomically claim an unused final filename via link(2) so concurrent same-name downloads never overwrite.
       let finalPath = "";
@@ -334,13 +382,16 @@ export class FileStagingStore {
         finalPath = fallback;
       }
 
-      this.sessionUsage.set(sessionId, currentTotal + st.size);
       return {
         name: path.basename(finalPath),
         remotePath: finalPath,
         sizeBytes: st.size,
       };
     } catch (err) {
+      if (reservedBytes > 0 && this.sessionUsage.has(sessionId)) {
+        const cur = this.sessionUsage.get(sessionId) || 0;
+        this.sessionUsage.set(sessionId, Math.max(0, cur - reservedBytes));
+      }
       await fsp.rm(tmpPath, { force: true }).catch(() => {});
       throw err;
     }

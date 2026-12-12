@@ -1079,3 +1079,76 @@ func TestReusedNonceRedirectsWithValidCookieAndUpstream502JSON(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestLiveCloseAndUploadRoutesCSRFAndSizeLimit(t *testing.T) {
+	var seenPaths []string
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	srv, err := NewServer(ServerOptions{
+		Transport:    upstream.Client().Transport,
+		UpstreamHost: strings.TrimPrefix(upstream.URL, "http://"),
+		Port:         0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := noRedirect.Get(srv.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	cookie := resp.Cookies()[0]
+
+	// Cross-origin POST /api/live/close/s1 rejected with 403
+	badReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/api/live/close/s1", strings.NewReader("{}"))
+	badReq.AddCookie(cookie)
+	badReq.Header.Set("Origin", "http://evil.example")
+	badResp, err := noRedirect.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin close, got %d", badResp.StatusCode)
+	}
+
+	// Same-origin POST /api/live/close/s1 & /api/live/upload/s1 succeed
+	for _, route := range []string{"/api/live/close/s1", "/api/live/upload/s1"} {
+		req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+route, strings.NewReader("hello"))
+		req.AddCookie(cookie)
+		req.Header.Set("Origin", srv.BaseURL())
+		req.Header.Set("X-AGBR-Filename", "note.txt")
+		r, err := noRedirect.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for %s, got %d", route, r.StatusCode)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenPaths) != 2 {
+		t.Fatalf("expected 2 upstream requests, got %v", seenPaths)
+	}
+}

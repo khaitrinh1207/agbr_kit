@@ -10,9 +10,9 @@ import test from "node:test";
 import { AdmissionController } from "../src/admission.mjs";
 import { searchBrowserDocs } from "../src/codemode/docs.mjs";
 import { CodeModeExecutor } from "../src/codemode/executor.mjs";
-import { CodeModeSession } from "../src/codemode/sdk.mjs";
+import { CodeModeSession, SDK_METHODS } from "../src/codemode/sdk.mjs";
 import { compactJsonPayload, createCodeModeServer } from "../src/codemode/server.mjs";
-import { sendStructuredError } from "../src/errors.mjs";
+import { StructuredError, sendStructuredError } from "../src/errors.mjs";
 import { FileStagingStore } from "../src/files.mjs";
 import { McpHost } from "../src/mcp-host.mjs";
 import { WorkerPool } from "../src/pool.mjs";
@@ -1438,6 +1438,372 @@ test("CodeModeSession masks sensitive URL query tokens in browser.network() and 
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(lateSaveAs, false, "aborted waitForDownload must never save a late download");
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 2 Code Mode: StructuredError preservation, unsettled Promise fail-fast, closeTab index, console warn, and cookies(url)", async () => {
+  const executor = new CodeModeExecutor({ maxWorkers: 1, warmWorkers: 1 });
+  try {
+    // 1. StructuredError thrown by host SDK preserves code/layer/httpStatus/remediation across QuickJS boundary
+    await assert.rejects(
+      () =>
+        executor.execute({
+          code: `await browser.newTab("https://example.com");`,
+          methods: ["newTab"],
+          dispatchRpc: async () => {
+            throw new StructuredError({
+              layer: "browser",
+              code: "max_pages_exceeded",
+              message: "Tab limit reached",
+              remediation: "Close old tabs",
+              httpStatus: 429,
+            });
+          },
+        }),
+      (err) => err instanceof StructuredError && err.code === "max_pages_exceeded" && err.httpStatus === 429
+    );
+
+    // 2. Unsettled Promise with zero pending RPCs fails fast (< 1s) instead of hanging until 60s wallTimer
+    const t0 = performance.now();
+    await assert.rejects(
+      () =>
+        executor.execute({
+          code: `return new Promise(() => {});`,
+          methods: ["url"],
+          timeoutMs: 10_000,
+          dispatchRpc: async () => "",
+        }),
+      /never settled/i
+    );
+    assert.ok(performance.now() - t0 < 2_000, "unsettled Promise should fail fast");
+  } finally {
+    await executor.close();
+  }
+
+  // 3. CodeModeSession closeTab index shift, console("warn"), cookies("https://..."), and newTab MAX_PAGES_EXCEEDED
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-w2-sdk-"));
+  try {
+    const files = new FileStagingStore({ baseDir: tmpDir, readFreeMiB: () => 4096 });
+    const makePage = (urlStr) => {
+      let closed = false;
+      const listeners = new Map();
+      return {
+        url: () => urlStr,
+        title: async () => urlStr,
+        isClosed: () => closed,
+        close: async () => {
+          closed = true;
+        },
+        on: (ev, fn) => {
+          const arr = listeners.get(ev) || [];
+          arr.push(fn);
+          listeners.set(ev, arr);
+        },
+        emit: (ev, val) => (listeners.get(ev) || []).forEach((fn) => fn(val)),
+        setViewportSize: async () => {},
+      };
+    };
+    const p0 = makePage("https://a.test/");
+    const p1 = makePage("https://b.test/");
+    const p2 = makePage("https://c.test/");
+    const pages = [p0, p1, p2];
+    let lastCookieUrls = null;
+    const fakeContext = {
+      pages: () => pages.filter((p) => !p.isClosed()),
+      on: () => {},
+      newPage: async () => ({ isClosed: () => true }),
+      cookies: async (urls) => {
+        lastCookieUrls = urls;
+        return [];
+      },
+    };
+    const session = { id: "sess-w2", closed: false, takeover: { active: false }, context: fakeContext, activePageIndex: 1 };
+    const cm = new CodeModeSession({ session, ensureContext: async () => fakeContext, files });
+    cm.activePageIndex = 1;
+    await cm.ensurePage();
+    p1.emit("console", { type: () => "warning", text: () => "deprecation notice" });
+
+    // Closing tab 0 while tab 1 (b.test) is active MUST keep focus on b.test (now index 0), not jump to c.test!
+    await cm.dispatch("closeTab", [0], {});
+    assert.equal(cm.activePageIndex, 0);
+    assert.equal(await cm.dispatch("url", [], {}), "https://b.test/");
+
+    // console({ level: "warn" }) matches Playwright's "warning"
+    const warns = await cm.dispatch("console", [{ level: "warn" }], {});
+    assert.equal(warns.length, 1);
+    assert.equal(warns[0].text, "deprecation notice");
+
+    // cookies("https://b.test") accepts single string URL
+    await cm.dispatch("cookies", ["https://b.test"], {});
+    assert.deepEqual(lastCookieUrls, ["https://b.test"]);
+
+    // newTab hitting closed cap throws StructuredError(max_pages_exceeded)
+    await assert.rejects(
+      () => cm.dispatch("newTab", ["https://d.test"], {}),
+      (err) => err instanceof StructuredError && err.code === "max_pages_exceeded"
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 3 Code Mode: cookies/storageState, declarative routes, artifacts (png/pdf/tracing), emulation, dialogs, chained targets, dragAndDrop, metrics", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-w3-sdk-"));
+  const executor = new CodeModeExecutor({ maxWorkers: 1, warmWorkers: 1 });
+  try {
+    const files = new FileStagingStore({ baseDir: tmpDir, readFreeMiB: () => 4096 });
+    const calls = [];
+    const routes = [];
+    let cookieStore = [{ name: "a", value: "1", domain: "app.test", path: "/" }];
+    let extraHeaders = null;
+    let offline = false;
+    let geo = null;
+    let reapplyCount = 0;
+    let tracingActive = false;
+    const listeners = new Map();
+    const makeLoc = (desc) => ({
+      _desc: desc,
+      filter: (opts) => makeLoc(`${desc}.filter(${Object.keys(opts).join(",")})`),
+      nth: (i) => makeLoc(`${desc}.nth(${i})`),
+      locator: (s) => makeLoc(`${desc} >> ${s}`),
+      getByRole: (r, o) => makeLoc(`${desc} >> role=${r}(${o?.name || ""})`),
+      getByText: (t) => makeLoc(`${desc} >> text=${t}`),
+      waitFor: async () => {},
+      allInnerTexts: async () => ["row1", "row2"],
+      evaluateAll: async (_fn, arg) => [arg.attrName + "-1", arg.attrName + "-2"],
+      boundingBox: async () => ({ x: 10, y: 20, width: 100, height: 40 }),
+      isChecked: async () => true,
+      isDisabled: async () => false,
+      isEditable: async () => true,
+      dblclick: async (o) => calls.push(["dblclick", desc, o]),
+      clear: async (o) => calls.push(["clear", desc, o]),
+      focus: async (o) => calls.push(["focus", desc, o]),
+      dragTo: async (dst, o) => calls.push(["dragTo", desc, dst._desc, o]),
+      screenshot: async (o) => {
+        calls.push(["loc.screenshot", desc, o]);
+        return Buffer.from("PNG_DATA");
+      },
+      evaluate: async (_fn, arg) => {
+        calls.push(["loc.evaluate", desc, arg]);
+        return { scrollLeft: arg.dx || 0, scrollTop: arg.dy || 0 };
+      },
+      first: () => ({
+        elementHandle: async () => ({
+          contentFrame: async () => ({ evaluate: async (src) => `frame:${src.includes("frameTitle")}` }),
+          dispose: async () => {},
+        }),
+      }),
+    });
+
+    const fakePage = {
+      url: () => "https://app.test/dashboard",
+      title: async () => "Dashboard",
+      isClosed: () => false,
+      on: (ev, fn) => {
+        const arr = listeners.get(ev) || [];
+        arr.push(fn);
+        listeners.set(ev, arr);
+      },
+      emit: (ev, val) => (listeners.get(ev) || []).forEach((fn) => fn(val)),
+      locator: (s) => makeLoc(s),
+      getByRole: (r, o) => makeLoc(`role=${r}(${o?.name || ""})`),
+      getByText: (t) => makeLoc(`text=${t}`),
+      screenshot: async (o) => {
+        calls.push(["page.screenshot", o]);
+        return Buffer.from("PNG_BYTES");
+      },
+      pdf: async (o) => {
+        calls.push(["page.pdf", o]);
+        return Buffer.from("%PDF-1.4\n%fake\n");
+      },
+      emulateMedia: async (o) => calls.push(["emulateMedia", o]),
+      mouse: {
+        click: async (x, y, o) => calls.push(["mouse.click", x, y, o]),
+        move: async (x, y, o) => calls.push(["mouse.move", x, y, o]),
+      },
+      evaluate: async (fnOrSrc) => {
+        if (typeof fnOrSrc === "function") {
+          return { url: "https://app.test/dashboard", domNodes: 42, domContentLoadedMs: 120, loadMs: 250 };
+        }
+        return "eval-ok";
+      },
+      setViewportSize: async () => {},
+    };
+
+    const fakeContext = {
+      pages: () => [fakePage],
+      on: () => {},
+      cookies: async () => cookieStore,
+      addCookies: async (list) => {
+        cookieStore = [...cookieStore, ...list];
+      },
+      clearCookies: async (filter) => {
+        calls.push(["clearCookies", filter]);
+        if (filter?.name instanceof RegExp) {
+          cookieStore = cookieStore.filter((c) => !filter.name.test(c.name));
+        } else {
+          cookieStore = [];
+        }
+      },
+      storageState: async () => ({ cookies: cookieStore, origins: [{ origin: "https://app.test", localStorage: [{ name: "k", value: "v" }] }] }),
+      route: async (matcher, handler) => routes.push({ matcher, handler }),
+      unroute: async (matcher, handler) => {
+        const idx = routes.findIndex((r) => r.matcher === matcher && r.handler === handler);
+        if (idx >= 0) routes.splice(idx, 1);
+      },
+      setExtraHTTPHeaders: async (h) => {
+        extraHeaders = h;
+      },
+      setOffline: async (v) => {
+        offline = v;
+      },
+      setGeolocation: async (g) => {
+        geo = g;
+      },
+      grantPermissions: async (perms, opts) => calls.push(["grantPermissions", perms, opts]),
+      clearPermissions: async () => calls.push(["clearPermissions"]),
+      tracing: {
+        start: async (o) => {
+          tracingActive = true;
+          calls.push(["tracing.start", o]);
+        },
+        stop: async (o) => {
+          tracingActive = false;
+          if (o?.path) fs.writeFileSync(o.path, Buffer.from("PK\x03\x04trace"));
+        },
+      },
+      newCDPSession: async () => ({
+        send: async (m) => {
+          if (m === "Performance.getMetrics") return { metrics: [{ name: "JSHeapUsedSize", value: 123456 }] };
+          if (m === "Target.getTargetInfo") return { targetInfo: { browserContextId: "ctx-w3" } };
+          return {};
+        },
+        detach: async () => {},
+      }),
+    };
+
+    const session = { id: "sess-w3", closed: false, takeover: { active: false }, context: fakeContext, activePageIndex: 0 };
+    const cm = new CodeModeSession({
+      session,
+      ensureContext: async () => fakeContext,
+      files,
+      reapplyLoopbackPermission: async () => {
+        reapplyCount += 1;
+      },
+    });
+
+    const out = await executor.execute({
+      code: `
+        await browser.addCookies([{ name: "auth_tok", value: "v1", url: "https://app.test" }]);
+        const st = await browser.storageState();
+        await browser.clearCookies({ name: /^auth_/ });
+        const afterClear = await browser.cookies();
+
+        const r1 = await browser.mockRoute(/\\/api\\/users/, { status: 201, json: { ok: true }, times: 1 });
+        const r2 = await browser.abortRoute("**/*.png", { resourceTypes: ["image"] });
+        const r3 = await browser.modifyRoute("/api/v2", { headers: { "x-test": "1" }, removeHeaders: ["x-old"] });
+        const routeList = await browser.routes();
+        await browser.unroute(r2.id);
+        await browser.setExtraHTTPHeaders({ "x-client": "agbr" });
+        await browser.setOffline(true);
+        await browser.setOffline(false);
+
+        const pngShot = await browser.screenshot({ format: "png", save: "shot.png", mask: ["#secret"] });
+        const pdfDoc = await browser.pdf({ format: "A4", filename: "report.pdf" });
+        await browser.startTracing({ screenshots: true });
+        const traceZip = await browser.stopTracing({ filename: "run.zip" });
+
+        await browser.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+        await browser.setGeolocation({ latitude: 10.77, longitude: 106.70 });
+        await browser.grantPermissions(["geolocation"], { origin: "https://app.test" });
+        await browser.clearPermissions();
+
+        await browser.dragAndDrop({ role: "listitem", name: /Card A/ }, { role: "region", name: /Done/ });
+        await browser.mouseMove(50, 60, { steps: 3 });
+        await browser.mouseClick(50, 60);
+        await browser.dblclick({ within: ".panel", target: { selector: "button", hasText: /Edit/ } });
+        await browser.clear("#input");
+        await browser.focus("#input");
+        const scrolled = await browser.scroll({ target: ".scroller", x: 0, y: 240 });
+        const texts = await browser.allTexts(".row");
+        const attrs = await browser.allAttrs(".row", "data-id");
+        const box = await browser.boundingBox(".row");
+        const checks = [await browser.isChecked("#cb"), await browser.isDisabled("#cb"), await browser.isEditable("#input")];
+        const frameEval = await browser.eval(() => "frameTitle", undefined, { frame: "iframe#sub" });
+        const perf = await browser.metrics();
+
+        let loopbackRejected = false;
+        try { await browser.grantPermissions(["loopback-network"]); } catch (e) { loopbackRejected = /loopback-network/i.test(String(e)); }
+
+        let badDialogRejected = false;
+        try { await browser.handleDialog("invalid"); } catch (e) { badDialogRejected = /accept.*dismiss/i.test(String(e)); }
+        await browser.handleDialog("accept", "yes!");
+
+        return {
+          stCookies: st.cookies.length,
+          afterClear: afterClear.length,
+          routeCount: routeList.length,
+          pngFormat: pngShot.format,
+          pngSaved: Boolean(pngShot.download?.remotePath),
+          pdfName: pdfDoc.name,
+          traceName: traceZip.name,
+          scrolled,
+          texts,
+          attrs,
+          box,
+          checks,
+          frameEval,
+          heap: perf.cdp.JSHeapUsedSize,
+          loopbackRejected,
+          badDialogRejected,
+        };
+      `,
+      methods: SDK_METHODS,
+      dispatchRpc: (m, a) => cm.dispatch(m, a, { attachedImages: [], reservedImages: 0 }),
+    });
+
+    assert.equal(out.result.stCookies, 2);
+    assert.equal(out.result.afterClear, 1);
+    assert.equal(out.result.routeCount, 3);
+    assert.equal(routes.length, 2, "unroute(r2.id) should leave 2 routes registered");
+    assert.deepEqual(extraHeaders, { "x-client": "agbr" });
+    assert.equal(offline, false);
+    assert.deepEqual(geo, { latitude: 10.77, longitude: 106.7 });
+    assert.equal(reapplyCount, 2, "grantPermissions and clearPermissions must both reapply loopback-network");
+    assert.equal(out.result.pngFormat, "png");
+    assert.equal(out.result.pngSaved, true);
+    assert.match(out.result.pdfName, /report\.pdf$/);
+    assert.match(out.result.traceName, /run\.zip$/);
+    assert.equal(tracingActive, false);
+    assert.deepEqual(out.result.scrolled, { ok: true, scrollLeft: 0, scrollTop: 240 });
+    assert.deepEqual(out.result.texts, ["row1", "row2"]);
+    assert.deepEqual(out.result.attrs, ["data-id-1", "data-id-2"]);
+    assert.deepEqual(out.result.box, { x: 10, y: 20, width: 100, height: 40 });
+    assert.deepEqual(out.result.checks, [true, false, true]);
+    assert.equal(out.result.frameEval, "frame:true");
+    assert.equal(out.result.heap, 123456);
+    assert.equal(out.result.loopbackRejected, true);
+    assert.equal(out.result.badDialogRejected, true);
+
+    // Emit a dialog event and verify dialogs() records it + clearDiagnostics clears it
+    let acceptedPrompt = null;
+    fakePage.emit("dialog", {
+      type: () => "prompt",
+      message: () => "Confirm?",
+      defaultValue: () => "",
+      accept: async (p) => { acceptedPrompt = p; },
+      dismiss: async () => {},
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(acceptedPrompt, "yes!");
+    const dlgLog = await cm.dispatch("dialogs", [{}], {});
+    assert.equal(dlgLog.length, 1);
+    assert.equal(dlgLog[0].action, "accept");
+    await cm.dispatch("clearDiagnostics", [{ dialogs: true }], {});
+    assert.equal((await cm.dispatch("dialogs", [{}], {})).length, 0);
+  } finally {
+    await executor.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

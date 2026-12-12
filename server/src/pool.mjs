@@ -3,9 +3,9 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { chromium } from "playwright-core";
+import { chromium, devices } from "playwright-core";
 import { ERROR_CODES, LAYERS, StructuredError } from "./errors.mjs";
-import { parsePositiveInt } from "./utils.mjs";
+import { parseNonNegativeInt, parsePositiveInt } from "./utils.mjs";
 
 // Exact Playwright 1.65.2 default disabled features minus HttpsUpgrades
 // (keeping HttpsFirstBalancedModeAutoEnable disabled). Verified against coreBundle.js in pool.test.mjs.
@@ -169,10 +169,69 @@ export function reapOrphanedShm({
   return { scanned: candidates.length, removed };
 }
 
+function sanitizeContextPermissions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const name = String(item || "").trim();
+    if (!name) continue;
+    if (name.toLowerCase() === "loopback-network") {
+      throw new TypeError("Permission 'loopback-network' is managed by server --local-ports policy");
+    }
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+function normalizeContextViewport(vp) {
+  if (vp === null) return null;
+  if (!vp || typeof vp !== "object" || Array.isArray(vp)) return undefined;
+  const w = Number(vp.width);
+  const h = Number(vp.height);
+  if (!Number.isFinite(w) || !Number.isFinite(h)) {
+    throw new TypeError("viewport requires finite numeric width and height");
+  }
+  return {
+    width: Math.min(3840, Math.max(320, Math.round(w))),
+    height: Math.min(2160, Math.max(240, Math.round(h))),
+  };
+}
+
+function normalizeContextGeolocation(geo) {
+  if (geo === null || geo === undefined) return undefined;
+  if (typeof geo !== "object" || Array.isArray(geo)) {
+    throw new TypeError("geolocation must be an object with latitude and longitude");
+  }
+  const latitude = Number(geo.latitude);
+  const longitude = Number(geo.longitude);
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    throw new TypeError("geolocation.latitude must be between -90 and 90");
+  }
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    throw new TypeError("geolocation.longitude must be between -180 and 180");
+  }
+  const out = { latitude, longitude };
+  if (geo.accuracy !== undefined && geo.accuracy !== null) {
+    const acc = Number(geo.accuracy);
+    if (!Number.isFinite(acc) || acc < 0) {
+      throw new TypeError("geolocation.accuracy must be a non-negative finite number");
+    }
+    out.accuracy = acc;
+  }
+  return out;
+}
+
+const VALID_COLOR_SCHEMES = new Set(["light", "dark", "no-preference"]);
+
 export class WorkerPool {
   constructor(options = {}) {
-    this.warmWorkers = parsePositiveInt(options.warmWorkers ?? process.env.WARM_WORKERS, 1);
+    this.warmWorkers = parseNonNegativeInt(options.warmWorkers ?? process.env.WARM_WORKERS, 1);
     this.maxWorkers = Math.max(
+      1,
       this.warmWorkers,
       parsePositiveInt(options.maxWorkers ?? process.env.MAX_WORKERS, 6)
     );
@@ -561,6 +620,16 @@ export class WorkerPool {
     allowLoopbackNetwork = false,
     timezoneId = "",
     locale = "",
+    storageState = undefined,
+    device = "",
+    viewport = undefined,
+    userAgent = "",
+    isMobile = undefined,
+    hasTouch = undefined,
+    deviceScaleFactor = undefined,
+    colorScheme = "",
+    geolocation = undefined,
+    permissions = undefined,
     onMaxPagesExceeded = null,
   } = {}) {
     if (this.closed) {
@@ -576,6 +645,42 @@ export class WorkerPool {
       acceptDownloads: true,
       viewport: { width: 1280, height: 800 },
     };
+    if (device) {
+      const preset = devices[String(device)];
+      if (!preset) {
+        throw new Error(
+          `Unknown device preset "${device}" (examples: "iPhone 15", "Pixel 7", "iPad Pro 11", "Desktop Chrome")`
+        );
+      }
+      const { defaultBrowserType: _ignoredBrowserType, ...deviceOpts } = preset;
+      Object.assign(contextOptions, deviceOpts);
+    }
+    const normViewport = normalizeContextViewport(viewport);
+    if (normViewport !== undefined) contextOptions.viewport = normViewport;
+    if (userAgent) contextOptions.userAgent = String(userAgent);
+    if (typeof isMobile === "boolean") contextOptions.isMobile = isMobile;
+    if (typeof hasTouch === "boolean") contextOptions.hasTouch = hasTouch;
+    if (deviceScaleFactor !== undefined && deviceScaleFactor !== null) {
+      const dsf = Number(deviceScaleFactor);
+      if (!Number.isFinite(dsf) || dsf <= 0 || dsf > 4) {
+        throw new TypeError("deviceScaleFactor must be a finite number in (0, 4]");
+      }
+      contextOptions.deviceScaleFactor = dsf;
+    }
+    if (colorScheme) {
+      const cs = String(colorScheme).trim().toLowerCase();
+      if (!VALID_COLOR_SCHEMES.has(cs)) {
+        throw new TypeError(`Invalid colorScheme "${colorScheme}" (expected light, dark, or no-preference)`);
+      }
+      contextOptions.colorScheme = cs;
+    }
+    const normGeo = normalizeContextGeolocation(geolocation);
+    if (normGeo) contextOptions.geolocation = normGeo;
+    const cleanPerms = sanitizeContextPermissions(permissions);
+    if (cleanPerms.length > 0) contextOptions.permissions = cleanPerms;
+    if (storageState && typeof storageState === "object") {
+      contextOptions.storageState = storageState;
+    }
     if (timezoneId) contextOptions.timezoneId = timezoneId;
     if (locale) contextOptions.locale = locale;
     const proxy = parseProxyUrl(proxyUrl);
