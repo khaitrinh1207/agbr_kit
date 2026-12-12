@@ -23,25 +23,27 @@ Note: `browser_live_view`, `browser_close_context`, and per-call `context` routi
 ## Code Mode Workflow (`browser_execute`)
 
 1. **Batch steps into one script** (navigate, wait, fill, click, assert, extract) and `return` only the compact JSON needed. Helper `async function` / `function` declarations work directly alongside top-level statements, or pass an `async (browser) => { ... }` function expression.
-2. **Look up SDK signatures** via `browser_docs({ topic })` (`navigation`, `interaction`, `inspection`, `frames`, `network`, `tabs`, `files`, `storage`) or `browser_docs({ query })` instead of guessing method names.
-3. **Prefer structured locators, snapshot refs, and `RegExp` patterns** over brittle CSS chains:
+2. **Look up SDK signatures** via `browser_docs({ topic })` (`navigation`, `interaction`, `inspection`, `frames`, `network`, `tabs`, `files`, `storage`, `emulation`) or `browser_docs({ query })` instead of guessing method names.
+3. **Prefer structured locators, snapshot refs, chained filters, and `RegExp` patterns** over brittle CSS chains:
    - Selector string: `"#submit"`, `"text=Save"`
    - Snapshot ARIA ref (pierces iframes automatically, e.g. `"f1e2"`): `{ ref: "e2" }`
    - Semantic locators (accept `string | RegExp` in `name`, `label`, `placeholder`, `testId`, `text`): `{ role: "button", name: /continue/i }`, `{ label: /email/i }`, `{ placeholder }`, `{ testId }`, `{ text, exact? }`
+   - Chained scoping & filters: `{ within: "tr.invoice", filter: { hasText: /INV-104/ }, target: { role: "button", name: /pay/i } }`
    - Explicit nested frames: `{ frame: "iframe#checkout", target: { role: "button", name: /pay/i } }`
 4. **Use built-in ergonomics directly**:
-   - `browser.eval(fn, arg?)` accepts plain/arrow functions directly (or expression strings) and runs inside the Chromium page renderer (native/bound functions and object shorthand methods are rejected with `TypeError`).
+   - `browser.eval(fn, arg?, { frame? })` accepts plain/arrow functions directly (or expression strings) and runs inside the Chromium page (or matching `frame`) renderer.
    - `browser.waitForURL(pattern, { timeout?, waitUntil? })`: plain schemeless string matches as URL substring; strings with `*`, `{a,b}`, or a URL scheme use Playwright native matching; `RegExp` tests `href` (default `15000 ms`, `waitUntil: "domcontentloaded"`).
-   - `browser.scroll({ target, block?, inline? })` centers the target (`block: "center", inline: "nearest"` by default).
+   - `browser.scroll({ target?, x?, y?, block?, inline? })` scrolls an element into view (`block: "center", inline: "nearest"`) or scrolls a container/window by `(x, y)`.
+   - Network & diagnostics: `mockRoute`, `abortRoute`, `modifyRoute`, `unroute`, `routes`, `setExtraHTTPHeaders`, `setOffline`, `clearDiagnostics`, `metrics`, `pdf`, `startTracing` / `stopTracing`, and `screenshot({ format, save, mask, attach, timeout })`.
+   - Interaction & emulation: `dragAndDrop`, `mouseClick`, `mouseMove`, `dblclick`, `clear`, `focus`, `allTexts`, `allAttrs`, `boundingBox`, `isChecked`, `isDisabled`, `isEditable`, `waitForPopup`, `dialogs` / queued `handleDialog`, `clipboardRead` / `clipboardWrite`, `emulateMedia`, `setGeolocation`, `grantPermissions` / `clearPermissions`, `addCookies`, `clearCookies(filter?)`, `storageState()`, and `resetContext({ storageState, device, viewport, userAgent, isMobile, hasTouch, deviceScaleFactor, timezoneId, locale, colorScheme, geolocation, permissions })`.
    - Unscoped `browser.snapshot()`, `browser.text()`, and `browser.html()` resolve `.first()` automatically so multi-`<body>` pages never fail strict mode.
-   - `browser.resetContext({ timezoneId?, locale? })` recreates a fresh `BrowserContext` (clearing cookies/storage/tabs) with optional IANA `timezoneId` / BCP-47 `locale` (`null`/`""` resets to server default; omitting preserves current values) while keeping Live View connected and prior downloads intact.
 
 ### Sandbox & Payload Limits
 
 | Boundary | Limit / Rule |
 |---|---|
 | Guest runtime | Isolated QuickJS-NG WASM — **no Node APIs, no `fs`, no `fetch`**. Use `browser.*` SDK. `browser.eval(fn, arg?)` runs inside the Chromium page renderer, never Node. |
-| Compute caps | `32 MiB` heap, `2 s` guest CPU budget, `200` SDK ops/call, `60 s` default timeout (`timeoutMs` clamped to `RUN_CODE_TIMEOUT_MS`). `sleep(ms)` clamps `<= 10000 ms` and returns `{ ok, actualMs, clamped?, warning? }` — prefer `waitFor` / `waitForURL` / `waitForResponse`. |
+| Compute caps | `32 MiB` heap, `2 s` guest CPU budget, `200` SDK ops/call, `1 MiB` RPC arg cap, `60 s` default timeout (`timeoutMs` clamped to `RUN_CODE_TIMEOUT_MS`). `sleep(ms)` clamps `<= 10000 ms` and returns `{ ok, actualMs, clamped?, warning? }` — prefer `waitFor` / `waitForURL` / `waitForResponse`. |
 | Response caps | Default `32 KiB` (`maxBytes` up to `256 KiB`; oversized responses return `truncated: true`, `originalBytes`, `maxBytes`, `resultPreview`). Max `3` attached screenshots per call (`screenshot({ attach: true })`). |
 | Tabs & buffers | Bounded by `MAX_PAGES_PER_SESSION` (default `8`); close unused tabs with `browser.closeTab(i)` or `browser.closeTab(tabObj)` (accepts `{ index }` from `newTab()`). Console (`200`), network (`200`), and WebSocket (`50` conns / `100` frames) buffers are per-tab (`tab: "current" | "all" | index`, annotated with `tabIndex`); closing a tab discards its buffers. |
 

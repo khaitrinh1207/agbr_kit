@@ -30,12 +30,14 @@ agbr setup -a
 - If `~/.agbr/server` is absent, lifecycle and `keys` commands auto-discover an active `agbr-gateway` Compose working directory (or detect a legacy root-owned `/var/lib/agbr` install and print exact migration commands). `destroy --purge` requires explicit `--state-dir` for auto-discovered stacks and refuses `/`, `$HOME`, and `.git` directories.
 
 ```bash
-agbr status                   # Compose state + live /health telemetry
-agbr logs -f                  # Stream logs (--service agbr-gateway|agbr-browser, --tail N)
-agbr stop                     # Stop containers (preserves keys.json & .env)
-agbr start                    # Start stack and wait for /health
-agbr upgrade --version <tag>  # Prints prior digests, pulls images, verifies /health (60 s)
-agbr destroy [--purge]        # Stop & remove volumes (--purge deletes state dir)
+agbr status [--json]            # Compose state + live /health telemetry
+agbr logs -f                    # Stream logs (--service agbr-gateway|agbr-browser, --tail N)
+agbr stop && agbr start         # Or `agbr restart` to recreate containers after .env changes
+agbr upgrade --version <tag>    # Prints prior digests, pulls images, verifies /health (auto-rollback on fail)
+agbr config get|set|list        # Safely read or update <stateDir>/.env
+agbr backup [--output <path>]   # Create 0600 tar.gz backup (`agbr restore <archive>` restores safely)
+agbr support-bundle             # Collect redacted diagnostics archive (zero secrets/keys/hashes)
+agbr destroy [--purge]          # Stop & remove volumes (--purge deletes state dir)
 ```
 
 To upgrade **both** the CLI binary and Compose template (keeping existing active connect keys): re-run `install.sh | sh`, then `agbr setup -a`.
@@ -52,19 +54,19 @@ agbr setup -a
 
 ### Server `.env` Tuning (`<stateDir>/.env`)
 
-- Mode & limits: `MCP_TOOL_MODE` (`code`|`classic`), `MCP_ALLOW_MODE_OVERRIDE` (`true`), `RUN_CODE_TIMEOUT_MS` (`60000`), `SESSION_TTL_MS` (`1800000`), `VIEWER_PIN_MAX_MS` (`14400000`, 4h Live View hold cap), `VIEWER_DECAY_GRACE_MS` (`300000`, 5m decay after viewer closes), `MAX_PAGES_PER_SESSION` (`8`), `DEFAULT_TIMEZONE`, `DEFAULT_LOCALE`.
-- Capacity & egress: `BROWSER_MEM_LIMIT`, `BROWSER_SHM_SIZE`, `WARM_WORKERS`, `MAX_WORKERS`, `TARGET_SESSIONS_PER_WORKER`, `DIRECT_ALLOW_PORTS` (default `80,443`).
-- Direct HTTP `/mcp` behind reverse proxy: `GATEWAY_ALLOWED_HOSTS`, `GATEWAY_ALLOWED_ORIGINS`.
+- Mode & limits: `MCP_TOOL_MODE` (`code`|`classic`), `MCP_ALLOW_MODE_OVERRIDE` (`true`), `RUN_CODE_TIMEOUT_MS` (`60000`), `SESSION_TTL_MS` (`1800000`), `VIEWER_PIN_MAX_MS` (`14400000`, 4h Live View hold cap), `VIEWER_DECAY_GRACE_MS` (`300000`, 5m decay after viewer closes), `MAX_PAGES_PER_SESSION` (`8`), `MAX_SESSIONS` (`0`), `DEFAULT_TIMEZONE`, `DEFAULT_LOCALE`, `CHROMIUM_NO_SANDBOX` (`false`).
+- Capacity & egress: `BROWSER_MEM_LIMIT`, `BROWSER_SHM_SIZE`, `WARM_WORKERS`, `MAX_WORKERS`, `TARGET_SESSIONS_PER_WORKER`, `DIRECT_ALLOW_PORTS` (default `80,443`), `DIRECT_ALLOW_DOMAINS`, `DIRECT_DENY_DOMAINS`, `EGRESS_PROXY_URL` (`http://`, `https://`, `socks5://`, `socks5h://`).
+- Gateway security, TLS & observability: `GATEWAY_ALLOWED_HOSTS`, `GATEWAY_ALLOWED_ORIGINS`, `GATEWAY_TLS_CERT`, `GATEWAY_TLS_KEY`, `GATEWAY_TLS_CLIENT_CA` (mTLS), `TUNNEL_RESUME_GRACE_MS` (default `0`, e.g. `30000`), `GATEWAY_AUTH_MAX_FAILS_PER_MIN` (default `30`), `GATEWAY_AUDIT_LOG` (default `true`). Loopback-only Prometheus metrics live at `http://127.0.0.1:9300/metrics`.
 
 ## 2. Zero-Downtime Connect Keys
 
 `agbr-gateway` polls `<stateDir>/keys/keys.json` every 2 s (mtime + inode) — no container restart needed:
 
 ```bash
-agbr keys create --label ci-runner --print-config
-agbr keys list
-agbr keys rotate <kid>   # Mints replacement keeping clientId, revokes old kid
-agbr keys revoke <kid>   # Immediately drops active tunnels & direct HTTP sessions
+agbr keys create --label ci-runner --expires 90d --no-direct-http --max-tunnels 2 --print-config
+agbr keys list [--json]
+agbr keys rotate <kid> [--grace 24h] [--expires 90d]   # Mints replacement keeping clientId & scopes
+agbr keys revoke <kid>                                 # Immediately drops active tunnels & direct HTTP sessions
 ```
 
 ## 3. Workstation MCP Integration
@@ -94,7 +96,8 @@ Save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key
 }
 ```
 
-- `@agbr-kit/mcp` is published on npm with prebuilt platform binaries (`darwin/{arm64,x64}`, `linux/{x64,arm64}`, `win32/x64`) — no workstation CLI install is required. Passthrough commands work via `npx` too (e.g., `npx -y -q @agbr-kit/mcp doctor --ssh user@your-vps`, `npx -y -q @agbr-kit/mcp version`).
+- `@agbr-kit/mcp` is published on npm with prebuilt platform binaries (`darwin/{arm64,x64}`, `linux/{x64,arm64}`, `win32/{x64,arm64}`) — no workstation CLI install is required. Passthrough commands work via `npx` too (e.g., `npx -y -q @agbr-kit/mcp doctor --ssh user@your-vps --json`, `npx -y -q @agbr-kit/mcp sessions list --ssh user@your-vps`, `npx -y -q @agbr-kit/mcp vpn test https://app.internal/`).
+- **HTTPS/WSS Tunnel without SSH (`--url`):** connect via `--url wss://browser.example.com/v1/tunnel-ws` (or `AGBR_URL`) with optional `--tls-ca`, `--tls-client-cert`, and `--tls-client-key` (`AGBR_TLS_CA`, `AGBR_TLS_CLIENT_CERT`, `AGBR_TLS_CLIENT_KEY`) behind Caddy/Nginx (see `deploy/examples/`) while keeping full `yamux` Mode B, `--local-ports`, Live View, and Tunnel Resume support.
 - **Load from a workspace `.env` file (no wrapper scripts):** pass `--env-file /path/to/.env` (repeatable) to `mcp`, `doctor`, `ui`, or `mcp-config` — reads only `AGBR_*` variables (including `AGBR_UI_NONCE_TTL_SEC`, `AGBR_UI_IDLE_TIMEOUT`, `AGBR_TIMEZONE`, `AGBR_LOCALE`), ignores unrelated secrets, keeps them out of child process env, and falls back to the `.env` file's parent directory for `.agbr.json` discovery.
 - Use `--ssh local` (or `AGBR_SSH=local`) when Docker runs on the same workstation (dials `127.0.0.1:9300` without SSH).
 - **Mode selection (`code` vs `classic`)**: Default `--mode code` exposes 6 compact tools (~1,050 tokens: `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, `browser_close_context`) with batched `browser_execute`, automatic Takeover release handoff (`humanActions` summary), `websockets()`, `saveResponseBody()`, `resetContext()`, and per-subagent `context` isolation. Pass `--mode classic` (or `AGBR_MODE=classic`) only if a workflow requires individual `@playwright/mcp` tools.
@@ -105,15 +108,21 @@ Save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key
 
 | `--client` | User Config File | Format Notes |
 |---|---|---|
-| `claude` | `~/.claude.json` | JSON (`type: "http"` + `url` for HTTP) |
-| `cursor` | `~/.cursor/mcp.json` | JSON (`url` for HTTP) |
-| `antigravity` | `~/.gemini/antigravity/mcp_config.json` | JSON (`serverUrl` for HTTP). **Note:** Antigravity CLI / headless ACP workers read `~/.gemini/config/mcp_config.json` — prefer user-global config over workspace plugin MCP config for headless workers. |
+| `claude` | `~/.claude.json` | JSON (`mcpServers`; `type: "http"` + `url` for HTTP) |
+| `claude-desktop` | OS `claude_desktop_config.json` | JSON (`mcpServers`) |
+| `cursor` | `~/.cursor/mcp.json` | JSON (`mcpServers`) |
+| `antigravity` | `~/.gemini/antigravity/mcp_config.json` | JSON (`serverUrl` for HTTP). **Note:** Antigravity CLI / headless ACP workers read `~/.gemini/config/mcp_config.json`. |
 | `codex` | `~/.codex/config.toml` | TOML (`bearer_token_env_var` for HTTP) |
+| `vscode` | `.vscode/mcp.json` | JSON (`servers`, `type: "stdio"|"http"`) |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` | JSON (`mcpServers`) |
+| `zed` | `~/.config/zed/settings.json` | JSON (`context_servers`, `source: "custom"`) |
+| `opencode` | `~/.config/opencode/opencode.json` | JSON (`mcp`, `type: "local"|"remote"`) |
 
 ```bash
-agbr mcp-config --ssh user@your-vps --client claude --local-ports 3000,5173
+agbr mcp-config --ssh user@your-vps --client claude --local-ports 3000,5173 [--write]
+agbr mcp-config --url wss://browser.example.com/v1/tunnel-ws --key-file ~/.agbr/vps.key --client vscode --write
 agbr mcp-config --transport http --url https://browser.example.com/mcp --client antigravity
-agbr init --ssh user@your-vps --client claude --write   # standalone binary profile (~/.agbr/profiles.json)
+agbr init --ssh user@your-vps --client claude --write   # or --url wss://...; manage via `agbr profile list|use|show|remove|rename`
 ```
 
 ### Option C — Direct Streamable HTTP `/mcp`
@@ -136,7 +145,8 @@ Add `ControlMaster auto`, `ControlPath ~/.ssh/cm-%r@%h:%p`, and `ControlPersist 
 agbr vpn add staging.internal.corp
 agbr vpn add "*.internal.corp"
 agbr vpn add 10.20.0.0/16
-agbr vpn list
+agbr vpn list [--json]
+agbr vpn test https://staging.internal.corp/ [--json]
 ```
 
 - **Fail-closed merge rules**: Project `.agbr.json` can **never** widen `allowPorts` or `localPorts`, configure `localCa`/`localTlsSpki`/`localTlsInsecurePorts`, or introduce TLD wildcards (`*.com`, `*`). Safe project fields (`profile`, `sessionName`, `timezone`, `locale`, `vpnDomains`, `vpnCidrs`, subset `localPorts`) are preserved across `vpn add`/`remove`.

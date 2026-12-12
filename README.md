@@ -10,7 +10,7 @@
 
 **Self-hosted remote Chromium browser sandbox for AI coding agents over MCP.**
 
-Give **Claude Code**, **Cursor**, **Antigravity**, and **Codex** isolated remote browsers on any Linux VPS or Docker host — with **zero-install `npx @agbr-kit/mcp`**, **~1,050-token QuickJS-NG Code Mode**, **fail-closed `--local-ports` & corporate VPN forwarding**, and **zero-terminal Live View & Human Takeover**.
+Give **Claude Code**, **Cursor**, **Antigravity**, **Codex**, **VS Code**, **Windsurf**, **Zed**, and **OpenCode** isolated remote browsers on any Linux VPS or Docker host — with **zero-install `npx @agbr-kit/mcp`**, **QuickJS-NG Code Mode**, **fail-closed `--local-ports` & corporate VPN forwarding**, **SSH / `wss://` TLS / Direct HTTP `/mcp`**, and **zero-terminal Live View Studio & Human Takeover**.
 
 <p>
   <a href="https://github.com/khaitrinh1207/agbr_kit/actions/workflows/ci.yml"><img src="https://github.com/khaitrinh1207/agbr_kit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -57,11 +57,15 @@ Give **Claude Code**, **Cursor**, **Antigravity**, and **Codex** isolated remote
 ### 1. Deploy on a Linux VPS (or Local Docker Host)
 
 ```bash
+# macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | sh
 agbr setup -a
+
+# Windows (PowerShell — client CLI, SHA-256 verified, amd64 & arm64)
+irm https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.ps1 | iex
 ```
 
-`install.sh` installs the CLI into `~/.local/bin` (or `/usr/local/bin` if already writable) without `sudo`. `agbr setup -a` runs non-root by default using `~/.agbr/server` — working seamlessly with `docker`-group users, macOS Docker Desktop/OrbStack/Colima, and Linux **Rootless Docker** (`AGBR_GATEWAY_UID=0`). On a blank Linux VPS without Docker yet, `setup -a` invokes `sudo` **once** to install Docker Engine + Compose v2 and add your user to `docker`, then completes in the same run (no re-login required). *(Root / cloud-init deployments continue to use `/var/lib/agbr`.)*
+`install.sh` installs the CLI into `~/.local/bin` (or `/usr/local/bin` if already writable) without `sudo`. `agbr setup -a` runs non-root by default using `~/.agbr/server` — working seamlessly with `docker`-group users, macOS Docker Desktop/OrbStack/Colima, and Linux **Rootless Docker** (`AGBR_GATEWAY_UID=0`). On a blank Linux VPS without Docker yet, `setup -a` invokes `sudo` **once** to install Docker Engine + Compose v2 and add your user to `docker`, then completes in the same run (no re-login required). *(Root / cloud-init deployments continue to use `/var/lib/agbr`; see [`deploy/examples/`](deploy/examples/) for systemd, Caddy, Nginx, cloud-init, and Helm templates.)*
 
 ### 2. Connect Your AI Coding Agent (No Client Install Required)
 
@@ -91,23 +95,29 @@ Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP 
 <details>
 <summary><strong>Client config paths, CLI generator &amp; Direct Streamable HTTP <code>/mcp</code></strong></summary>
 
-Generate exact client snippets or test connectivity directly via `npx`:
+Generate exact client snippets, write them directly with `--write`, or test connectivity via `npx`:
 
 ```bash
 npx -y -q @agbr-kit/mcp mcp-config --ssh user@your-vps --client claude --local-ports 3000,5173
+npx -y -q @agbr-kit/mcp mcp-config --url wss://browser.example.com/v1/tunnel-ws --key-file ~/.agbr/vps.key --client vscode --write
 npx -y -q @agbr-kit/mcp mcp-config --transport http --url https://browser.example.com/mcp --client antigravity
-npx -y -q @agbr-kit/mcp doctor --ssh user@your-vps
+npx -y -q @agbr-kit/mcp doctor --ssh user@your-vps --json
 ```
 
 | Client | User Config Path | Generator Flag |
 |---|---|---|
 | **Claude Code** | `~/.claude.json` | `--client claude` |
+| **Claude Desktop** | OS Claude desktop config (`claude_desktop_config.json`) | `--client claude-desktop` |
 | **Cursor** | `~/.cursor/mcp.json` | `--client cursor` |
 | **Antigravity** | `~/.gemini/antigravity/mcp_config.json` *(CLI / headless workers: `~/.gemini/config/mcp_config.json`)* | `--client antigravity` |
 | **Codex** | `~/.codex/config.toml` | `--client codex` |
-| **Windows (`npx`)** | Same path under `%USERPROFILE%` | `--os windows` |
+| **VS Code** | `.vscode/mcp.json` | `--client vscode` |
+| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | `--client windsurf` |
+| **Zed** | `~/.config/zed/settings.json` | `--client zed` |
+| **OpenCode** | `~/.config/opencode/opencode.json` | `--client opencode` |
+| **Windows (`npx`)** | Same path under `%USERPROFILE%` (`amd64` & `arm64`) | `--os windows` |
 
-For **Direct Streamable HTTP `/mcp`** behind a TLS reverse proxy (Caddy/Nginx/Tailscale Serve → `127.0.0.1:9300`, with `GATEWAY_ALLOWED_HOSTS` and `GATEWAY_ALLOWED_ORIGINS` set in `<stateDir>/.env`):
+For **Direct Streamable HTTP `/mcp`** (with CORS `OPTIONS` preflight and session-scoped `POST/GET /sessions/:id/files` transfer) behind a TLS reverse proxy (see [`deploy/examples/caddy/`](deploy/examples/caddy/) & [`deploy/examples/nginx/`](deploy/examples/nginx/) → `127.0.0.1:9300`, with `GATEWAY_ALLOWED_HOSTS` and `GATEWAY_ALLOWED_ORIGINS` set in `<stateDir>/.env`):
 
 ```json
 {
@@ -136,9 +146,9 @@ For **Direct Streamable HTTP `/mcp`** behind a TLS reverse proxy (Caddy/Nginx/Ta
   <img alt="Code Mode, --local-ports Split-TLS & Human Takeover Sequence" src="docs/assets/codemode-flow-dark.png" width="100%">
 </picture>
 
-- **6 Compact Tools by Default**: `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, and `browser_close_context` run multi-step flows inside an isolated **QuickJS-NG WASM** sandbox (32 MiB heap, 2 s guest CPU budget, 200 ops/call) with `eval(fn)`, `RegExp` locators, cross-iframe ARIA refs, per-tab `console()` / `network()` / `websockets()`, `saveResponseBody()`, and `resetContext({ timezoneId, locale })`.
+- **6 Compact Tools by Default**: `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, and `browser_close_context` run multi-step flows inside an isolated **QuickJS-NG WASM** sandbox (32 MiB heap, 2 s guest CPU budget, 200 ops/call, 1 MiB arg cap) with `eval(fn, arg?, { frame })`, `RegExp` & chained `{ within, filter }` locators, cross-iframe ARIA refs, network interception (`mockRoute`/`abortRoute`/`modifyRoute`/`setOffline`/`setExtraHTTPHeaders`), `storageState()`/`addCookies()`, `pdf()`, `startTracing()`/`stopTracing()`, device/media/geolocation emulation, `waitForPopup()`, queued `handleDialog()`, `dragAndDrop()`, `clipboardRead()`/`clipboardWrite()`, per-tab `console()`/`network()`/`websockets()`, `saveResponseBody()`, and `resetContext({ storageState, device, viewport, timezoneId, locale, colorScheme, geolocation, permissions })`.
 - **Parallel Subagent & Swarm Isolation (`context`)**: Pass an optional `context: "<worker-id>"` on any tool call to multiplex isolated remote `BrowserContext`s, queues, uploads/downloads, and Live View tiles over one shared `yamux` tunnel (`browser_close_context` frees resources immediately).
-- **Localhost Split-TLS & Resilient Tunneling**: `--local-ports` exposes workstation HTTP/HTTPS/WSS dev servers fail-closed via an ephemeral Name-Constrained loopback CA without intercepting public or corporate TLS; transient SSH drops auto-reconnect (`1s -> 2s -> 4s -> 8s`) while permanent auth errors fail fast.
+- **Localhost Split-TLS, HTTPS/WSS Tunnel & Resume**: `--local-ports` exposes workstation HTTP/HTTPS/WSS dev servers fail-closed via an ephemeral Name-Constrained loopback CA without intercepting public or corporate TLS; connect via `ssh -W`, local Docker, or `--url wss://.../v1/tunnel-ws` (with optional mTLS and `TUNNEL_RESUME_GRACE_MS` session-preserving resume). Transient drops auto-reconnect (`1s -> 2s -> 4s -> 8s`) while permanent auth errors fail fast.
 
 ---
 
@@ -151,8 +161,8 @@ For **Direct Streamable HTTP `/mcp`** behind a TLS reverse proxy (Caddy/Nginx/Ta
 </picture>
 
 - **Zero-Terminal Multi-Agent Console**: Call `browser_live_view` in chat (or run `agbr ui`) to watch active browser sessions at exact remote aspect ratio in **Focus** or **Grid** (`Spotlight`, `2×2`, `3×3`, `Auto`) with 0% idle streaming overhead — idle sessions that are not using a browser stay hidden automatically until a page opens. Live View defaults to fixed loopback port **`127.0.0.1:9333`** (`AGBR_UI_PORT` / `--ui-port`, `0`/`auto` for ephemeral, automatic fallback if busy) so theme/layout preferences persist, concurrent MCP sessions targeting the same server share that port, streams recover automatically via `ping`/`pong` watchdog and backoff, and MCP-hosted consoles auto-close after 5 minutes idle (`AGBR_UI_IDLE_TIMEOUT`).
-- **1-Click Takeover, 2-Way Copy/Paste, IME & Automatic Resume**: Clicking **Take Control** pauses agent scripts immediately (`409 human_takeover_active`) with full mouse (multi-click, drag, right-click), keyboard (including macOS `Cmd` shortcuts), **2-way Copy/Paste** (`Cmd/Ctrl+C`/`X`/`V` and remote in-page Copy button sync), and Vietnamese/CJK IME input. Calling `browser_wait_for_release` pauses the agent cleanly and resumes automatically on release with a privacy-safe summary of human actions (passwords/OTPs strictly redacted).
-- **On-Demand Inspector & VPS Telemetry**: Expand **Inspect** anytime for Console, masked Network URLs/headers/payloads/bodies, and redacted Storage/Cookies, or click the topbar telemetry pill for live cgroup RAM, `/dev/shm`, CPU, worker capacity, and per-screen `HD` controls.
+- **1-Click Takeover, Tab Management, Uploads, 2-Way Copy/Paste & Recording**: Clicking **Take Control** pauses agent scripts immediately (`409 human_takeover_active`) with full mouse/keyboard/IME input, **2-way Copy/Paste**, Takeover tab `+`/`×` controls, direct file upload & drag-and-drop into open file choosers, lossless PNG snapshot download, local WebM recording, Fullscreen toggle, custom `W×H` viewport sizing, shortcuts modal (`?`), and Desktop Notification/tab alert when an agent is waiting for Takeover release.
+- **Studio Inspector, Timeline & VPS Telemetry**: Expand the drag-resizable **Inspect** drawer anytime for searchable/filterable **Console**, **Network** (with Response Headers, **Copy as cURL**, and **Export HAR**), **Storage & Session** (full path-scoped cookies), and **Timeline** (live agent & Takeover action history), or click the topbar telemetry pill for live cgroup RAM, `/dev/shm`, CPU, worker/Code Mode pool capacity, and per-screen `HD` controls.
 
 ---
 
@@ -173,17 +183,26 @@ For **Direct Streamable HTTP `/mcp`** behind a TLS reverse proxy (Caddy/Nginx/Ta
 All day-2 lifecycle and key commands run **without `sudo`** against `~/.agbr/server` by default (root/cloud-init uses `/var/lib/agbr`; override via `--state-dir` or `AGBR_STATE_DIR`):
 
 ```bash
-agbr status                   # Container state + live /health telemetry
+agbr status [--json]          # Container state + live /health telemetry
 agbr logs -f                  # Stream agbr-gateway / agbr-browser logs
-agbr stop && agbr start
-agbr upgrade --version v1.0.0 # Pulls pinned images and verifies /health
+agbr stop && agbr start       # Or `agbr restart` to apply .env changes cleanly
+agbr upgrade --version v1.0.2 # Pulls pinned images, verifies /health (auto-rollback on fail)
+agbr config get|set|list      # Safely read/update <stateDir>/.env
+agbr backup --output out.tgz  # Create 0600 backup archive (restore via `agbr restore`)
+agbr support-bundle           # Collect redacted diagnostics tarball (zero secrets/hashes)
 agbr destroy [--purge]        # Tear down stack (--purge removes state dir)
 
-# Zero-downtime connect keys (reloaded live within 2 s)
-agbr keys create --label ci-bot --print-config
-agbr keys list
-agbr keys rotate <kid>
+# Zero-downtime connect keys (reloaded live within 2 s; expiration, grace, scopes)
+agbr keys create --label ci-bot --expires 90d --no-direct-http --max-tunnels 2 --json
+agbr keys list [--json]
+agbr keys rotate <kid> --grace 24h
 agbr keys revoke <kid>        # Immediately drops active tunnels & HTTP sessions
+
+# Client profile, session, routing, and shell helpers
+agbr profile list|use|show|remove|rename
+agbr sessions list|close|rename
+agbr vpn test https://app.internal.corp/
+agbr completion zsh           # bash | zsh | fish | powershell
 ```
 
 <details>
@@ -232,6 +251,10 @@ AGBR_UI_PORT=9333                  # default 9333; 0/auto for ephemeral
 | Variable | CLI Flag | Default | Description |
 |---|---|---|---|
 | `AGBR_SSH` | `--ssh` | — | SSH alias / `user@host`, or `local` (direct loopback without SSH) |
+| `AGBR_URL` | `--url` | — | HTTPS/WSS tunnel endpoint URL (`wss://.../v1/tunnel-ws` or `https://.../v1/tunnel`) |
+| `AGBR_TLS_CA` | `--tls-ca` | OS trust store | Custom PEM CA bundle for `--url` TLS verification |
+| `AGBR_TLS_CLIENT_CERT` | `--tls-client-cert` | — | Client certificate PEM for mTLS `--url` connections |
+| `AGBR_TLS_CLIENT_KEY` | `--tls-client-key` | — | Client private key PEM for mTLS `--url` connections |
 | `AGBR_PORT` | `--port` (`--gateway-port` on `ui`) | `9300` | Remote `agbr-gateway` loopback port |
 | `AGBR_KEY` | *(env / `--env-file` only)* | — | Raw `agbr_v1_<kid>_<secret>` connect key (never passed via CLI `--key`) |
 | `AGBR_KEY_FILE` | `--key-file` | — | Path to `0600` connect key file (`~/` expanded) |
