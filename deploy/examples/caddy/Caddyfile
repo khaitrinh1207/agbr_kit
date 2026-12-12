@@ -1,0 +1,28 @@
+# Copyright 2026 Khai Trinh
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example Caddy reverse proxy exposing agbr-gateway over HTTPS/WSS.
+# Requirements in agbr-kit server .env:
+#   GATEWAY_ALLOWED_HOSTS=browser.example.com
+#   GATEWAY_ALLOWED_ORIGINS=https://app.example.com   # only if browser-based Direct HTTP clients connect
+#   TUNNEL_RESUME_GRACE_MS=30000                      # optional tunnel resume grace window
+#
+# Never expose /health or /metrics publicly — agbr-gateway enforces loopback-only Host on both,
+# and this Caddyfile blocks them at the edge as defense in depth.
+
+browser.example.com {
+	encode zstd gzip
+
+	@internal path /health /metrics /internal/*
+	respond @internal 403
+
+	# Supports:
+	# - Direct Streamable HTTP MCP: POST/DELETE/OPTIONS https://browser.example.com/mcp
+	# - Direct Session File API:    POST/GET https://browser.example.com/sessions/<id>/files...
+	# - WSS Tunnel transport:       GET wss://browser.example.com/v1/tunnel-ws (agbr mcp --url wss://browser.example.com/v1/tunnel-ws)
+	reverse_proxy 127.0.0.1:9300 {
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+	}
+}

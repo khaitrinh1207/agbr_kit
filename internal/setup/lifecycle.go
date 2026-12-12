@@ -54,9 +54,30 @@ type KeysCreateOptions struct {
 	StateDir    string
 	ClientID    string
 	Label       string
+	ExpiresAt   *time.Time
+	Scopes      *auth.KeyScopes
 	PrintConfig bool
+	JSON        bool
 	Stdout      io.Writer
 	Stderr      io.Writer
+}
+
+// KeysRotateOptions configures agbr keys rotate.
+type KeysRotateOptions struct {
+	LifecycleOptions
+	GracePeriod time.Duration
+	ExpiresAt   *time.Time
+	JSON        bool
+}
+
+// StatusResult summarizes agbr status for human or --json output.
+type StatusResult struct {
+	StateDir   string                   `json:"stateDir"`
+	Port       int                      `json:"port"`
+	StatusCode int                      `json:"statusCode"`
+	Healthy    bool                     `json:"healthy"`
+	Health     *protocol.HealthResponse `json:"health,omitempty"`
+	Error      string                   `json:"error,omitempty"`
 }
 
 type stateDirAccessMode int
@@ -123,9 +144,9 @@ func Stop(ctx context.Context, opts LifecycleOptions) error {
 	return runCompose(ctx, opts, "down")
 }
 
-// Status prints docker compose service state and live GET /health telemetry.
-func Status(ctx context.Context, opts LifecycleOptions) error {
-	stdout, stderr := defaultWriters(opts.Stdout, opts.Stderr)
+// Restart recreates/restarts agbr-kit containers via docker compose up -d --force-recreate (so .env edits take effect) and verifies health.
+func Restart(ctx context.Context, opts LifecycleOptions) error {
+	_, stderr := defaultWriters(opts.Stdout, opts.Stderr)
 	dir, err := resolveExistingStateDir(ctx, stateDirResolveRequest{
 		Explicit: opts.StateDir,
 		Mode:     accessReadCompose,
@@ -135,37 +156,80 @@ func Status(ctx context.Context, opts LifecycleOptions) error {
 		return err
 	}
 	opts.StateDir = dir
+	if err := runCompose(ctx, opts, "up", "-d", "--force-recreate"); err != nil {
+		return err
+	}
+	return WaitForHealth(ctx, readEnvPort(dir), HealthPollTimeout)
+}
+
+// Status prints docker compose service state and live GET /health telemetry.
+func Status(ctx context.Context, opts LifecycleOptions) error {
+	_, err := StatusWithOptions(ctx, opts, false)
+	return err
+}
+
+// StatusWithOptions fetches live /health telemetry and renders human text or compact JSON.
+func StatusWithOptions(ctx context.Context, opts LifecycleOptions, asJSON bool) (*StatusResult, error) {
+	stdout, stderr := defaultWriters(opts.Stdout, opts.Stderr)
+	dir, err := resolveExistingStateDir(ctx, stateDirResolveRequest{
+		Explicit: opts.StateDir,
+		Mode:     accessReadCompose,
+		Stderr:   stderr,
+	})
+	if err != nil {
+		return nil, err
+	}
+	opts.StateDir = dir
 	opts.Stdout = stdout
 	opts.Stderr = stderr
-	if err := runCompose(ctx, opts, "ps"); err != nil {
-		fmt.Fprintf(stderr, "[status] warning: docker compose ps failed: %v\n", err)
+	if !asJSON {
+		if err := runCompose(ctx, opts, "ps"); err != nil {
+			fmt.Fprintf(stderr, "[status] warning: docker compose ps failed: %v\n", err)
+		}
 	}
 
 	port := readEnvPort(dir)
-	client := &http.Client{Timeout: 3 * time.Second}
+	res := &StatusResult{StateDir: dir, Port: port}
+	client := newLoopbackHTTPClient(3 * time.Second)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", port), nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("gateway health unreachable on 127.0.0.1:%d: %w", port, err)
+		res.Error = fmt.Sprintf("gateway health unreachable on 127.0.0.1:%d: %v", port, err)
+		if asJSON {
+			enc, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Fprintf(stdout, "%s\n", string(enc))
+		}
+		return res, fmt.Errorf("%s", res.Error)
 	}
 	defer resp.Body.Close()
 
+	res.StatusCode = resp.StatusCode
 	var health protocol.HealthResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&health); err != nil {
-		return fmt.Errorf("decode /health response: %w", err)
+		return res, fmt.Errorf("decode /health response: %w", err)
 	}
-	enc, err := json.MarshalIndent(health, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode /health summary: %w", err)
+	res.Health = &health
+	res.Healthy = resp.StatusCode == http.StatusOK && health.OK
+	if asJSON {
+		enc, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			return res, fmt.Errorf("encode status JSON: %w", err)
+		}
+		fmt.Fprintf(stdout, "%s\n", string(enc))
+	} else {
+		enc, err := json.MarshalIndent(health, "", "  ")
+		if err != nil {
+			return res, fmt.Errorf("encode /health summary: %w", err)
+		}
+		fmt.Fprintf(stdout, "\nHealth (%d):\n%s\n", resp.StatusCode, string(enc))
 	}
-	fmt.Fprintf(stdout, "\nHealth (%d):\n%s\n", resp.StatusCode, string(enc))
-	if resp.StatusCode != http.StatusOK || !health.OK {
-		return fmt.Errorf("gateway reported unhealthy status %d", resp.StatusCode)
+	if !res.Healthy {
+		return res, fmt.Errorf("gateway reported unhealthy status %d", resp.StatusCode)
 	}
-	return nil
+	return res, nil
 }
 
 // Logs streams container logs from the agbr-kit Compose project.
@@ -193,8 +257,8 @@ func Logs(ctx context.Context, opts LogsOptions) error {
 	return runCompose(ctx, opts.LifecycleOptions, args...)
 }
 
-// Upgrade prints current image references, pulls updated images, recreates containers,
-// polls /health for 60 s, restores .env if pull fails, and prints manual revert commands on failure.
+// Upgrade prints current image references, refreshes compose/seccomp templates, pulls updated images,
+// recreates containers, polls /health for 60 s, and automatically rolls back .env/templates/containers on failure.
 func Upgrade(ctx context.Context, opts UpgradeOptions) error {
 	stdout, stderr := defaultWriters(opts.Stdout, opts.Stderr)
 	dir, err := resolveExistingStateDir(ctx, stateDirResolveRequest{
@@ -208,7 +272,11 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) error {
 	lcOpts := LifecycleOptions{StateDir: dir, Stdout: stdout, Stderr: stderr}
 
 	envPath := filepath.Join(dir, ".env")
+	composePath := filepath.Join(dir, "docker-compose.yml")
+	seccompPath := filepath.Join(dir, "chrome-seccomp.json")
 	origEnvBytes, origEnvErr := os.ReadFile(envPath)
+	origComposeBytes, origComposeErr := os.ReadFile(composePath)
+	origSeccompBytes, origSeccompErr := os.ReadFile(seccompPath)
 	envMap := readEnvFile(envPath)
 
 	priorGW := inspectRunningDigest(ctx, "agbr-gateway", envMap["AGBR_GATEWAY_IMAGE"], GatewayImageRef(""))
@@ -219,25 +287,56 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) error {
 
 	nextGW := GatewayImageRef(opts.Version)
 	nextBR := BrowserImageRef(opts.Version)
+	if strings.TrimSpace(opts.Version) == "" && nextGW == priorGW && nextBR == priorBR {
+		fmt.Fprintf(stderr, "[upgrade] warning: target images match the currently running digests (%s); update the `agbr` CLI first or pass `--version <tag>` to change image versions.\n", nextGW)
+	}
+
+	restoreFiles := func() {
+		if origEnvErr == nil {
+			_ = fileutil.WriteAtomic(envPath, origEnvBytes, fileutil.AtomicWriteOptions{Perm: 0o600, ChownUID: -1, ChownGID: -1})
+		}
+		if origComposeErr == nil {
+			_ = fileutil.WriteAtomic(composePath, origComposeBytes, fileutil.AtomicWriteOptions{Perm: 0o644, ChownUID: -1, ChownGID: -1})
+		}
+		if origSeccompErr == nil {
+			_ = fileutil.WriteAtomic(seccompPath, origSeccompBytes, fileutil.AtomicWriteOptions{Perm: 0o644, ChownUID: -1, ChownGID: -1})
+		}
+	}
+	rollbackStack := func() {
+		restoreFiles()
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer rbCancel()
+		fmt.Fprintln(stderr, "[upgrade] Restored prior .env and Compose templates; attempting automatic rollback (`docker compose up -d`)...")
+		if rbErr := runCompose(rbCtx, lcOpts, "up", "-d"); rbErr != nil {
+			fmt.Fprintf(stderr, "[upgrade] Automatic rollback failed: %v\n", rbErr)
+			printRevertHint(stderr, hint)
+			return
+		}
+		fmt.Fprintln(stderr, "[upgrade] Automatic rollback completed.")
+	}
+
+	if err := renderComposeAndSeccomp(dir, nextGW, nextBR); err != nil {
+		restoreFiles()
+		return fmt.Errorf("refresh compose templates: %w", err)
+	}
 	if err := updateEnvImages(envPath, nextGW, nextBR); err != nil {
+		restoreFiles()
 		return fmt.Errorf("update .env images: %w", err)
 	}
 
 	if err := runCompose(ctx, lcOpts, "pull"); err != nil {
-		if origEnvErr == nil {
-			_ = fileutil.WriteAtomic(envPath, origEnvBytes, fileutil.AtomicWriteOptions{Perm: 0o600, ChownUID: -1, ChownGID: -1})
-		}
+		restoreFiles()
 		printRevertHint(stderr, hint)
 		return fmt.Errorf("docker compose pull: %w", err)
 	}
 	if err := runCompose(ctx, lcOpts, "up", "-d"); err != nil {
-		printRevertHint(stderr, hint)
+		rollbackStack()
 		return fmt.Errorf("docker compose up -d: %w", err)
 	}
 
 	port := readEnvPort(dir)
 	if err := WaitForHealth(ctx, port, HealthPollTimeout); err != nil {
-		printRevertHint(stderr, hint)
+		rollbackStack()
 		return fmt.Errorf("upgrade health check failed: %w", err)
 	}
 	fmt.Fprintf(stdout, "[upgrade] agbr-kit upgraded and healthy on 127.0.0.1:%d\n", port)
@@ -264,7 +363,7 @@ func inspectRunningDigest(ctx context.Context, containerName, envImage, defaultI
 
 func printRevertHint(errOut io.Writer, hint revertHint) {
 	fmt.Fprintf(errOut, "\n[upgrade] Manual revert command:\n")
-	fmt.Fprintf(errOut, "  cd %s && AGBR_GATEWAY_IMAGE=%s AGBR_BROWSER_IMAGE=%s docker compose up -d\n", hint.StateDir, hint.PriorGateway, hint.PriorBrowser)
+	fmt.Fprintf(errOut, "  cd %s && AGBR_GATEWAY_IMAGE=%s AGBR_BROWSER_IMAGE=%s docker compose up -d\n", formatShellPath(hint.StateDir), hint.PriorGateway, hint.PriorBrowser)
 }
 
 // Destroy stops containers and removes Docker volumes; when Purge is true, deletes StateDir too.
@@ -318,17 +417,42 @@ func KeysCreate(ctx context.Context, opts KeysCreateOptions) (string, auth.KeyRe
 		return "", auth.KeyRecord{}, err
 	}
 	rawKey, rec, err := auth.AddOwned(keysFile, auth.AddKeyOptions{
-		ClientID: opts.ClientID,
-		Label:    opts.Label,
-		Owner:    keystoreOwner(),
+		ClientID:  opts.ClientID,
+		Label:     opts.Label,
+		Owner:     keystoreOwner(),
+		ExpiresAt: opts.ExpiresAt,
+		Scopes:    opts.Scopes,
 	})
 	if err != nil {
 		return "", auth.KeyRecord{}, err
 	}
 	if opts.Stdout != nil {
-		fmt.Fprintf(opts.Stdout, "Created key kid=%s clientId=%s label=%q\n%s\n", rec.Kid, rec.ClientID, rec.Label, rawKey)
-		if opts.PrintConfig {
-			fmt.Fprintf(opts.Stdout, "\n%s", formatNPXMCPConfigSnippet(readEnvPort(dir), rawKey))
+		if opts.JSON {
+			out := struct {
+				Kid        string          `json:"kid"`
+				ClientID   string          `json:"clientId"`
+				Label      string          `json:"label"`
+				CreatedAt  string          `json:"createdAt"`
+				ExpiresAt  *string         `json:"expiresAt,omitempty"`
+				Scopes     *auth.KeyScopes `json:"scopes,omitempty"`
+				ConnectKey string          `json:"connectKey"`
+			}{
+				Kid:        rec.Kid,
+				ClientID:   rec.ClientID,
+				Label:      rec.Label,
+				CreatedAt:  rec.CreatedAt,
+				ExpiresAt:  rec.ExpiresAt,
+				Scopes:     rec.Scopes,
+				ConnectKey: rawKey,
+			}
+			enc, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Fprintf(opts.Stdout, "%s\n", string(enc))
+		} else {
+			extra := formatKeyExtraMeta(rec)
+			fmt.Fprintf(opts.Stdout, "Created key kid=%s clientId=%s label=%q%s\n%s\n", rec.Kid, rec.ClientID, rec.Label, extra, rawKey)
+			if opts.PrintConfig {
+				fmt.Fprintf(opts.Stdout, "\n%s", formatNPXMCPConfigSnippet(readEnvPort(dir), rawKey))
+			}
 		}
 	}
 	return rawKey, rec, nil
@@ -336,6 +460,11 @@ func KeysCreate(ctx context.Context, opts KeysCreateOptions) (string, auth.KeyRe
 
 // KeysList prints metadata for all keys in <stateDir>/keys/keys.json (even when 0 active keys remain).
 func KeysList(ctx context.Context, opts LifecycleOptions) ([]auth.KeyRecord, error) {
+	return KeysListWithOptions(ctx, opts, false)
+}
+
+// KeysListWithOptions prints metadata for all keys as tabular text or redacted JSON (never emitting sha256 hashes).
+func KeysListWithOptions(ctx context.Context, opts LifecycleOptions, asJSON bool) ([]auth.KeyRecord, error) {
 	_, stderr := defaultWriters(opts.Stdout, opts.Stderr)
 	dir, err := resolveExistingStateDir(ctx, stateDirResolveRequest{
 		Explicit: opts.StateDir,
@@ -350,12 +479,39 @@ func KeysList(ctx context.Context, opts LifecycleOptions) ([]auth.KeyRecord, err
 		return nil, err
 	}
 	if opts.Stdout != nil {
-		for _, r := range records {
-			status := "active"
-			if r.RevokedAt != nil {
-				status = "revoked(" + *r.RevokedAt + ")"
+		if asJSON {
+			type keyMeta struct {
+				Kid        string          `json:"kid"`
+				ClientID   string          `json:"clientId"`
+				Label      string          `json:"label"`
+				CreatedAt  string          `json:"createdAt"`
+				RevokedAt  *string         `json:"revokedAt,omitempty"`
+				ExpiresAt  *string         `json:"expiresAt,omitempty"`
+				GraceUntil *string         `json:"graceUntil,omitempty"`
+				Scopes     *auth.KeyScopes `json:"scopes,omitempty"`
+				Status     string          `json:"status"`
 			}
-			fmt.Fprintf(opts.Stdout, "%s\tclient=%s\tlabel=%q\tcreated=%s\tstatus=%s\n", r.Kid, r.ClientID, r.Label, r.CreatedAt, status)
+			out := make([]keyMeta, 0, len(records))
+			for _, r := range records {
+				out = append(out, keyMeta{
+					Kid:        r.Kid,
+					ClientID:   r.ClientID,
+					Label:      r.Label,
+					CreatedAt:  r.CreatedAt,
+					RevokedAt:  r.RevokedAt,
+					ExpiresAt:  r.ExpiresAt,
+					GraceUntil: r.GraceUntil,
+					Scopes:     r.Scopes,
+					Status:     describeKeyStatus(r),
+				})
+			}
+			enc, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Fprintf(opts.Stdout, "%s\n", string(enc))
+		} else {
+			for _, r := range records {
+				fmt.Fprintf(opts.Stdout, "%s\tclient=%s\tlabel=%q\tcreated=%s\tstatus=%s%s\n",
+					r.Kid, r.ClientID, r.Label, r.CreatedAt, describeKeyStatus(r), formatKeyExtraMeta(r))
+			}
 		}
 	}
 	return records, nil
@@ -363,6 +519,11 @@ func KeysList(ctx context.Context, opts LifecycleOptions) ([]auth.KeyRecord, err
 
 // KeysRotate replaces kid with a new key keeping clientId and immediately revokes kid.
 func KeysRotate(ctx context.Context, opts LifecycleOptions, kid string) (string, auth.KeyRecord, error) {
+	return KeysRotateWithOptions(ctx, KeysRotateOptions{LifecycleOptions: opts}, kid)
+}
+
+// KeysRotateWithOptions replaces kid with optional grace period and expiration.
+func KeysRotateWithOptions(ctx context.Context, opts KeysRotateOptions, kid string) (string, auth.KeyRecord, error) {
 	_, stderr := defaultWriters(opts.Stdout, opts.Stderr)
 	dir, err := resolveExistingStateDir(ctx, stateDirResolveRequest{
 		Explicit: opts.StateDir,
@@ -372,14 +533,104 @@ func KeysRotate(ctx context.Context, opts LifecycleOptions, kid string) (string,
 	if err != nil {
 		return "", auth.KeyRecord{}, err
 	}
-	rawKey, rec, err := auth.RotateOwned(KeysPath(dir), kid, keystoreOwner())
+	rawKey, rec, err := auth.RotateWithOptions(KeysPath(dir), kid, auth.RotateKeyOptions{
+		Owner:       keystoreOwner(),
+		GracePeriod: opts.GracePeriod,
+		ExpiresAt:   opts.ExpiresAt,
+	})
 	if err != nil {
 		return "", auth.KeyRecord{}, err
 	}
 	if opts.Stdout != nil {
-		fmt.Fprintf(opts.Stdout, "Rotated old kid=%s -> new kid=%s clientId=%s\n%s\n", kid, rec.Kid, rec.ClientID, rawKey)
+		if opts.JSON {
+			out := struct {
+				OldKid      string          `json:"oldKid"`
+				Kid         string          `json:"kid"`
+				ClientID    string          `json:"clientId"`
+				Label       string          `json:"label"`
+				GracePeriod string          `json:"gracePeriod,omitempty"`
+				ExpiresAt   *string         `json:"expiresAt,omitempty"`
+				Scopes      *auth.KeyScopes `json:"scopes,omitempty"`
+				ConnectKey  string          `json:"connectKey"`
+			}{
+				OldKid:     kid,
+				Kid:        rec.Kid,
+				ClientID:   rec.ClientID,
+				Label:      rec.Label,
+				ExpiresAt:  rec.ExpiresAt,
+				Scopes:     rec.Scopes,
+				ConnectKey: rawKey,
+			}
+			if opts.GracePeriod > 0 {
+				out.GracePeriod = opts.GracePeriod.String()
+			}
+			enc, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Fprintf(opts.Stdout, "%s\n", string(enc))
+		} else {
+			graceNote := ""
+			if opts.GracePeriod > 0 {
+				graceNote = fmt.Sprintf(" (old key grace=%s)", opts.GracePeriod)
+			}
+			fmt.Fprintf(opts.Stdout, "Rotated old kid=%s -> new kid=%s clientId=%s%s\n%s\n", kid, rec.Kid, rec.ClientID, graceNote, rawKey)
+		}
 	}
 	return rawKey, rec, nil
+}
+
+func describeKeyStatus(r auth.KeyRecord) string {
+	if r.RevokedAt != nil {
+		return "revoked(" + *r.RevokedAt + ")"
+	}
+	now := time.Now().UTC()
+	if r.GraceUntil != nil {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(*r.GraceUntil)); err == nil {
+			if now.After(t) {
+				return "grace-expired(" + *r.GraceUntil + ")"
+			}
+			return "grace(" + *r.GraceUntil + ")"
+		}
+	}
+	if r.ExpiresAt != nil {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(*r.ExpiresAt)); err == nil && now.After(t) {
+			return "expired(" + *r.ExpiresAt + ")"
+		}
+	}
+	return "active"
+}
+
+func formatKeyExtraMeta(r auth.KeyRecord) string {
+	var parts []string
+	if r.ExpiresAt != nil && strings.TrimSpace(*r.ExpiresAt) != "" {
+		parts = append(parts, "expires="+*r.ExpiresAt)
+	}
+	if r.Scopes != nil {
+		var sc []string
+		if !r.DirectHTTPAllowed() {
+			sc = append(sc, "no-direct-http")
+		}
+		if !r.ModeBAllowed() {
+			sc = append(sc, "no-mode-b")
+		}
+		if !r.LocalPortsAllowed() {
+			sc = append(sc, "no-local-ports")
+		}
+		if len(r.Scopes.AllowedModes) > 0 {
+			sc = append(sc, "modes="+strings.Join(r.Scopes.AllowedModes, ","))
+		}
+		if r.Scopes.MaxTunnels > 0 {
+			sc = append(sc, fmt.Sprintf("maxTunnels=%d", r.Scopes.MaxTunnels))
+		}
+		if r.Scopes.MaxDirectSessions > 0 {
+			sc = append(sc, fmt.Sprintf("maxDirect=%d", r.Scopes.MaxDirectSessions))
+		}
+		if len(sc) > 0 {
+			parts = append(parts, "scopes=["+strings.Join(sc, ";")+"]")
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "\t" + strings.Join(parts, "\t")
 }
 
 // KeysRevoke marks kid revoked atomically; agbr-gateway reloads within 2 s and closes active tunnels.

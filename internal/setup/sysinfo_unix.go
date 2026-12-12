@@ -7,6 +7,7 @@ package setup
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // HostTotalRAMMiB returns the host's total physical RAM in MiB.
@@ -26,6 +28,11 @@ func HostTotalRAMMiB() (int64, error) {
 		}
 	}
 	if runtime.GOOS == "darwin" {
+		// On macOS, Docker containers run inside a Linux VM (Docker Desktop / OrbStack / Colima)
+		// whose memory ceiling is typically smaller than host RAM. Prefer Docker VM MemTotal when reachable.
+		if vmMiB, err := readDockerVMMemTotalMiB(); err == nil && vmMiB > 0 {
+			return vmMiB, nil
+		}
 		out, err := exec.Command("sysctl", "-n", "hw.memsize").Output()
 		if err != nil {
 			return 0, fmt.Errorf("read macOS hw.memsize: %w", err)
@@ -37,6 +44,20 @@ func HostTotalRAMMiB() (int64, error) {
 		return bytes / (1024 * 1024), nil
 	}
 	return 0, fmt.Errorf("unable to determine host RAM on %s", runtime.GOOS)
+}
+
+func readDockerVMMemTotalMiB() (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.MemTotal}}").Output()
+	if err != nil {
+		return 0, err
+	}
+	bytes, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil || bytes <= 0 {
+		return 0, fmt.Errorf("invalid docker MemTotal %q", strings.TrimSpace(string(out)))
+	}
+	return bytes / (1024 * 1024), nil
 }
 
 func readLinuxMemTotalMiB() (int64, error) {

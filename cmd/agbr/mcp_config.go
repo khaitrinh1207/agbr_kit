@@ -12,12 +12,15 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/khaitrinh1207/agbr_kit/internal/client"
+	"github.com/khaitrinh1207/agbr_kit/internal/fileutil"
 	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
 	"github.com/khaitrinh1207/agbr_kit/internal/ui"
 )
@@ -57,6 +60,10 @@ type inlineClientFlags struct {
 	profileName           *string
 	profilesPath          *string
 	sshTarget             *string
+	endpointURL           *string
+	tlsCA                 *string
+	tlsClientCert         *string
+	tlsClientKey          *string
 	remotePort            *int
 	keyFile               *string
 	localPorts            *string
@@ -73,8 +80,12 @@ func registerInlineClientFlags(fs *flag.FlagSet, gatewayPortFlag string) *inline
 		profileName:           fs.String("profile", "", "Profile name from profiles.json"),
 		profilesPath:          fs.String("profiles-file", "", "Override profiles.json path"),
 		sshTarget:             fs.String("ssh", "", "Inline zero-init SSH target alias/user@host or 'local' (env: AGBR_SSH)"),
+		endpointURL:           fs.String("url", "", "Inline HTTPS/WSS tunnel endpoint URL (e.g. wss://browser.example.com/v1/tunnel-ws, env: AGBR_URL)"),
+		tlsCA:                 fs.String("tls-ca", "", "Custom PEM CA bundle path for --url TLS verification (env: AGBR_TLS_CA)"),
+		tlsClientCert:         fs.String("tls-client-cert", "", "Client certificate PEM path for mTLS --url connections (env: AGBR_TLS_CLIENT_CERT)"),
+		tlsClientKey:          fs.String("tls-client-key", "", "Client private key PEM path for mTLS --url connections (env: AGBR_TLS_CLIENT_KEY)"),
 		remotePort:            fs.Int(gatewayPortFlag, 0, "Remote agbr-gateway loopback port (default: 9300, env: AGBR_PORT)"),
-		keyFile:               fs.String("key-file", "", "Connect key file path for inline --ssh mode (env: AGBR_KEY_FILE)"),
+		keyFile:               fs.String("key-file", "", "Connect key file path for inline --ssh/--url mode (env: AGBR_KEY_FILE)"),
 		localPorts:            fs.String("local-ports", "", "Comma-separated workstation localhost ports exposed to remote browser (env: AGBR_LOCAL_PORTS)"),
 		localCA:               fs.String("local-ca", "", "Comma-separated workstation PEM CA bundle paths for local HTTPS/WSS services (env: AGBR_LOCAL_CA)"),
 		localTLSSPKI:          fs.String("local-tls-spki", "", "Comma-separated leaf certificate SPKI SHA-256 pins for local HTTPS/WSS services (env: AGBR_LOCAL_TLS_SPKI)"),
@@ -149,18 +160,13 @@ func (f *inlineClientFlags) resolveOptions(workDir string) (client.ResolveOption
 	}
 	opts.InlineLocalTLSInsecurePorts = localInsecurePorts
 
-	sshTarget := strings.TrimSpace(*f.sshTarget)
-	if sshTarget == "" && opts.ProfileName == "" && opts.ProfilesPath == "" {
-		sshTarget = envRes.Lookup(client.EnvSSH)
+	allowPorts, err := client.ParsePortCSV(envRes.Lookup(client.EnvAllowPorts))
+	if err != nil {
+		return client.ResolveOptions{}, fmt.Errorf("parse %s: %w", client.EnvAllowPorts, err)
 	}
-	if sshTarget == "" {
-		if opts.ProfilesPath == "" {
-			if envProfiles := envRes.Lookup(client.EnvProfilesFile); envProfiles != "" {
-				opts.ProfilesPath = envProfiles
-			}
-		}
-		return opts, nil
-	}
+	opts.InlineAllowPorts = allowPorts
+	opts.InlineVPNDomains = client.ParseCSVList(envRes.Lookup(client.EnvVPNDomains))
+	opts.InlineVPNCIDRs = client.ParseCSVList(envRes.Lookup(client.EnvVPNCIDRs))
 
 	port := *f.remotePort
 	if port < 0 || port > 65535 {
@@ -173,28 +179,55 @@ func (f *inlineClientFlags) resolveOptions(workDir string) (client.ResolveOption
 				return client.ResolveOptions{}, fmt.Errorf("invalid %s %q", client.EnvPort, envPort)
 			}
 			port = parsed
-		} else {
-			port = client.DefaultRemotePort
 		}
+	}
+	opts.InlinePort = port
+
+	endpointURL := strings.TrimSpace(*f.endpointURL)
+	if endpointURL == "" && opts.ProfileName == "" && opts.ProfilesPath == "" {
+		endpointURL = envRes.Lookup(client.EnvURL)
+	}
+	sshTarget := strings.TrimSpace(*f.sshTarget)
+	if sshTarget == "" && endpointURL == "" && opts.ProfileName == "" && opts.ProfilesPath == "" {
+		sshTarget = envRes.Lookup(client.EnvSSH)
+	}
+	if sshTarget == "" && endpointURL == "" {
+		if opts.ProfilesPath == "" {
+			if envProfiles := envRes.Lookup(client.EnvProfilesFile); envProfiles != "" {
+				opts.ProfilesPath = envProfiles
+			}
+		}
+		return opts, nil
+	}
+
+	if opts.InlinePort == 0 {
+		opts.InlinePort = client.DefaultRemotePort
 	}
 
 	keyFile := strings.TrimSpace(*f.keyFile)
 	if keyFile == "" {
 		keyFile = envRes.Lookup(client.EnvKeyFile)
 	}
-
-	allowPorts, err := client.ParsePortCSV(envRes.Lookup(client.EnvAllowPorts))
-	if err != nil {
-		return client.ResolveOptions{}, fmt.Errorf("parse %s: %w", client.EnvAllowPorts, err)
+	tlsCA := strings.TrimSpace(*f.tlsCA)
+	if tlsCA == "" {
+		tlsCA = envRes.Lookup(client.EnvTLSCA)
+	}
+	tlsCert := strings.TrimSpace(*f.tlsClientCert)
+	if tlsCert == "" {
+		tlsCert = envRes.Lookup(client.EnvTLSClientCert)
+	}
+	tlsKey := strings.TrimSpace(*f.tlsClientKey)
+	if tlsKey == "" {
+		tlsKey = envRes.Lookup(client.EnvTLSClientKey)
 	}
 
 	opts.InlineSSH = sshTarget
-	opts.InlinePort = port
+	opts.InlineURL = endpointURL
+	opts.InlineTLSCAFile = client.ExpandHomePath(tlsCA)
+	opts.InlineTLSClientCert = client.ExpandHomePath(tlsCert)
+	opts.InlineTLSClientKey = client.ExpandHomePath(tlsKey)
 	opts.InlineKey = envRes.Lookup(client.EnvKey)
 	opts.InlineKeyFile = keyFile
-	opts.InlineVPNDomains = client.ParseCSVList(envRes.Lookup(client.EnvVPNDomains))
-	opts.InlineVPNCIDRs = client.ParseCSVList(envRes.Lookup(client.EnvVPNCIDRs))
-	opts.InlineAllowPorts = allowPorts
 	return opts, nil
 }
 
@@ -300,7 +333,9 @@ func targetFingerprintForUI(eff *client.EffectiveProfile, sshBin string, sshExtr
 		return ui.TargetFingerprint{}
 	}
 	host := strings.TrimSpace(eff.Profile.SSHTarget)
-	if strings.EqualFold(strings.TrimSpace(eff.Profile.Transport), client.TransportLocal) || host == "" {
+	if strings.EqualFold(strings.TrimSpace(eff.Profile.Transport), client.TransportHTTPS) {
+		host = strings.TrimSpace(eff.Profile.EndpointURL)
+	} else if strings.EqualFold(strings.TrimSpace(eff.Profile.Transport), client.TransportLocal) || host == "" {
 		host = "local"
 	}
 	return ui.TargetFingerprint{
@@ -562,12 +597,14 @@ type reconnectingTunnelTransport struct {
 	retryGetOnDrop bool
 	backoff        []time.Duration
 
-	mu         sync.RWMutex
-	profile    *client.EffectiveProfile
-	closed     bool
-	tun        *client.Tunnel
-	permErr    error
-	probingTun *client.Tunnel
+	mu              sync.RWMutex
+	profile         *client.EffectiveProfile
+	closed          bool
+	tun             *client.Tunnel
+	lastTunnelID    string
+	lastResumeToken string
+	permErr         error
+	probingTun      *client.Tunnel
 
 	probeTimeout time.Duration
 	probeWG      sync.WaitGroup
@@ -607,24 +644,32 @@ func newTunnelManager(parentCtx context.Context, opts tunnelManagerOptions) *rec
 		prof = stripProfileForUI(prof)
 	}
 
+	var initTunnelID, initResumeToken string
+	if opts.InitialTunnel != nil {
+		initTunnelID = opts.InitialTunnel.TunnelID
+		initResumeToken = opts.InitialTunnel.ResumeToken
+	}
+
 	rt := &reconnectingTunnelTransport{
-		ctx:            ctx,
-		cancel:         cancel,
-		label:          label,
-		profile:        prof,
-		resolveOpts:    resolveCopy,
-		stripForUI:     opts.StripForUI,
-		sshBin:         opts.SSHBinary,
-		sshExtraArgs:   append([]string(nil), opts.SSHExtraArgs...),
-		stderr:         stderr,
-		dialFn:         dialFn,
-		autoMonitor:    opts.AutoMonitor,
-		retryGetOnDrop: opts.RetryGetOnDrop,
-		backoff:        backoff,
-		tun:            opts.InitialTunnel,
-		probeTimeout:   3 * time.Second,
-		wakeCh:         make(chan struct{}, 1),
-		done:           make(chan struct{}),
+		ctx:             ctx,
+		cancel:          cancel,
+		label:           label,
+		profile:         prof,
+		resolveOpts:     resolveCopy,
+		stripForUI:      opts.StripForUI,
+		sshBin:          opts.SSHBinary,
+		sshExtraArgs:    append([]string(nil), opts.SSHExtraArgs...),
+		stderr:          stderr,
+		dialFn:          dialFn,
+		autoMonitor:     opts.AutoMonitor,
+		retryGetOnDrop:  opts.RetryGetOnDrop,
+		backoff:         backoff,
+		tun:             opts.InitialTunnel,
+		lastTunnelID:    initTunnelID,
+		lastResumeToken: initResumeToken,
+		probeTimeout:    3 * time.Second,
+		wakeCh:          make(chan struct{}, 1),
+		done:            make(chan struct{}),
 	}
 	if opts.AutoMonitor {
 		go rt.monitorLoop()
@@ -769,6 +814,8 @@ func (rt *reconnectingTunnelTransport) dialFreshLocked(ctx context.Context) (*cl
 	rt.mu.RLock()
 	closed := rt.closed
 	perm := rt.permErr
+	resumeID := rt.lastTunnelID
+	resumeTok := rt.lastResumeToken
 	rt.mu.RUnlock()
 	if closed {
 		return nil, context.Canceled
@@ -789,6 +836,8 @@ func (rt *reconnectingTunnelTransport) dialFreshLocked(ctx context.Context) (*cl
 		Profile:        prof,
 		SSHBinary:      rt.sshBin,
 		SSHExtraArgs:   rt.sshExtraArgs,
+		ResumeTunnelID: resumeID,
+		ResumeToken:    resumeTok,
 		YamuxLogOutput: rt.stderr,
 	})
 	if err != nil {
@@ -808,6 +857,8 @@ func (rt *reconnectingTunnelTransport) dialFreshLocked(ctx context.Context) (*cl
 	}
 	old := rt.tun
 	rt.tun = nextTun
+	rt.lastTunnelID = nextTun.TunnelID
+	rt.lastResumeToken = nextTun.ResumeToken
 	rt.mu.Unlock()
 	if old != nil && old != nextTun {
 		_ = old.Close()
@@ -1027,6 +1078,7 @@ type mcpConfigRenderSpec struct {
 	SSHTarget   string
 	SSHExplicit bool
 	EnvFile     string
+	KeyFile     string
 	RemotePort  int
 	HTTPURL     string
 	OS          string
@@ -1036,6 +1088,15 @@ type mcpConfigRenderSpec struct {
 	NPXPackage  string
 }
 
+func isSupportedMCPClient(c string) bool {
+	switch c {
+	case "claude", "cursor", "antigravity", "codex", "vscode", "windsurf", "zed", "opencode", "claude-desktop":
+		return true
+	default:
+		return false
+	}
+}
+
 func runMCPConfigCmd(args []string, ioCfg cliIO) int {
 	if rejectRawKeyFlag(args, ioCfg.stderr) {
 		return exitUsage
@@ -1043,16 +1104,19 @@ func runMCPConfigCmd(args []string, ioCfg cliIO) int {
 
 	fs := flag.NewFlagSet("mcp-config", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.stderr)
-	aiClient := fs.String("client", "claude", "Target MCP client: claude | cursor | antigravity | codex")
+	aiClient := fs.String("client", "claude", "Target MCP client: claude | cursor | antigravity | codex | vscode | windsurf | zed | opencode | claude-desktop")
 	transport := fs.String("transport", "npx", "MCP launch mode: npx | http | binary")
 	sshTarget := fs.String("ssh", "<user@vps-host>", "SSH host alias/user@host or 'local' (for npx/binary)")
 	envFile := fs.String("env-file", "", "Optional .env file path passed via --env-file (keeps secrets & SSH target out of MCP config)")
+	keyFile := fs.String("key-file", "", "Optional connect key file path passed via --key-file (keeps raw AGBR_KEY out of MCP config)")
 	port := fs.Int("port", client.DefaultRemotePort, "Gateway loopback port on target host")
-	httpURL := fs.String("url", "", "Direct Streamable HTTP URL (e.g. https://browser.example.com/mcp or http://127.0.0.1:9300/mcp)")
+	httpURL := fs.String("url", "", "Direct Streamable HTTP URL (with --transport http) or HTTPS/WSS tunnel URL (with npx/binary)")
 	targetOS := fs.String("os", "unix", "Target workstation OS: unix | windows")
 	mode := fs.String("mode", "", "Optional MCP tool mode override: code | classic")
 	localPorts := fs.String("local-ports", "", "Optional comma-separated FE dev localhost ports (e.g. 3000,5173)")
 	npxPkg := fs.String("npx-package", defaultNPXPackage, "npm package name for npx transport")
+	writeCfg := fs.Bool("write", false, "Merge and write the generated entry directly into the target client's config file")
+	configPath := fs.String("config-path", "", "Override target config file path when --write is set")
 
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
@@ -1069,12 +1133,13 @@ func runMCPConfigCmd(args []string, ioCfg cliIO) int {
 		keyVal = "<your-agbr_v1-connect-key>"
 	}
 
-	snippet, cfgPath, err := renderZeroInitMCPConfig(mcpConfigRenderSpec{
+	spec := mcpConfigRenderSpec{
 		Client:      strings.ToLower(strings.TrimSpace(*aiClient)),
 		Transport:   strings.ToLower(strings.TrimSpace(*transport)),
 		SSHTarget:   strings.TrimSpace(*sshTarget),
 		SSHExplicit: sshExplicit,
 		EnvFile:     strings.TrimSpace(*envFile),
+		KeyFile:     strings.TrimSpace(*keyFile),
 		RemotePort:  *port,
 		HTTPURL:     strings.TrimSpace(*httpURL),
 		OS:          strings.ToLower(strings.TrimSpace(*targetOS)),
@@ -1082,10 +1147,26 @@ func runMCPConfigCmd(args []string, ioCfg cliIO) int {
 		LocalPorts:  strings.TrimSpace(*localPorts),
 		ConnectKey:  keyVal,
 		NPXPackage:  strings.TrimSpace(*npxPkg),
-	})
+	}
+	snippet, cfgPath, err := renderZeroInitMCPConfig(spec)
 	if err != nil {
 		fmt.Fprintf(ioCfg.stderr, "error: %v\n", err)
 		return exitUsage
+	}
+
+	if *writeCfg {
+		dst := strings.TrimSpace(*configPath)
+		if dst == "" {
+			dst = client.ExpandHomePath(cfgPath)
+		} else {
+			dst = client.ExpandHomePath(dst)
+		}
+		if err := writeZeroInitMCPConfig(spec, dst, snippet); err != nil {
+			fmt.Fprintf(ioCfg.stderr, "failed writing MCP config to %s: %v\n", dst, err)
+			return exitRuntime
+		}
+		fmt.Fprintf(ioCfg.stdout, "Updated MCP client config (%s): %s\n", spec.Client, dst)
+		return exitOK
 	}
 
 	fmt.Fprintf(ioCfg.stdout, "# Target user config: %s\n", cfgPath)
@@ -1097,8 +1178,8 @@ func runMCPConfigCmd(args []string, ioCfg cliIO) int {
 }
 
 func renderZeroInitMCPConfig(spec mcpConfigRenderSpec) (string, string, error) {
-	if spec.Client != "claude" && spec.Client != "cursor" && spec.Client != "antigravity" && spec.Client != "codex" {
-		return "", "", fmt.Errorf("unsupported --client %q (expected claude, cursor, antigravity, or codex)", spec.Client)
+	if !isSupportedMCPClient(spec.Client) {
+		return "", "", fmt.Errorf("unsupported --client %q (expected claude, cursor, antigravity, codex, vscode, windsurf, zed, opencode, or claude-desktop)", spec.Client)
 	}
 	if spec.Transport != "npx" && spec.Transport != "http" && spec.Transport != "binary" {
 		return "", "", fmt.Errorf("unsupported --transport %q (expected npx, http, or binary)", spec.Transport)
@@ -1114,6 +1195,9 @@ func renderZeroInitMCPConfig(spec mcpConfigRenderSpec) (string, string, error) {
 	}
 	if spec.EnvFile != "" && spec.Transport == "http" {
 		return "", "", fmt.Errorf("--env-file is only supported with npx or binary transport")
+	}
+	if spec.KeyFile != "" && spec.Transport == "http" {
+		return "", "", fmt.Errorf("--key-file is only supported with npx or binary transport")
 	}
 	if spec.LocalPorts != "" {
 		if spec.Transport == "http" {
@@ -1135,7 +1219,7 @@ func renderZeroInitMCPConfig(spec mcpConfigRenderSpec) (string, string, error) {
 	if spec.RemotePort == 0 {
 		spec.RemotePort = client.DefaultRemotePort
 	}
-	if spec.SSHTarget == "" && spec.EnvFile == "" {
+	if spec.SSHTarget == "" && spec.EnvFile == "" && spec.HTTPURL == "" {
 		spec.SSHTarget = "<user@vps-host>"
 	}
 
@@ -1161,15 +1245,9 @@ func renderZeroInitMCPConfig(spec mcpConfigRenderSpec) (string, string, error) {
 		return renderCodexStdioTOML(cmd, cmdArgs, envMap), defaultPath, nil
 	}
 
-	serverCfg := map[string]any{
-		"command": cmd,
-		"args":    cmdArgs,
-	}
-	if len(envMap) > 0 {
-		serverCfg["env"] = envMap
-	}
+	topKey, serverCfg := buildClientStdioEntry(spec.Client, cmd, cmdArgs, envMap)
 	entry := map[string]any{
-		"mcpServers": map[string]any{
+		topKey: map[string]any{
 			"agbr-kit": serverCfg,
 		},
 	}
@@ -1180,11 +1258,56 @@ func renderZeroInitMCPConfig(spec mcpConfigRenderSpec) (string, string, error) {
 	return string(raw), defaultPath, nil
 }
 
+func buildClientStdioEntry(clientKind, cmd string, cmdArgs []string, envMap map[string]string) (string, map[string]any) {
+	switch clientKind {
+	case "vscode":
+		cfg := map[string]any{
+			"type":    "stdio",
+			"command": cmd,
+			"args":    cmdArgs,
+		}
+		if len(envMap) > 0 {
+			cfg["env"] = envMap
+		}
+		return "servers", cfg
+	case "zed":
+		cfg := map[string]any{
+			"source":  "custom",
+			"command": cmd,
+			"args":    cmdArgs,
+		}
+		if len(envMap) > 0 {
+			cfg["env"] = envMap
+		}
+		return "context_servers", cfg
+	case "opencode":
+		fullCmd := append([]string{cmd}, cmdArgs...)
+		cfg := map[string]any{
+			"type":    "local",
+			"command": fullCmd,
+			"enabled": true,
+		}
+		if len(envMap) > 0 {
+			cfg["environment"] = envMap
+		}
+		return "mcp", cfg
+	default:
+		cfg := map[string]any{
+			"command": cmd,
+			"args":    cmdArgs,
+		}
+		if len(envMap) > 0 {
+			cfg["env"] = envMap
+		}
+		return "mcpServers", cfg
+	}
+}
+
 func buildStdioMCPCommand(spec mcpConfigRenderSpec) (string, []string, map[string]string) {
 	var cmd string
 	var cmdArgs []string
 	envMap := map[string]string{}
-	if spec.EnvFile == "" {
+	if spec.EnvFile == "" && spec.KeyFile == "" {
 		envMap[client.EnvKey] = spec.ConnectKey
 	}
 	if spec.LocalPorts != "" {
@@ -1210,11 +1333,18 @@ func buildStdioMCPCommand(spec mcpConfigRenderSpec) (string, []string, map[strin
 		cmdArgs = append(cmdArgs, "--env-file", spec.EnvFile)
 		if spec.SSHExplicit && spec.SSHTarget != "" {
 			cmdArgs = append(cmdArgs, "--ssh", spec.SSHTarget)
+		} else if spec.HTTPURL != "" {
+			cmdArgs = append(cmdArgs, "--url", spec.HTTPURL)
 		}
+	} else if spec.HTTPURL != "" {
+		cmdArgs = append(cmdArgs, "--url", spec.HTTPURL)
 	} else {
 		cmdArgs = append(cmdArgs, "--ssh", spec.SSHTarget)
 	}
-	if spec.RemotePort != client.DefaultRemotePort {
+	if spec.KeyFile != "" {
+		cmdArgs = append(cmdArgs, "--key-file", spec.KeyFile)
+	}
+	if spec.RemotePort != client.DefaultRemotePort && spec.HTTPURL == "" {
 		cmdArgs = append(cmdArgs, "--port", strconv.Itoa(spec.RemotePort))
 	}
 	if spec.Mode != "" {
@@ -1227,6 +1357,7 @@ func renderHTTPMCPConfig(clientKind, targetURL, connectKey string) string {
 	if clientKind == "codex" {
 		return fmt.Sprintf("[mcp_servers.agbr-kit]\nurl = %q\nbearer_token_env_var = %q\n", targetURL, client.EnvKey)
 	}
+	topKey := "mcpServers"
 	serverObj := map[string]any{
 		"headers": map[string]string{
 			"Authorization": "Bearer " + connectKey,
@@ -1238,15 +1369,71 @@ func renderHTTPMCPConfig(clientKind, targetURL, connectKey string) string {
 	case "claude":
 		serverObj["type"] = "http"
 		serverObj["url"] = targetURL
+	case "vscode":
+		topKey = "servers"
+		serverObj["type"] = "http"
+		serverObj["url"] = targetURL
+	case "zed":
+		topKey = "context_servers"
+		serverObj["url"] = targetURL
+	case "opencode":
+		topKey = "mcp"
+		serverObj["type"] = "remote"
+		serverObj["url"] = targetURL
+		serverObj["enabled"] = true
 	default:
 		serverObj["url"] = targetURL
 	}
 	raw, _ := json.MarshalIndent(map[string]any{
-		"mcpServers": map[string]any{
+		topKey: map[string]any{
 			"agbr-kit": serverObj,
 		},
 	}, "", "  ")
 	return string(raw)
+}
+
+func writeZeroInitMCPConfig(spec mcpConfigRenderSpec, dst, snippet string) error {
+	writeOpts := fileutil.AtomicWriteOptions{Perm: 0o600, DirPerm: 0o700, ChownUID: -1, ChownGID: -1}
+	if spec.Client == "codex" {
+		existing, err := os.ReadFile(dst)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		updated := upsertCodexTOMLBlock(string(existing), strings.TrimRight(snippet, "\n")+"\n")
+		return fileutil.WriteAtomic(dst, []byte(updated), writeOpts)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(snippet), &parsed); err != nil {
+		return err
+	}
+	root := make(map[string]any)
+	if existing, err := os.ReadFile(dst); err == nil && len(strings.TrimSpace(string(existing))) > 0 {
+		if err := json.Unmarshal(existing, &root); err != nil {
+			return fmt.Errorf("parse existing %s: %w", dst, err)
+		}
+	}
+	for topKey, val := range parsed {
+		incMap, ok := val.(map[string]any)
+		if !ok {
+			root[topKey] = val
+			continue
+		}
+		destMap, ok := root[topKey].(map[string]any)
+		if !ok {
+			destMap = make(map[string]any)
+		}
+		for k, v := range incMap {
+			destMap[k] = v
+		}
+		root[topKey] = destMap
+	}
+	data, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return fileutil.WriteAtomic(dst, data, writeOpts)
 }
 
 func renderCodexStdioTOML(cmd string, cmdArgs []string, envMap map[string]string) string {
@@ -1276,6 +1463,26 @@ func defaultClientConfigHint(clientKind string) string {
 		return "~/.gemini/antigravity/mcp_config.json"
 	case "codex":
 		return "~/.codex/config.toml"
+	case "vscode":
+		return ".vscode/mcp.json"
+	case "windsurf":
+		return "~/.codeium/windsurf/mcp_config.json"
+	case "zed":
+		return "~/.config/zed/settings.json"
+	case "opencode":
+		return "~/.config/opencode/opencode.json"
+	case "claude-desktop":
+		switch runtime.GOOS {
+		case "darwin":
+			return "~/Library/Application Support/Claude/claude_desktop_config.json"
+		case "windows":
+			if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+				return filepath.Join(appData, "Claude", "claude_desktop_config.json")
+			}
+			return `~/AppData/Roaming/Claude/claude_desktop_config.json`
+		default:
+			return "~/.config/Claude/claude_desktop_config.json"
+		}
 	default:
 		return "~/.claude.json"
 	}

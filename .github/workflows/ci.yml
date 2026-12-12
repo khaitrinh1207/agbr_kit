@@ -40,12 +40,12 @@ jobs:
           CGO_ENABLED: "1"
         run: go test -race -count=1 ./...
 
-      - name: Cross-compile static binaries (5 platforms)
+      - name: Cross-compile static binaries (6 platforms)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          for pair in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+          for pair in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             os="${pair%/*}"; arch="${pair#*/}"
             ext=""
             [ "$os" = "windows" ] && ext=".exe"
@@ -120,14 +120,14 @@ jobs:
           trap 'rm -rf "$TMP_NPM"' EXIT
           mkdir -p "$TMP_NPM/dist" "$TMP_NPM/tarballs" "$TMP_NPM/install"
           cp bin/agbr "$TMP_NPM/dist/agbr-kit-linux-amd64"
-          for f in agbr-kit-darwin-arm64 agbr-kit-darwin-amd64 agbr-kit-linux-arm64 agbr-kit-windows-amd64.exe; do
+          for f in agbr-kit-darwin-arm64 agbr-kit-darwin-amd64 agbr-kit-linux-arm64 agbr-kit-windows-amd64.exe agbr-kit-windows-arm64.exe; do
             printf 'placeholder' > "$TMP_NPM/dist/$f"
           done
           node packages/mcp-launcher/scripts/stage-platform-pkgs.mjs \
             --dist "$TMP_NPM/dist" \
             --out "$TMP_NPM/staged" \
             --version 1.0.0-ci
-          for dir in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 root; do
+          for dir in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 win32-arm64 root; do
             npm pack "$TMP_NPM/staged/$dir" --pack-destination "$TMP_NPM/tarballs" >/dev/null
           done
           (

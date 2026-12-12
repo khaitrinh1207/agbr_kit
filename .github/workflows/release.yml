@@ -164,7 +164,7 @@ jobs:
           go-version: "1.24"
           cache: true
 
-      - name: Build 5-platform agbr binaries with pinned image digests
+      - name: Build 6-platform agbr binaries with pinned image digests
         env:
           GW_DIGEST: ${{ needs.merge-manifests.outputs.gateway_digest }}
           BR_DIGEST: ${{ needs.merge-manifests.outputs.browser_digest }}
@@ -173,7 +173,7 @@ jobs:
           mkdir -p dist
           VER="${GITHUB_REF_NAME#v}"
           LDFLAGS="-s -w -X main.version=${VER} -X github.com/khaitrinh1207/agbr_kit/internal/setup.GatewayImageDigest=${GW_DIGEST} -X github.com/khaitrinh1207/agbr_kit/internal/setup.BrowserImageDigest=${BR_DIGEST}"
-          for pair in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do
+          for pair in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
             os="${pair%/*}"; arch="${pair#*/}"
             ext=""
             [ "$os" = "windows" ] && ext=".exe"
@@ -262,7 +262,7 @@ jobs:
             --pattern 'SHA256SUMS.txt'
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
-      - name: Stage and audit @agbr-kit/mcp and 5 platform packages
+      - name: Stage and audit @agbr-kit/mcp and 6 platform packages
         env:
           TARGET_VERSION: ${{ steps.target.outputs.version }}
         run: |
@@ -271,7 +271,7 @@ jobs:
             --dist dist \
             --out dist-npm \
             --version "${TARGET_VERSION}"
-          for dir in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 root; do
+          for dir in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 win32-arm64 root; do
             npm pack "./dist-npm/${dir}" --dry-run
           done
 
@@ -312,7 +312,7 @@ jobs:
             DIST_TAG="next"
           fi
 
-          for dir in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 root; do
+          for dir in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 win32-arm64 root; do
             PKG_NAME="$(node -p "JSON.parse(require('node:fs').readFileSync('dist-npm/${dir}/package.json', 'utf8')).name")"
             if npm view "${PKG_NAME}@${TARGET_VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
               echo "Skipping ${PKG_NAME}@${TARGET_VERSION} (already published)"

@@ -1,0 +1,22 @@
+#cloud-config
+# Copyright 2026 Khai Trinh
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example cloud-init user-data for provisioning an agbr-kit VPS (Ubuntu 24.04 / Debian 12).
+# Keeps SSH as the sole inbound port (agbr-gateway stays bound to 127.0.0.1:9300).
+
+package_update: true
+package_upgrade: true
+packages:
+  - curl
+  - ca-certificates
+  - ufw
+
+runcmd:
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow OpenSSH
+  - ufw --force enable
+  - curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | AGBR_INSTALL_DIR=/usr/local/bin sh
+  - curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install-vps.sh | bash
+  - su - ubuntu -c "agbr setup -a --no-install-docker"

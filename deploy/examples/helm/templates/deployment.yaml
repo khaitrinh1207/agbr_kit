@@ -1,0 +1,148 @@
+# Copyright 2026 Khai Trinh
+# SPDX-License-Identifier: Apache-2.0
+#
+# Single-tenant two-container Deployment (agbr-gateway + agbr-browser sharing an emptyDir UDS volume).
+# IMPORTANT: In Kubernetes, containers in a Pod share the same network namespace; if you require
+# kernel-level separate network namespace isolation between agbr-browser and egress (matching Docker
+# `agbr-internal`), deploy agbr-browser as a separate Deployment with NetworkPolicy egress restricted
+# strictly to agbr-gateway:3128 over TCP/UDS or run the reference Docker Compose stack.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-agbr-kit
+  labels:
+    app.kubernetes.io/name: agbr-kit
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agbr-kit
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agbr-kit
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 10000
+      volumes:
+        - name: ipc
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.browser.shmSizeLimit }}
+        - name: keys
+          secret:
+            secretName: {{ .Values.existingKeysSecret }}
+            defaultMode: 0440
+      containers:
+        - name: agbr-browser
+          image: "{{ .Values.images.browser.repository }}:{{ .Values.images.browser.tag }}"
+          imagePullPolicy: {{ .Values.images.browser.pullPolicy }}
+          securityContext:
+            runAsUser: 1002
+            runAsGroup: 10000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: AGBR_IPC_SOCKET
+              value: /run/agbr-ipc/browser.sock
+            - name: AGBR_FILES_DIR
+              value: /run/agbr-files
+            - name: MCP_TOOL_MODE
+              value: {{ .Values.browser.mcpToolMode | quote }}
+            - name: WARM_WORKERS
+              value: {{ .Values.browser.warmWorkers | quote }}
+            - name: MAX_WORKERS
+              value: {{ .Values.browser.maxWorkers | quote }}
+            - name: TARGET_SESSIONS_PER_WORKER
+              value: {{ .Values.browser.targetSessionsPerWorker | quote }}
+            - name: SESSION_TTL_MS
+              value: {{ .Values.browser.sessionTtlMs | quote }}
+          resources:
+            {{- toYaml .Values.browser.resources | nindent 12 }}
+          volumeMounts:
+            - name: ipc
+              mountPath: /run/agbr-ipc
+            - name: dshm
+              mountPath: /dev/shm
+
+        - name: agbr-gateway
+          image: "{{ .Values.images.gateway.repository }}:{{ .Values.images.gateway.tag }}"
+          imagePullPolicy: {{ .Values.images.gateway.pullPolicy }}
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 10000
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 9300
+              protocol: TCP
+          env:
+            - name: GOMEMLIMIT
+              value: 384MiB
+            - name: GATEWAY_LISTEN_PORT
+              value: "9300"
+            - name: SPLIT_PROXY_PORT
+              value: "3128"
+            - name: AGBR_INTERNAL_BIND_IP
+              value: "127.0.0.1"
+            - name: AGBR_PROXY_ADVERTISE
+              value: "127.0.0.1:3128"
+            - name: AGBR_KEYSTORE_PATH
+              value: /var/lib/agbr/keys/keys.json
+            - name: AGBR_IPC_SOCKET
+              value: /run/agbr-ipc/browser.sock
+            - name: DIRECT_ALLOW_PORTS
+              value: {{ .Values.gateway.directAllowPorts | quote }}
+            - name: DIRECT_ALLOW_DOMAINS
+              value: {{ .Values.gateway.directAllowDomains | quote }}
+            - name: DIRECT_DENY_DOMAINS
+              value: {{ .Values.gateway.directDenyDomains | quote }}
+            - name: EGRESS_PROXY_URL
+              value: {{ .Values.gateway.egressProxyUrl | quote }}
+            - name: GATEWAY_ALLOWED_HOSTS
+              value: {{ .Values.gateway.allowedHosts | quote }}
+            - name: GATEWAY_ALLOWED_ORIGINS
+              value: {{ .Values.gateway.allowedOrigins | quote }}
+            - name: TUNNEL_RESUME_GRACE_MS
+              value: {{ .Values.gateway.tunnelResumeGraceMs | quote }}
+            - name: GATEWAY_AUTH_MAX_FAILS_PER_MIN
+              value: {{ .Values.gateway.authMaxFailsPerMin | quote }}
+            - name: GATEWAY_AUDIT_LOG
+              value: {{ .Values.gateway.auditLog | quote }}
+            - name: AGBR_ALLOW_RELAXED_KEYSTORE_PERM
+              value: "1"
+          livenessProbe:
+            exec:
+              command: ["/agbr-gateway", "healthcheck"]
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          readinessProbe:
+            exec:
+              command: ["/agbr-gateway", "healthcheck"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: ipc
+              mountPath: /run/agbr-ipc
+            - name: keys
+              mountPath: /var/lib/agbr/keys
+              readOnly: true

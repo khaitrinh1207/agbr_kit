@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/khaitrinh1207/agbr_kit/deploy"
@@ -133,6 +134,9 @@ type RenderOptions struct {
 	MCPAllowModeOverride  string
 	GatewayAllowedHosts   string
 	GatewayAllowedOrigins string
+	// ExtraEnv carries forward operator-customized .env keys (e.g. CHROMIUM_NO_SANDBOX, DEFAULT_TIMEZONE)
+	// across setup re-runs without overwriting managed fields above.
+	ExtraEnv map[string]string
 }
 
 // RenderStateDir writes docker-compose.yml, chrome-seccomp.json, and .env into opts.StateDir.
@@ -183,27 +187,8 @@ func RenderStateDir(opts RenderOptions) error {
 		return fmt.Errorf("chmod keys dir: %w", err)
 	}
 
-	renderedCompose := strings.ReplaceAll(deploy.ComposeTemplate, "__AGBR_GATEWAY_IMAGE__", gwImage)
-	renderedCompose = strings.ReplaceAll(renderedCompose, "__AGBR_BROWSER_IMAGE__", brImage)
-
-	composePath := filepath.Join(opts.StateDir, "docker-compose.yml")
-	if err := fileutil.WriteAtomic(composePath, []byte(renderedCompose), fileutil.AtomicWriteOptions{
-		Perm:     0o644,
-		DirPerm:  0o755,
-		ChownUID: -1,
-		ChownGID: -1,
-	}); err != nil {
-		return fmt.Errorf("write docker-compose.yml: %w", err)
-	}
-
-	seccompPath := filepath.Join(opts.StateDir, "chrome-seccomp.json")
-	if err := fileutil.WriteAtomic(seccompPath, deploy.ChromeSeccompJSON, fileutil.AtomicWriteOptions{
-		Perm:     0o644,
-		DirPerm:  0o755,
-		ChownUID: -1,
-		ChownGID: -1,
-	}); err != nil {
-		return fmt.Errorf("write chrome-seccomp.json: %w", err)
+	if err := renderComposeAndSeccomp(opts.StateDir, gwImage, brImage); err != nil {
+		return err
 	}
 
 	opts.GatewayImage = gwImage
@@ -223,29 +208,87 @@ func RenderStateDir(opts RenderOptions) error {
 	return nil
 }
 
+func renderComposeAndSeccomp(stateDir, gwImage, brImage string) error {
+	renderedCompose := strings.ReplaceAll(deploy.ComposeTemplate, "__AGBR_GATEWAY_IMAGE__", gwImage)
+	renderedCompose = strings.ReplaceAll(renderedCompose, "__AGBR_BROWSER_IMAGE__", brImage)
+
+	composePath := filepath.Join(stateDir, "docker-compose.yml")
+	if err := fileutil.WriteAtomic(composePath, []byte(renderedCompose), fileutil.AtomicWriteOptions{
+		Perm:     0o644,
+		DirPerm:  0o755,
+		ChownUID: -1,
+		ChownGID: -1,
+	}); err != nil {
+		return fmt.Errorf("write docker-compose.yml: %w", err)
+	}
+
+	seccompPath := filepath.Join(stateDir, "chrome-seccomp.json")
+	if err := fileutil.WriteAtomic(seccompPath, deploy.ChromeSeccompJSON, fileutil.AtomicWriteOptions{
+		Perm:     0o644,
+		DirPerm:  0o755,
+		ChownUID: -1,
+		ChownGID: -1,
+	}); err != nil {
+		return fmt.Errorf("write chrome-seccomp.json: %w", err)
+	}
+	return nil
+}
+
 func buildEnvFile(opts RenderOptions) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "AGBR_STATE_DIR=%s\n", opts.StateDir)
-	fmt.Fprintf(&b, "AGBR_GATEWAY_UID=%d\n", opts.GatewayUID)
-	fmt.Fprintf(&b, "GATEWAY_PORT=%d\n", opts.GatewayPort)
-	fmt.Fprintf(&b, "AGBR_GATEWAY_IMAGE=%s\n", opts.GatewayImage)
-	fmt.Fprintf(&b, "AGBR_BROWSER_IMAGE=%s\n", opts.BrowserImage)
-	fmt.Fprintf(&b, "BROWSER_MEM_LIMIT=%dm\n", opts.Sizing.BrowserMemLimitMiB)
-	fmt.Fprintf(&b, "BROWSER_SHM_SIZE=%dm\n", opts.Sizing.BrowserShmSizeMiB)
-	fmt.Fprintf(&b, "WARM_WORKERS=%d\n", opts.Sizing.WarmWorkers)
-	fmt.Fprintf(&b, "MAX_WORKERS=%d\n", opts.Sizing.MaxWorkers)
-	fmt.Fprintf(&b, "TARGET_SESSIONS_PER_WORKER=%d\n", opts.Sizing.TargetSessionsPerWorker)
-	fmt.Fprintf(&b, "SESSION_TTL_MS=%d\n", opts.SessionTTLMs)
-	fmt.Fprintf(&b, "DIRECT_ALLOW_PORTS=%s\n", opts.DirectAllowPorts)
-	fmt.Fprintf(&b, "MCP_TOOL_MODE=%s\n", opts.MCPToolMode)
+	managed := make(map[string]struct{}, 16)
+	writeKV := func(k, v string) {
+		managed[k] = struct{}{}
+		fmt.Fprintf(&b, "%s=%s\n", k, v)
+	}
+	writeKV("AGBR_STATE_DIR", opts.StateDir)
+	writeKV("AGBR_GATEWAY_UID", fmt.Sprintf("%d", opts.GatewayUID))
+	writeKV("GATEWAY_PORT", fmt.Sprintf("%d", opts.GatewayPort))
+	writeKV("AGBR_GATEWAY_IMAGE", opts.GatewayImage)
+	writeKV("AGBR_BROWSER_IMAGE", opts.BrowserImage)
+	writeKV("BROWSER_MEM_LIMIT", fmt.Sprintf("%dm", opts.Sizing.BrowserMemLimitMiB))
+	writeKV("BROWSER_SHM_SIZE", fmt.Sprintf("%dm", opts.Sizing.BrowserShmSizeMiB))
+	writeKV("WARM_WORKERS", fmt.Sprintf("%d", opts.Sizing.WarmWorkers))
+	writeKV("MAX_WORKERS", fmt.Sprintf("%d", opts.Sizing.MaxWorkers))
+	writeKV("TARGET_SESSIONS_PER_WORKER", fmt.Sprintf("%d", opts.Sizing.TargetSessionsPerWorker))
+	writeKV("SESSION_TTL_MS", fmt.Sprintf("%d", opts.SessionTTLMs))
+	writeKV("DIRECT_ALLOW_PORTS", opts.DirectAllowPorts)
+	writeKV("MCP_TOOL_MODE", opts.MCPToolMode)
 	if override := strings.TrimSpace(opts.MCPAllowModeOverride); override != "" {
-		fmt.Fprintf(&b, "MCP_ALLOW_MODE_OVERRIDE=%s\n", override)
+		writeKV("MCP_ALLOW_MODE_OVERRIDE", override)
+	} else {
+		managed["MCP_ALLOW_MODE_OVERRIDE"] = struct{}{}
 	}
 	if hosts := strings.TrimSpace(opts.GatewayAllowedHosts); hosts != "" {
-		fmt.Fprintf(&b, "GATEWAY_ALLOWED_HOSTS=%s\n", hosts)
+		writeKV("GATEWAY_ALLOWED_HOSTS", hosts)
+	} else {
+		managed["GATEWAY_ALLOWED_HOSTS"] = struct{}{}
 	}
 	if origins := strings.TrimSpace(opts.GatewayAllowedOrigins); origins != "" {
-		fmt.Fprintf(&b, "GATEWAY_ALLOWED_ORIGINS=%s\n", origins)
+		writeKV("GATEWAY_ALLOWED_ORIGINS", origins)
+	} else {
+		managed["GATEWAY_ALLOWED_ORIGINS"] = struct{}{}
+	}
+
+	if len(opts.ExtraEnv) > 0 {
+		extraKeys := make([]string, 0, len(opts.ExtraEnv))
+		for k, v := range opts.ExtraEnv {
+			cleanKey := strings.TrimSpace(k)
+			if cleanKey == "" || strings.ContainsAny(cleanKey, "=\r\n \t") {
+				continue
+			}
+			if _, isManaged := managed[cleanKey]; isManaged {
+				continue
+			}
+			if strings.TrimSpace(v) == "" || strings.ContainsAny(v, "\r\n") {
+				continue
+			}
+			extraKeys = append(extraKeys, cleanKey)
+		}
+		sort.Strings(extraKeys)
+		for _, k := range extraKeys {
+			fmt.Fprintf(&b, "%s=%s\n", k, strings.TrimSpace(opts.ExtraEnv[k]))
+		}
 	}
 	return b.String()
 }

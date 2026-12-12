@@ -1,0 +1,50 @@
+# Copyright 2026 Khai Trinh
+# SPDX-License-Identifier: Apache-2.0
+
+replicaCount: 1
+
+images:
+  gateway:
+    repository: ghcr.io/khaitrinh1207/agbr-kit-gateway
+    tag: v1
+    pullPolicy: IfNotPresent
+  browser:
+    repository: ghcr.io/khaitrinh1207/agbr-kit-browser
+    tag: v1
+    pullPolicy: IfNotPresent
+
+# Existing Kubernetes Secret containing a "keys.json" entry created via `agbr keys create`.
+existingKeysSecret: agbr-kit-keys
+
+service:
+  type: ClusterIP
+  port: 9300
+
+gateway:
+  allowedHosts: ""
+  allowedOrigins: ""
+  directAllowPorts: "80,443"
+  directAllowDomains: ""
+  directDenyDomains: ""
+  egressProxyUrl: ""
+  tunnelResumeGraceMs: "30000"
+  authMaxFailsPerMin: "30"
+  auditLog: "true"
+
+browser:
+  mcpToolMode: code
+  warmWorkers: "1"
+  maxWorkers: "6"
+  targetSessionsPerWorker: "4"
+  sessionTtlMs: "1800000"
+  shmSizeLimit: 1Gi
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+
+networkPolicy:
+  enabled: true

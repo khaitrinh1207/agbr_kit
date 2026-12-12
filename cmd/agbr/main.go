@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,10 +14,12 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/khaitrinh1207/agbr_kit/internal/auth"
 	"github.com/khaitrinh1207/agbr_kit/internal/client"
 	"github.com/khaitrinh1207/agbr_kit/internal/mcpbridge"
 	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
@@ -65,6 +69,8 @@ func runCLI(ctx context.Context, args []string, ioCfg cliIO) int {
 		return runStartCmd(ctx, rest, ioCfg)
 	case "stop":
 		return runStopCmd(ctx, rest, ioCfg)
+	case "restart":
+		return runRestartCmd(ctx, rest, ioCfg)
 	case "status":
 		return runStatusCmd(ctx, rest, ioCfg)
 	case "logs":
@@ -75,8 +81,20 @@ func runCLI(ctx context.Context, args []string, ioCfg cliIO) int {
 		return runDestroyCmd(ctx, rest, ioCfg)
 	case "keys":
 		return runKeysCmd(ctx, rest, ioCfg)
+	case "config":
+		return runConfigCmd(ctx, rest, ioCfg)
+	case "backup":
+		return runBackupCmd(ctx, rest, ioCfg)
+	case "restore":
+		return runRestoreCmd(ctx, rest, ioCfg)
+	case "support-bundle":
+		return runSupportBundleCmd(ctx, rest, ioCfg)
 	case "init":
 		return runInit(ctx, rest, ioCfg)
+	case "profile":
+		return runProfileCmd(rest, ioCfg)
+	case "sessions":
+		return runSessionsCmd(ctx, rest, ioCfg)
 	case "mcp":
 		return runMCPCmd(ctx, rest, ioCfg)
 	case "ui":
@@ -87,10 +105,14 @@ func runCLI(ctx context.Context, args []string, ioCfg cliIO) int {
 		return runDoctor(ctx, rest, ioCfg)
 	case "mcp-config":
 		return runMCPConfigCmd(rest, ioCfg)
+	case "completion":
+		return runCompletionCmd(rest, ioCfg)
 	case "version", "--version", "-v":
-		fmt.Fprintf(ioCfg.stdout, "agbr %s (protocol v%d)\n", version, protocol.ProtocolVersion)
-		return exitOK
+		return runVersionCmd(rest, ioCfg)
 	case "help", "--help", "-h":
+		if sub == "help" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && rest[0] != "help" {
+			return runCLI(ctx, []string{rest[0], "--help"}, ioCfg)
+		}
 		printUsage(ioCfg.stdout)
 		return exitOK
 	default:
@@ -104,24 +126,65 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `agbr — Remote Browser Sandbox
 
 Server commands (run on VPS or Docker host):
-  setup      Configure Docker stack, auto-size RAM/shm, mint initial connect key, start services
-  start      Start agbr-kit containers and verify /health
-  stop       Stop containers while preserving keys.json and config
-  status     Show Compose container state and /health telemetry
-  logs       Stream agbr-gateway / agbr-browser logs
-  upgrade    Pull and apply updated images with 60s health verification
-  destroy    Stop containers and remove volumes (--purge deletes state directory)
-  keys       Manage connect keys: create | list | rotate <kid> | revoke <kid>
+  setup          Configure Docker stack, auto-size RAM/shm, mint initial connect key, start services
+  start          Start agbr-kit containers and verify /health
+  stop           Stop containers while preserving keys.json and config
+  restart        Recreate containers (applying .env changes) and verify /health
+  status         Show Compose container state and /health telemetry (--json)
+  logs           Stream agbr-gateway / agbr-browser logs
+  upgrade        Pull and apply updated images with 60s health verification and auto-rollback
+  destroy        Stop containers and remove volumes (--purge deletes state directory)
+  keys           Manage connect keys: create | list | rotate <kid> | revoke <kid>
+  config         Read or update server .env settings: get | set | list
+  backup         Archive server state directory (compose, .env, seccomp, keys.json) to 0600 tar.gz
+  restore        Restore server state directory from a verified backup archive
+  support-bundle Collect redacted server diagnostics archive (zero secrets/keys/hashes)
 
 Client commands (run on developer workstation):
-  mcp        Run stdio MCP bridge (supports --env-file, inline --ssh + AGBR_KEY, or profile)
-  mcp-config Print ready-to-paste MCP client JSON/TOML (claude|cursor|antigravity|codex)
-  init       Configure a profile in ~/.agbr/profiles.json and MCP client entry
-  ui         Open local Live View & Takeover web console over an independent tunnel
-  vpn        Manage Mode B private routing rules: add | remove | list
-  doctor     Verify transport, auth, server health, and optional --test-url reachability
-  version    Print CLI and protocol version
+  mcp            Run stdio MCP bridge (supports --env-file, --ssh/--url + AGBR_KEY, or profile)
+  mcp-config     Print or --write MCP client config (claude|cursor|antigravity|codex|vscode|windsurf|zed|opencode|claude-desktop)
+  init           Configure a profile in ~/.agbr/profiles.json and MCP client entry
+  profile        Manage profiles: list | use | show | remove | rename
+  sessions       Inspect or manage live browser sessions: list | close | rename
+  ui             Open local Live View & Takeover web console over an independent tunnel
+  vpn            Manage & test Mode B routing rules: add | remove | list | test <url>
+  doctor         Verify transport, auth, server health, and optional --test-url reachability (--json)
+  completion     Generate shell completions: bash | zsh | fish | powershell
+  version        Print CLI and protocol version (--json)
 `)
+}
+
+func runVersionCmd(args []string, ioCfg cliIO) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.stderr)
+	asJSON := fs.Bool("json", false, "Emit JSON output")
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
+	}
+	if *asJSON {
+		enc, _ := json.MarshalIndent(map[string]any{
+			"version":         version,
+			"protocolVersion": protocol.ProtocolVersion,
+		}, "", "  ")
+		fmt.Fprintf(ioCfg.stdout, "%s\n", string(enc))
+		return exitOK
+	}
+	fmt.Fprintf(ioCfg.stdout, "agbr %s (protocol v%d)\n", version, protocol.ProtocolVersion)
+	return exitOK
+}
+
+func parseFlagSet(fs *flag.FlagSet, args []string, errOut io.Writer, allowExtraArgs bool) (int, bool) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK, false
+		}
+		return exitUsage, false
+	}
+	if !allowExtraArgs && fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "unexpected arguments for %s: %s\n", fs.Name(), strings.Join(fs.Args(), " "))
+		return exitUsage, false
+	}
+	return exitOK, true
 }
 
 func runSetupCmd(ctx context.Context, args []string, ioCfg cliIO) int {
@@ -137,8 +200,8 @@ func runSetupCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	ttlMin := fs.Int("ttl-min", setup.DefaultSessionTTLMinutes, "Idle session TTL in minutes")
 	label := fs.String("label", "default", "Initial connect key label")
 
-	if err := fs.Parse(args); err != nil {
-		return exitUsage
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
 	}
 	_, err := setup.RunSetup(ctx, setup.SetupOptions{
 		Auto:            *autoShort || *autoLong,
@@ -164,8 +227,8 @@ func runStartCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.stderr)
 	stateDir := fs.String("state-dir", "", "Override server state directory")
-	if err := fs.Parse(args); err != nil {
-		return exitUsage
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
 	}
 	if err := setup.Start(ctx, setup.LifecycleOptions{StateDir: *stateDir, Stdout: ioCfg.stdout, Stderr: ioCfg.stderr}); err != nil {
 		fmt.Fprintf(ioCfg.stderr, "start failed: %v\n", err)
@@ -178,8 +241,8 @@ func runStopCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.stderr)
 	stateDir := fs.String("state-dir", "", "Override server state directory")
-	if err := fs.Parse(args); err != nil {
-		return exitUsage
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
 	}
 	if err := setup.Stop(ctx, setup.LifecycleOptions{StateDir: *stateDir, Stdout: ioCfg.stdout, Stderr: ioCfg.stderr}); err != nil {
 		fmt.Fprintf(ioCfg.stderr, "stop failed: %v\n", err)
@@ -192,11 +255,14 @@ func runStatusCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.stderr)
 	stateDir := fs.String("state-dir", "", "Override server state directory")
-	if err := fs.Parse(args); err != nil {
-		return exitUsage
+	asJSON := fs.Bool("json", false, "Emit JSON output")
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
 	}
-	if err := setup.Status(ctx, setup.LifecycleOptions{StateDir: *stateDir, Stdout: ioCfg.stdout, Stderr: ioCfg.stderr}); err != nil {
-		fmt.Fprintf(ioCfg.stderr, "status failed: %v\n", err)
+	if _, err := setup.StatusWithOptions(ctx, setup.LifecycleOptions{StateDir: *stateDir, Stdout: ioCfg.stdout, Stderr: ioCfg.stderr}, *asJSON); err != nil {
+		if !*asJSON {
+			fmt.Fprintf(ioCfg.stderr, "status failed: %v\n", err)
+		}
 		return exitRuntime
 	}
 	return exitOK
@@ -210,8 +276,8 @@ func runLogsCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	followShort := fs.Bool("f", false, "Follow log output")
 	followLong := fs.Bool("follow", false, "Follow log output")
 	tail := fs.Int("tail", 100, "Number of lines to show from the end of logs")
-	if err := fs.Parse(args); err != nil {
-		return exitUsage
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
 	}
 	if err := setup.Logs(ctx, setup.LogsOptions{
 		LifecycleOptions: setup.LifecycleOptions{StateDir: *stateDir, Stdout: ioCfg.stdout, Stderr: ioCfg.stderr},
@@ -230,8 +296,8 @@ func runUpgradeCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	fs.SetOutput(ioCfg.stderr)
 	stateDir := fs.String("state-dir", "", "Override server state directory")
 	ver := fs.String("version", "", "Target image tag or sha256 digest")
-	if err := fs.Parse(args); err != nil {
-		return exitUsage
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
 	}
 	if err := setup.Upgrade(ctx, setup.UpgradeOptions{
 		LifecycleOptions: setup.LifecycleOptions{StateDir: *stateDir, Stdout: ioCfg.stdout, Stderr: ioCfg.stderr},
@@ -248,8 +314,8 @@ func runDestroyCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	fs.SetOutput(ioCfg.stderr)
 	stateDir := fs.String("state-dir", "", "Override server state directory")
 	purge := fs.Bool("purge", false, "Delete the entire state directory including keys.json")
-	if err := fs.Parse(args); err != nil {
-		return exitUsage
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
 	}
 	if err := setup.Destroy(ctx, setup.DestroyOptions{
 		LifecycleOptions: setup.LifecycleOptions{StateDir: *stateDir, Stdout: ioCfg.stdout, Stderr: ioCfg.stderr},
@@ -270,21 +336,75 @@ func runKeysCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	rest := args[1:]
 
 	switch sub {
+	case "help", "--help", "-h":
+		fmt.Fprintln(ioCfg.stdout, "usage: agbr keys <create|list|rotate|revoke> [flags]")
+		return exitOK
 	case "create":
 		fs := flag.NewFlagSet("keys create", flag.ContinueOnError)
 		fs.SetOutput(ioCfg.stderr)
 		stateDir := fs.String("state-dir", "", "Override server state directory")
 		clientID := fs.String("client-id", "", "Optional explicit clientId (defaults to client-<kid>)")
 		label := fs.String("label", "default", "Human-readable key label")
+		expires := fs.String("expires", "", "Optional key TTL duration (e.g. 30d, 720h, 24h)")
+		noDirectHTTP := fs.Bool("no-direct-http", false, "Deny Direct Streamable HTTP /mcp for this key")
+		noModeB := fs.Bool("no-mode-b", false, "Deny Mode B private VPN routing for this key")
+		noLocalPorts := fs.Bool("no-local-ports", false, "Deny workstation localhost port forwarding for this key")
+		allowedModes := fs.String("allowed-modes", "", "Optional comma-separated allowed MCP modes (code,classic)")
+		maxTunnels := fs.Int("max-tunnels", 0, "Optional maximum concurrent tunnels for this key (0 = unlimited)")
+		maxDirect := fs.Int("max-direct-sessions", 0, "Optional maximum concurrent Direct HTTP sessions (0 = unlimited)")
 		printConfig := fs.Bool("print-config", false, "Print copy-paste agbr-kit JSON snippet")
+		asJSON := fs.Bool("json", false, "Emit JSON output")
 		if err := fs.Parse(rest); err != nil {
 			return exitUsage
+		}
+		var expiresAt *time.Time
+		if strings.TrimSpace(*expires) != "" {
+			d, err := parseFlexibleDuration(*expires)
+			if err != nil {
+				fmt.Fprintf(ioCfg.stderr, "invalid --expires: %v\n", err)
+				return exitUsage
+			}
+			t := time.Now().UTC().Add(d)
+			expiresAt = &t
+		}
+		var scopes *auth.KeyScopes
+		modesList := client.ParseCSVList(*allowedModes)
+		for _, m := range modesList {
+			lm := strings.ToLower(m)
+			if lm != toolModeCode && lm != toolModeClassic {
+				fmt.Fprintf(ioCfg.stderr, "invalid --allowed-modes entry %q (expected code or classic)\n", m)
+				return exitUsage
+			}
+		}
+		if *maxTunnels < 0 || *maxDirect < 0 {
+			fmt.Fprintln(ioCfg.stderr, "--max-tunnels and --max-direct-sessions must be >= 0")
+			return exitUsage
+		}
+		if *noDirectHTTP || *noModeB || *noLocalPorts || len(modesList) > 0 || *maxTunnels > 0 || *maxDirect > 0 {
+			scopes = &auth.KeyScopes{
+				AllowedModes:      modesList,
+				MaxTunnels:        *maxTunnels,
+				MaxDirectSessions: *maxDirect,
+			}
+			falseVal := false
+			if *noDirectHTTP {
+				scopes.AllowDirectHTTP = &falseVal
+			}
+			if *noModeB {
+				scopes.AllowModeB = &falseVal
+			}
+			if *noLocalPorts {
+				scopes.AllowLocalPorts = &falseVal
+			}
 		}
 		if _, _, err := setup.KeysCreate(ctx, setup.KeysCreateOptions{
 			StateDir:    *stateDir,
 			ClientID:    *clientID,
 			Label:       *label,
+			ExpiresAt:   expiresAt,
+			Scopes:      scopes,
 			PrintConfig: *printConfig,
+			JSON:        *asJSON,
 			Stdout:      ioCfg.stdout,
 			Stderr:      ioCfg.stderr,
 		}); err != nil {
@@ -296,14 +416,15 @@ func runKeysCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 		fs := flag.NewFlagSet("keys list", flag.ContinueOnError)
 		fs.SetOutput(ioCfg.stderr)
 		stateDir := fs.String("state-dir", "", "Override server state directory")
+		asJSON := fs.Bool("json", false, "Emit JSON output")
 		if err := fs.Parse(rest); err != nil {
 			return exitUsage
 		}
-		if _, err := setup.KeysList(ctx, setup.LifecycleOptions{
+		if _, err := setup.KeysListWithOptions(ctx, setup.LifecycleOptions{
 			StateDir: *stateDir,
 			Stdout:   ioCfg.stdout,
 			Stderr:   ioCfg.stderr,
-		}); err != nil {
+		}, *asJSON); err != nil {
 			fmt.Fprintf(ioCfg.stderr, "keys list failed: %v\n", err)
 			return exitRuntime
 		}
@@ -312,17 +433,44 @@ func runKeysCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 		fs := flag.NewFlagSet("keys rotate", flag.ContinueOnError)
 		fs.SetOutput(ioCfg.stderr)
 		stateDir := fs.String("state-dir", "", "Override server state directory")
+		grace := fs.String("grace", "", "Optional grace period keeping old key active (e.g. 24h, 7d)")
+		expires := fs.String("expires", "", "Optional expiration TTL for the replacement key (e.g. 90d)")
+		asJSON := fs.Bool("json", false, "Emit JSON output")
 		if err := fs.Parse(reorderSinglePositional(rest)); err != nil {
 			return exitUsage
 		}
 		if fs.NArg() != 1 {
-			fmt.Fprintln(ioCfg.stderr, "usage: agbr keys rotate <kid> [--state-dir <dir>]")
+			fmt.Fprintln(ioCfg.stderr, "usage: agbr keys rotate <kid> [--grace <dur>] [--expires <dur>] [--state-dir <dir>] [--json]")
 			return exitUsage
 		}
-		if _, _, err := setup.KeysRotate(ctx, setup.LifecycleOptions{
-			StateDir: *stateDir,
-			Stdout:   ioCfg.stdout,
-			Stderr:   ioCfg.stderr,
+		var graceDur time.Duration
+		if strings.TrimSpace(*grace) != "" {
+			d, err := parseFlexibleDuration(*grace)
+			if err != nil {
+				fmt.Fprintf(ioCfg.stderr, "invalid --grace: %v\n", err)
+				return exitUsage
+			}
+			graceDur = d
+		}
+		var expiresAt *time.Time
+		if strings.TrimSpace(*expires) != "" {
+			d, err := parseFlexibleDuration(*expires)
+			if err != nil {
+				fmt.Fprintf(ioCfg.stderr, "invalid --expires: %v\n", err)
+				return exitUsage
+			}
+			t := time.Now().UTC().Add(d)
+			expiresAt = &t
+		}
+		if _, _, err := setup.KeysRotateWithOptions(ctx, setup.KeysRotateOptions{
+			LifecycleOptions: setup.LifecycleOptions{
+				StateDir: *stateDir,
+				Stdout:   ioCfg.stdout,
+				Stderr:   ioCfg.stderr,
+			},
+			GracePeriod: graceDur,
+			ExpiresAt:   expiresAt,
+			JSON:        *asJSON,
 		}, fs.Arg(0)); err != nil {
 			fmt.Fprintf(ioCfg.stderr, "keys rotate failed: %v\n", err)
 			return exitRuntime
@@ -369,8 +517,10 @@ func runMCPCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	timezoneFlag := fs.String("timezone", "", "Optional browser IANA timezoneId (e.g. Asia/Ho_Chi_Minh, env: AGBR_TIMEZONE)")
 	localeFlag := fs.String("locale", "", "Optional browser BCP-47 locale (e.g. vi-VN, env: AGBR_LOCALE)")
 	uiPortFlag := fs.Int("ui-port", ui.DefaultPort, "Preferred local loopback port for Live View UI (0 = ephemeral, env: AGBR_UI_PORT; falls back if busy)")
-	if err := fs.Parse(args); err != nil {
-		return exitUsage
+	maxContextsFlag := fs.Int("max-contexts", 0, "Maximum concurrent named subagent contexts (default 16, env: AGBR_MAX_CONTEXTS)")
+	noLiveView := fs.Bool("no-live-view", false, "Disable client-hosted browser_live_view console")
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
 	}
 	uiPortSet := false
 	fs.Visit(func(fl *flag.Flag) {
@@ -502,15 +652,36 @@ func runMCPCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 		},
 	})
 
+	maxContexts := *maxContextsFlag
+	if maxContexts == 0 {
+		if rawMax := strings.TrimSpace(inlineFlags.envLookup(client.EnvMaxContexts)); rawMax != "" {
+			parsedMax, parseErr := strconv.Atoi(rawMax)
+			if parseErr != nil || parsedMax < 1 || parsedMax > 128 {
+				fmt.Fprintf(ioCfg.stderr, "[agbr mcp] invalid %s %q (expected 1..128)\n", client.EnvMaxContexts, rawMax)
+				return exitUsage
+			}
+			maxContexts = parsedMax
+		}
+	} else if maxContexts < 1 || maxContexts > 128 {
+		fmt.Fprintf(ioCfg.stderr, "[agbr mcp] invalid --max-contexts %d (expected 1..128)\n", maxContexts)
+		return exitUsage
+	}
+
+	var liveStarter mcpbridge.LiveViewStarter
+	if !*noLiveView {
+		liveStarter = liveMgr.StartOrRefresh
+	}
+
 	bridge, err := mcpbridge.NewBridge(mcpbridge.BridgeOptions{
-		Client:          &http.Client{Transport: tunMgr},
-		QueryString:     queryString,
-		Sandbox:         sandbox,
-		LiveViewStarter: liveMgr.StartOrRefresh,
-		Reconnector:     tunMgr.ReconnectOnce,
-		Stdin:           ioCfg.stdin,
-		Stdout:          ioCfg.stdout,
-		Stderr:          ioCfg.stderr,
+		Client:           &http.Client{Transport: tunMgr},
+		QueryString:      queryString,
+		Sandbox:          sandbox,
+		LiveViewStarter:  liveStarter,
+		Reconnector:      tunMgr.ReconnectOnce,
+		MaxNamedContexts: maxContexts,
+		Stdin:            ioCfg.stdin,
+		Stdout:           ioCfg.stdout,
+		Stderr:           ioCfg.stderr,
 	})
 	if err != nil {
 		fmt.Fprintf(ioCfg.stderr, "[agbr mcp] bridge init error: %v\n", err)
@@ -533,8 +704,8 @@ func runUICmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	inlineFlags := registerInlineClientFlags(fs, "gateway-port")
 	port := fs.Int("port", ui.DefaultPort, "Local loopback port for Live View UI (0 = ephemeral, env: AGBR_UI_PORT)")
 	noOpen := fs.Bool("no-open", false, "Do not automatically open the OS browser")
-	if err := fs.Parse(args); err != nil {
-		return exitUsage
+	if code, ok := parseFlagSet(fs, args, ioCfg.stderr, false); !ok {
+		return code
 	}
 	portSet := false
 	fs.Visit(func(fl *flag.Flag) {

@@ -14,21 +14,30 @@ const PLATFORM_PACKAGES = {
   "linux:x64": { pkg: "@agbr-kit/linux-x64", bin: "bin/agbr" },
   "linux:arm64": { pkg: "@agbr-kit/linux-arm64", bin: "bin/agbr" },
   "win32:x64": { pkg: "@agbr-kit/win32-x64", bin: "bin/agbr.exe" },
+  "win32:arm64": { pkg: "@agbr-kit/win32-arm64", bin: "bin/agbr.exe" },
 };
 
 const PASSTHROUGH_COMMANDS = new Set([
   "setup",
   "start",
   "stop",
+  "restart",
   "status",
   "logs",
   "upgrade",
   "destroy",
   "keys",
+  "config",
+  "backup",
+  "restore",
+  "support-bundle",
   "mcp",
   "doctor",
   "ui",
   "vpn",
+  "profile",
+  "sessions",
+  "completion",
   "version",
   "--version",
   "-v",
@@ -77,13 +86,16 @@ try {
 }
 
 const rawArgs = process.argv.slice(2);
-const args = rawArgs.length > 0 && PASSTHROUGH_COMMANDS.has(rawArgs[0]) ? rawArgs : ["mcp", ...rawArgs];
+const firstArg = rawArgs[0] || "";
+const isFlagOnly = rawArgs.length === 0 || (firstArg.startsWith("-") && !PASSTHROUGH_COMMANDS.has(firstArg));
+const args = isFlagOnly ? ["mcp", ...rawArgs] : rawArgs;
 
 const child = spawn(binPath, args, { stdio: "inherit" });
 
-const SIGNAL_EXIT_CODES = { SIGINT: 2, SIGTERM: 15 };
+const SIGNAL_EXIT_CODES = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 };
+const FORWARD_SIGNALS = process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
 
-for (const sig of ["SIGINT", "SIGTERM"]) {
+for (const sig of FORWARD_SIGNALS) {
   process.on(sig, () => {
     if (!child.killed) {
       child.kill(sig);

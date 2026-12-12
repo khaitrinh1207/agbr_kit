@@ -1256,3 +1256,153 @@ func TestReconnectingTunnelBlackholeRecovery(t *testing.T) {
 		t.Fatalf("expected reconnect dial after blackhole recovery, got dialCount=%d", dialCount.Load())
 	}
 }
+
+func TestWave4CLICommandsProfileVPNTestKeysMCPConfigAndCompletion(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	profilesPath := filepath.Join(tmpDir, "profiles.json")
+
+	// 1. Seed two profiles via agbr init (--ssh and --url).
+	rawKey, _, err := auth.Add(filepath.Join(tmpDir, "keys.json"), "dev", "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code := runCLI(ctx, []string{"init", "--ssh", "vps-a", "--profile", "prod", "--key-stdin", "--skip-check", "--profiles-file", profilesPath}, cliIO{
+		stdin: strings.NewReader(rawKey + "\n"), stdout: &out, stderr: &errBuf,
+	})
+	if code != exitOK {
+		t.Fatalf("init prod failed (%d): %s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(ctx, []string{"init", "--url", "wss://browser.example.com/v1/tunnel-ws", "--profile", "wss", "--key-stdin", "--skip-check", "--profiles-file", profilesPath}, cliIO{
+		stdin: strings.NewReader(rawKey + "\n"), stdout: &out, stderr: &errBuf,
+	})
+	if code != exitOK {
+		t.Fatalf("init wss failed (%d): %s", code, errBuf.String())
+	}
+
+	// 2. profile list / use / show / rename / remove (and verify connectKey is ALWAYS masked).
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(ctx, []string{"profile", "show", "wss", "--profiles-file", profilesPath, "--json"}, cliIO{stdout: &out, stderr: &errBuf}); code != exitOK {
+		t.Fatalf("profile show failed (%d): %s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), rawKey) || !strings.Contains(out.String(), "_***") {
+		t.Fatalf("profile show must mask connectKey, got:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "wss://browser.example.com/v1/tunnel-ws") {
+		t.Fatalf("profile show missing endpointUrl:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(ctx, []string{"profile", "use", "wss", "--profiles-file", profilesPath}, cliIO{stdout: &out, stderr: &errBuf}); code != exitOK {
+		t.Fatalf("profile use failed (%d): %s", code, errBuf.String())
+	}
+	if code := runCLI(ctx, []string{"profile", "rename", "prod", "staging", "--profiles-file", profilesPath}, cliIO{stdout: &out, stderr: &errBuf}); code != exitOK {
+		t.Fatalf("profile rename failed (%d): %s", code, errBuf.String())
+	}
+	if code := runCLI(ctx, []string{"profile", "remove", "staging", "--profiles-file", profilesPath}, cliIO{stdout: &out, stderr: &errBuf}); code != exitOK {
+		t.Fatalf("profile remove failed (%d): %s", code, errBuf.String())
+	}
+
+	// 3. vpn test <url> evaluates loopback, mode_b, direct, and blocked routes.
+	pf, err := client.LoadProfiles(profilesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pf.Profiles["wss"]
+	p.VPNDomains = []string{"*.corp.internal"}
+	p.LocalPorts = []int{3000}
+	pf.Profiles["wss"] = p
+	if err := client.SaveProfiles(profilesPath, pf); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		target string
+		want   string
+	}{
+		{"http://localhost:3000/app", `"route": "loopback"`},
+		{"http://localhost:9999/app", `"route": "blocked"`},
+		{"https://jira.corp.internal/browse/1", `"route": "mode_b"`},
+		{"http://jira.corp.internal:8080/", `"route": "blocked"`},
+		{"https://example.com/", `"route": "direct"`},
+		{"http://169.254.169.254/latest", `"route": "blocked"`},
+	}
+	for _, tc := range cases {
+		out.Reset()
+		errBuf.Reset()
+		code := runCLI(ctx, []string{"vpn", "test", tc.target, "--profiles-file", profilesPath, "--profile", "wss", "--json"}, cliIO{stdout: &out, stderr: &errBuf})
+		if code != exitOK || !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("vpn test %s: code=%d want=%s got=%s err=%s", tc.target, code, tc.want, out.String(), errBuf.String())
+		}
+	}
+
+	// 4. keys create (--expires, scopes, --json), keys rotate (--grace, --json), keys list (--json).
+	stateDir := filepath.Join(tmpDir, "srv")
+	if err := os.MkdirAll(filepath.Join(stateDir, "keys"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(ctx, []string{"keys", "create", "--state-dir", stateDir, "--label", "ci", "--expires", "30d", "--no-direct-http", "--max-tunnels", "2", "--json"}, cliIO{stdout: &out, stderr: &errBuf})
+	if code != exitOK {
+		t.Fatalf("keys create failed (%d): %s", code, errBuf.String())
+	}
+	var created struct {
+		Kid string `json:"kid"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &created); err != nil || created.Kid == "" {
+		t.Fatalf("decode keys create JSON: err=%v raw=%s", err, out.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(ctx, []string{"keys", "rotate", created.Kid, "--state-dir", stateDir, "--grace", "24h", "--json"}, cliIO{stdout: &out, stderr: &errBuf})
+	if code != exitOK || !strings.Contains(out.String(), `"gracePeriod": "24h0m0s"`) {
+		t.Fatalf("keys rotate --grace failed (%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(ctx, []string{"keys", "list", "--state-dir", stateDir, "--json"}, cliIO{stdout: &out, stderr: &errBuf})
+	if code != exitOK || !strings.Contains(out.String(), `"graceUntil"`) || strings.Contains(out.String(), "sha256") {
+		t.Fatalf("keys list --json unexpected (%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// 5. mcp-config new clients (vscode, windsurf, zed, opencode, claude-desktop) + --write merge + --key-file + --url.
+	for _, clientName := range []string{"vscode", "windsurf", "zed", "opencode", "claude-desktop"} {
+		out.Reset()
+		errBuf.Reset()
+		cfgFile := filepath.Join(tmpDir, clientName+".json")
+		if err := os.WriteFile(cfgFile, []byte(`{"existingKey":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code := runCLI(ctx, []string{"mcp-config", "--client", clientName, "--url", "wss://browser.example.com/v1/tunnel-ws", "--key-file", "~/.agbr/key", "--write", "--config-path", cfgFile}, cliIO{stdout: &out, stderr: &errBuf})
+		if code != exitOK {
+			t.Fatalf("mcp-config --client %s --write failed (%d): %s", clientName, code, errBuf.String())
+		}
+		written, err := os.ReadFile(cfgFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(written), `"existingKey": true`) || !strings.Contains(string(written), `"agbr-kit"`) || !strings.Contains(string(written), "--key-file") {
+			t.Fatalf("mcp-config --write for %s malformed:\n%s", clientName, string(written))
+		}
+	}
+
+	// 6. completion scripts and version --json.
+	for _, sh := range []string{"bash", "zsh", "fish", "powershell"} {
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(ctx, []string{"completion", sh}, cliIO{stdout: &out, stderr: &errBuf}); code != exitOK || out.Len() == 0 {
+			t.Fatalf("completion %s failed: code=%d err=%s", sh, code, errBuf.String())
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(ctx, []string{"version", "--json"}, cliIO{stdout: &out, stderr: &errBuf}); code != exitOK || !strings.Contains(out.String(), `"protocolVersion"`) {
+		t.Fatalf("version --json failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+}

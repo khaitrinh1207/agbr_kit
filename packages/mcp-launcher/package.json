@@ -51,6 +51,7 @@
     "@agbr-kit/darwin-x64": "1.0.2",
     "@agbr-kit/linux-x64": "1.0.2",
     "@agbr-kit/linux-arm64": "1.0.2",
-    "@agbr-kit/win32-x64": "1.0.2"
+    "@agbr-kit/win32-x64": "1.0.2",
+    "@agbr-kit/win32-arm64": "1.0.2"
   }
 }

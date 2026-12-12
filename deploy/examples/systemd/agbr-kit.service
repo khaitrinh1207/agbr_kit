@@ -1,0 +1,28 @@
+# Copyright 2026 Khai Trinh
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example systemd unit for running agbr-kit as a non-root user service or system service.
+# Copy to /etc/systemd/system/agbr-kit.service (adjust User/Group and WorkingDirectory)
+# and run: sudo systemctl daemon-reload && sudo systemctl enable --now agbr-kit
+
+[Unit]
+Description=agbr-kit Remote Browser Sandbox
+Documentation=https://github.com/khaitrinh1207/agbr_kit
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=ubuntu
+Group=docker
+WorkingDirectory=/home/ubuntu/.agbr/server
+ExecStart=/usr/bin/docker compose up -d --remove-orphans
+ExecReload=/usr/bin/docker compose up -d --force-recreate
+ExecStop=/usr/bin/docker compose down
+TimeoutStartSec=120
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

@@ -20,12 +20,16 @@ import (
 )
 
 type initProfileInput struct {
-	ProfilesPath string
-	Name         string
-	Transport    string
-	SSHTarget    string
-	Port         int
-	ConnectKey   string
+	ProfilesPath  string
+	Name          string
+	Transport     string
+	SSHTarget     string
+	EndpointURL   string
+	TLSCAFile     string
+	TLSClientCert string
+	TLSClientKey  string
+	Port          int
+	ConnectKey    string
 }
 
 func runInit(ctx context.Context, args []string, ioCfg cliIO) int {
@@ -36,9 +40,13 @@ func runInit(ctx context.Context, args []string, ioCfg cliIO) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.stderr)
 	sshArg := fs.String("ssh", "", "SSH target alias/host (from ~/.ssh/config or user@host), or 'local' for local Docker")
+	urlArg := fs.String("url", "", "HTTPS/WSS gateway endpoint URL (e.g. wss://browser.example.com/v1/tunnel-ws)")
+	tlsCA := fs.String("tls-ca", "", "Custom PEM CA bundle path for --url TLS verification")
+	tlsCert := fs.String("tls-client-cert", "", "Client certificate PEM path for mTLS --url connections")
+	tlsKey := fs.String("tls-client-key", "", "Client private key PEM path for mTLS --url connections")
 	profileName := fs.String("profile", "", "Profile name to save in ~/.agbr/profiles.json")
 	port := fs.Int("port", client.DefaultRemotePort, "Gateway loopback port on target host")
-	aiClient := fs.String("client", "claude", "Target MCP client snippet: claude | cursor | antigravity | codex")
+	aiClient := fs.String("client", "claude", "Target MCP client snippet: claude | cursor | antigravity | codex | vscode | windsurf | zed | opencode | claude-desktop")
 	writeCfg := fs.Bool("write", false, "Write MCP server entry into the selected client's config file")
 	configPath := fs.String("config-path", "", "Override MCP config file path when --write is set")
 	keyStdin := fs.Bool("key-stdin", false, "Read connect key from stdin (first line)")
@@ -51,14 +59,18 @@ func runInit(ctx context.Context, args []string, ioCfg cliIO) int {
 	}
 
 	target := strings.TrimSpace(*sshArg)
-	if target == "" {
-		fmt.Fprintln(ioCfg.stderr, "usage: agbr init --ssh <alias|user@host|local> [--profile <name>] [--port 9300] [--client claude|cursor|antigravity|codex] [--write] [--key-stdin|--key-file <path>]")
+	endpointURL := strings.TrimSpace(*urlArg)
+	if target == "" && endpointURL == "" {
+		fmt.Fprintln(ioCfg.stderr, "usage: agbr init (--ssh <alias|user@host|local> | --url <https://...|wss://...>) [--profile <name>] [--port 9300] [--client claude|cursor|antigravity|codex|vscode|windsurf|zed|opencode|claude-desktop] [--write] [--key-stdin|--key-file <path>]")
 		return exitUsage
 	}
 
 	transport := client.TransportSSH
 	sshTarget := target
-	if strings.EqualFold(target, client.TransportLocal) {
+	if endpointURL != "" {
+		transport = client.TransportHTTPS
+		sshTarget = ""
+	} else if strings.EqualFold(target, client.TransportLocal) {
 		transport = client.TransportLocal
 		sshTarget = ""
 	}
@@ -69,6 +81,12 @@ func runInit(ctx context.Context, args []string, ioCfg cliIO) int {
 		} else {
 			name = "prod"
 		}
+	}
+
+	clientKind := strings.ToLower(strings.TrimSpace(*aiClient))
+	if _, _, err := renderMCPClientConfig(clientKind, name); err != nil {
+		fmt.Fprintf(ioCfg.stderr, "error: %v\n", err)
+		return exitUsage
 	}
 
 	rawKey, err := resolveInitKey(*keyStdin, *keyFile, ioCfg)
@@ -82,12 +100,16 @@ func runInit(ctx context.Context, args []string, ioCfg cliIO) int {
 	}
 
 	savedPath, err := upsertProfile(initProfileInput{
-		ProfilesPath: *profilesPath,
-		Name:         name,
-		Transport:    transport,
-		SSHTarget:    sshTarget,
-		Port:         *port,
-		ConnectKey:   rawKey,
+		ProfilesPath:  *profilesPath,
+		Name:          name,
+		Transport:     transport,
+		SSHTarget:     sshTarget,
+		EndpointURL:   endpointURL,
+		TLSCAFile:     client.ExpandHomePath(strings.TrimSpace(*tlsCA)),
+		TLSClientCert: client.ExpandHomePath(strings.TrimSpace(*tlsCert)),
+		TLSClientKey:  client.ExpandHomePath(strings.TrimSpace(*tlsKey)),
+		Port:          *port,
+		ConnectKey:    rawKey,
 	})
 	if err != nil {
 		fmt.Fprintf(ioCfg.stderr, "error saving profile: %v\n", err)
@@ -103,7 +125,7 @@ func runInit(ctx context.Context, args []string, ioCfg cliIO) int {
 	}
 
 	return applyMCPClientConfig(mcpConfigTarget{
-		ClientKind:  strings.ToLower(strings.TrimSpace(*aiClient)),
+		ClientKind:  clientKind,
 		ProfileName: name,
 		Write:       *writeCfg,
 		ConfigPath:  strings.TrimSpace(*configPath),
@@ -149,6 +171,10 @@ func upsertProfile(in initProfileInput) (string, error) {
 	pf.Profiles[in.Name] = client.Profile{
 		Transport:             in.Transport,
 		SSHTarget:             in.SSHTarget,
+		EndpointURL:           in.EndpointURL,
+		TLSCAFile:             in.TLSCAFile,
+		TLSClientCert:         in.TLSClientCert,
+		TLSClientKey:          in.TLSClientKey,
 		RemotePort:            in.Port,
 		ConnectKey:            in.ConnectKey,
 		VPNDomains:            vpnDomains,
@@ -251,43 +277,90 @@ func resolveInitKey(fromStdin bool, keyFile string, ioCfg cliIO) (string, error)
 	return readSecretPrompt(ioCfg.stdin, ioCfg.stderr, "Enter agbr-kit connect key (agbr_v1_...): ")
 }
 
+func resolveAgbrCommand() string {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return "agbr"
+	}
+	base := filepath.Base(exe)
+	// Keep plain "agbr" during `go test` binaries or standard system PATH dirs;
+	// use the absolute path when installed in user-local dirs (e.g. ~/.local/bin) that GUI apps omit from PATH.
+	if base != "agbr" && base != "agbr.exe" {
+		return "agbr"
+	}
+	dir := filepath.Clean(filepath.Dir(exe))
+	switch dir {
+	case "/usr/local/bin", "/usr/bin", "/opt/homebrew/bin":
+		return "agbr"
+	default:
+		return exe
+	}
+}
+
 func formatCodexTOMLBlock(profileName string) string {
-	return fmt.Sprintf("[mcp_servers.agbr-kit]\ncommand = \"agbr\"\nargs = [\"mcp\", \"--profile\", %q]\n", profileName)
+	return fmt.Sprintf("[mcp_servers.agbr-kit]\ncommand = %q\nargs = [\"mcp\", \"--profile\", %q]\n", resolveAgbrCommand(), profileName)
+}
+
+func upsertCodexTOMLBlock(existing, block string) string {
+	const header = "[mcp_servers.agbr-kit]"
+	idx := strings.Index(existing, header)
+	if idx < 0 {
+		trimmed := strings.TrimRight(existing, "\r\n")
+		if trimmed == "" {
+			return block
+		}
+		return trimmed + "\n\n" + block
+	}
+	afterHeader := existing[idx+len(header):]
+	endOffset := len(existing)
+	lines := strings.SplitAfter(afterHeader, "\n")
+	pos := idx + len(header)
+	for i, line := range lines {
+		if i > 0 {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+				endOffset = pos
+				break
+			}
+		}
+		pos += len(line)
+	}
+	prefix := strings.TrimRight(existing[:idx], "\r\n")
+	suffix := strings.TrimLeft(existing[endOffset:], "\r\n")
+	var out strings.Builder
+	if prefix != "" {
+		out.WriteString(prefix)
+		out.WriteString("\n\n")
+	}
+	out.WriteString(block)
+	if suffix != "" {
+		out.WriteString("\n")
+		out.WriteString(suffix)
+	}
+	return out.String()
 }
 
 func renderMCPClientConfig(clientKind, profileName string) (string, string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", "", fmt.Errorf("resolve home directory: %w", err)
+	if !isSupportedMCPClient(clientKind) {
+		return "", "", fmt.Errorf("unsupported --client %q (expected claude, cursor, antigravity, codex, vscode, windsurf, zed, opencode, or claude-desktop)", clientKind)
 	}
 	args := []string{"mcp", "--profile", profileName}
-
-	switch clientKind {
-	case "claude", "cursor", "antigravity":
-		entry := map[string]any{
-			"mcpServers": map[string]any{
-				"agbr-kit": map[string]any{
-					"command": "agbr",
-					"args":    args,
-				},
-			},
-		}
-		raw, err := json.MarshalIndent(entry, "", "  ")
-		if err != nil {
-			return "", "", fmt.Errorf("marshal MCP config snippet: %w", err)
-		}
-		defaultPath := filepath.Join(home, ".claude.json")
-		if clientKind == "cursor" {
-			defaultPath = filepath.Join(home, ".cursor", "mcp.json")
-		} else if clientKind == "antigravity" {
-			defaultPath = filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
-		}
-		return string(raw), defaultPath, nil
-	case "codex":
-		return formatCodexTOMLBlock(profileName), filepath.Join(home, ".codex", "config.toml"), nil
-	default:
-		return "", "", fmt.Errorf("unsupported --client %q (expected claude, cursor, antigravity, or codex)", clientKind)
+	cmdBin := resolveAgbrCommand()
+	defaultPath := client.ExpandHomePath(defaultClientConfigHint(clientKind))
+	if clientKind == "codex" {
+		return formatCodexTOMLBlock(profileName), defaultPath, nil
 	}
+	topKey, serverCfg := buildClientStdioEntry(clientKind, cmdBin, args, nil)
+	entry := map[string]any{
+		topKey: map[string]any{
+			"agbr-kit": serverCfg,
+		},
+	}
+	raw, err := json.MarshalIndent(entry, "", "  ")
+	if err != nil {
+		return "", "", fmt.Errorf("marshal MCP config snippet: %w", err)
+	}
+	return string(raw), defaultPath, nil
 }
 
 func writeMCPClientConfig(clientKind, path, profileName string) error {
@@ -297,11 +370,8 @@ func writeMCPClientConfig(clientKind, path, profileName string) error {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		content := string(existing)
-		if strings.Contains(content, "[mcp_servers.agbr-kit]") {
-			return fmt.Errorf("%s already contains [mcp_servers.agbr-kit]; edit it manually to update", path)
-		}
-		return fileutil.WriteAtomic(path, []byte(content+"\n"+formatCodexTOMLBlock(profileName)), writeOpts)
+		updated := upsertCodexTOMLBlock(string(existing), formatCodexTOMLBlock(profileName))
+		return fileutil.WriteAtomic(path, []byte(updated), writeOpts)
 	}
 
 	root := make(map[string]any)
@@ -310,15 +380,13 @@ func writeMCPClientConfig(clientKind, path, profileName string) error {
 			return fmt.Errorf("parse existing %s: %w", path, err)
 		}
 	}
-	servers, ok := root["mcpServers"].(map[string]any)
+	topKey, serverCfg := buildClientStdioEntry(clientKind, resolveAgbrCommand(), []string{"mcp", "--profile", profileName}, nil)
+	servers, ok := root[topKey].(map[string]any)
 	if !ok {
 		servers = make(map[string]any)
 	}
-	servers["agbr-kit"] = map[string]any{
-		"command": "agbr",
-		"args":    []string{"mcp", "--profile", profileName},
-	}
-	root["mcpServers"] = servers
+	servers["agbr-kit"] = serverCfg
+	root[topKey] = servers
 
 	data, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {

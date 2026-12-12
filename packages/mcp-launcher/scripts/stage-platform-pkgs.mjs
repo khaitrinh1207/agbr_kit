@@ -76,6 +76,15 @@ const TARGETS = [
     cpu: "x64",
     unixExec: false,
   },
+  {
+    pkgName: "@agbr-kit/win32-arm64",
+    dirName: "win32-arm64",
+    srcFile: "agbr-kit-windows-arm64.exe",
+    binName: "agbr.exe",
+    os: "win32",
+    cpu: "arm64",
+    unixExec: false,
+  },
 ];
 
 function parseArgs(argv) {

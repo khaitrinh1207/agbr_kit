@@ -4,9 +4,12 @@
 package setup
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,7 +217,7 @@ func TestRunSetupPreservesCustomEnvOnRerun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	custom := string(origEnv) + "GATEWAY_ALLOWED_HOSTS=browser.example.com\nMCP_ALLOW_MODE_OVERRIDE=false\n"
+	custom := string(origEnv) + "GATEWAY_ALLOWED_HOSTS=browser.example.com\nMCP_ALLOW_MODE_OVERRIDE=false\nCHROMIUM_NO_SANDBOX=true\nDEFAULT_TIMEZONE=Asia/Ho_Chi_Minh\n"
 	custom = strings.Replace(custom, "MCP_TOOL_MODE=code", "MCP_TOOL_MODE=classic", 1)
 	if err := os.WriteFile(envPath, []byte(custom), 0o600); err != nil {
 		t.Fatal(err)
@@ -242,9 +245,118 @@ func TestRunSetupPreservesCustomEnvOnRerun(t *testing.T) {
 		"MCP_TOOL_MODE=classic",
 		"MCP_ALLOW_MODE_OVERRIDE=false",
 		"GATEWAY_ALLOWED_HOSTS=browser.example.com",
+		"CHROMIUM_NO_SANDBOX=true",
+		"DEFAULT_TIMEZONE=Asia/Ho_Chi_Minh",
 	} {
 		if !strings.Contains(afterEnv, want) {
 			t.Fatalf("expected re-run setup to preserve %q, got:\n%s", want, afterEnv)
 		}
+	}
+}
+
+func TestConfigBackupRestoreAndSupportBundle(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	var out, errBuf bytes.Buffer
+	if _, err := RunSetup(ctx, SetupOptions{
+		StateDir:         stateDir,
+		Auto:             true,
+		SkipDockerCheck:  true,
+		SkipComposeUp:    true,
+		HostRAMOverride:  8192,
+		FreeDiskOverride: 32768,
+		Stdout:           &out,
+		Stderr:           &errBuf,
+	}); err != nil {
+		t.Fatalf("RunSetup: %v", err)
+	}
+
+	lc := LifecycleOptions{StateDir: stateDir, Stdout: &out, Stderr: &errBuf}
+	if err := ConfigSet(ctx, lc, "EGRESS_PROXY_URL", "http://corpuser:supersecret@proxy.corp:8080"); err != nil {
+		t.Fatalf("ConfigSet EGRESS_PROXY_URL: %v", err)
+	}
+	if err := ConfigSet(ctx, lc, "DIRECT_ALLOW_CIDRS", "10.0.0.0/8"); err == nil {
+		t.Fatal("expected ConfigSet to refuse test-only DIRECT_ALLOW_CIDRS")
+	}
+	gotVal, found, err := ConfigGet(ctx, lc, "EGRESS_PROXY_URL")
+	if err != nil || !found || gotVal != "http://corpuser:supersecret@proxy.corp:8080" {
+		t.Fatalf("ConfigGet mismatch: val=%q found=%v err=%v", gotVal, found, err)
+	}
+
+	// Backup and Restore into a fresh target directory.
+	backupFile := filepath.Join(t.TempDir(), "state.tar.gz")
+	if _, err := Backup(ctx, BackupOptions{LifecycleOptions: lc, OutputPath: backupFile}); err != nil {
+		t.Fatalf("Backup: %v", err)
+	}
+	restoreDir := filepath.Join(t.TempDir(), "restored")
+	if _, err := Restore(ctx, RestoreOptions{
+		LifecycleOptions: LifecycleOptions{StateDir: restoreDir, Stdout: &out, Stderr: &errBuf},
+		ArchivePath:      backupFile,
+	}); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if _, err := os.Stat(KeysPath(restoreDir)); err != nil {
+		t.Fatalf("restored keys.json missing: %v", err)
+	}
+	restoredVal, found, err := ConfigGet(ctx, LifecycleOptions{StateDir: restoreDir}, "EGRESS_PROXY_URL")
+	if err != nil || !found || restoredVal != gotVal {
+		t.Fatalf("restored .env mismatch: val=%q found=%v err=%v", restoredVal, found, err)
+	}
+
+	// Path traversal in malicious tar archive MUST be rejected.
+	badArchive := filepath.Join(t.TempDir(), "evil.tar.gz")
+	var badBuf bytes.Buffer
+	gzw := gzip.NewWriter(&badBuf)
+	tw := tar.NewWriter(gzw)
+	_ = tw.WriteHeader(&tar.Header{Name: "../escape.txt", Mode: 0o600, Size: 3, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("bad"))
+	_ = tw.Close()
+	_ = gzw.Close()
+	if err := os.WriteFile(badArchive, badBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(ctx, RestoreOptions{
+		LifecycleOptions: LifecycleOptions{StateDir: t.TempDir()},
+		ArchivePath:      badArchive,
+	}); err == nil {
+		t.Fatal("expected Restore to reject path-traversal archive entry")
+	}
+
+	// Support bundle MUST redact secrets/proxy passwords and omit sha256 hashes from keys.meta.json.
+	bundleFile := filepath.Join(t.TempDir(), "support.tar.gz")
+	if _, err := SupportBundle(ctx, SupportBundleOptions{LifecycleOptions: lc, OutputPath: bundleFile, LogTail: 10}); err != nil {
+		t.Fatalf("SupportBundle: %v", err)
+	}
+	bf, err := os.Open(bundleFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bf.Close()
+	gzr, err := gzip.NewReader(bf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gzr.Close()
+	tr := tar.NewReader(gzr)
+	bundleFiles := map[string]string{}
+	for {
+		h, nextErr := tr.Next()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			t.Fatal(nextErr)
+		}
+		b, _ := io.ReadAll(tr)
+		bundleFiles[h.Name] = string(b)
+	}
+	if strings.Contains(bundleFiles["env.redacted.txt"], "supersecret") {
+		t.Fatalf("support bundle leaked proxy password:\n%s", bundleFiles["env.redacted.txt"])
+	}
+	if !strings.Contains(bundleFiles["env.redacted.txt"], "REDACTED") {
+		t.Fatalf("expected REDACTED marker in env.redacted.txt:\n%s", bundleFiles["env.redacted.txt"])
+	}
+	if strings.Contains(bundleFiles["keys.meta.json"], "sha256") {
+		t.Fatalf("support bundle keys.meta.json must not include sha256 hashes:\n%s", bundleFiles["keys.meta.json"])
 	}
 }

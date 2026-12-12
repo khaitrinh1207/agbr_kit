@@ -6,6 +6,7 @@ package setup
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/khaitrinh1207/agbr_kit/internal/auth"
+	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
 	"github.com/khaitrinh1207/agbr_kit/scripts"
 )
 
@@ -175,6 +177,7 @@ func RunSetup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 		MCPAllowModeOverride:  existingEnv["MCP_ALLOW_MODE_OVERRIDE"],
 		GatewayAllowedHosts:   existingEnv["GATEWAY_ALLOWED_HOSTS"],
 		GatewayAllowedOrigins: existingEnv["GATEWAY_ALLOWED_ORIGINS"],
+		ExtraEnv:              existingEnv,
 	}); err != nil {
 		return nil, err
 	}
@@ -423,6 +426,15 @@ func ensureDockerReady(ctx context.Context, opts dockerReadyOptions) error {
 	return nil
 }
 
+func newLoopbackHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+	}
+}
+
 func checkPortAvailableOrSelf(port int) error {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", addr)
@@ -430,13 +442,17 @@ func checkPortAvailableOrSelf(port int) error {
 		_ = ln.Close()
 		return nil
 	}
-	// Idempotent re-run: allow if our own agbr-gateway is already responding on this port.
-	client := &http.Client{Timeout: 2 * time.Second}
+	// Idempotent re-run: allow only if our own agbr-gateway is responding on /health.
+	client := newLoopbackHTTPClient(2 * time.Second)
 	resp, httpErr := client.Get(fmt.Sprintf("http://%s/health", addr))
 	if httpErr == nil {
-		_ = resp.Body.Close()
+		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusServiceUnavailable {
-			return nil
+			var health protocol.HealthResponse
+			if decErr := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&health); decErr == nil &&
+				health.ProtocolVersion > 0 && strings.TrimSpace(health.ServerVersion) != "" {
+				return nil
+			}
 		}
 	}
 	return fmt.Errorf("port %s is already in use by another process: %w", addr, err)
@@ -510,7 +526,7 @@ func activeKeyRecords(records []auth.KeyRecord) []auth.KeyRecord {
 // WaitForHealth polls http://127.0.0.1:<port>/health until HTTP 200 or timeout.
 func WaitForHealth(ctx context.Context, port int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := newLoopbackHTTPClient(3 * time.Second)
 	targetURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
 
 	for {
