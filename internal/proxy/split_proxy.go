@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -55,9 +56,21 @@ type SplitProxyConfig struct {
 	DirectDialer          *PinnedDialer
 	DirectAllowCIDRs      []netip.Prefix
 	DirectAllowPorts      []int
+	DirectAllowDomains    []string
+	DirectDenyDomains     []string
+	EgressProxy           *EgressProxy
 	ModeBHandshakeTimeout time.Duration
 	LoopbackCA            *LoopbackCA
 	LoopbackPeekTimeout   time.Duration
+}
+
+// ProxyMetricsSnapshot summarizes SplitProxy request and block counters for /metrics.
+type ProxyMetricsSnapshot struct {
+	DirectRequests   uint64
+	ModeBRequests    uint64
+	LoopbackRequests uint64
+	SSRFBlocked      uint64
+	AuthFailures     uint64
 }
 
 // SplitProxy authenticates every request per tunnelId via Proxy-Authorization
@@ -71,6 +84,12 @@ type SplitProxy struct {
 
 	mu      sync.RWMutex
 	tunnels map[string]*TunnelPolicy
+
+	directRequests   atomic.Uint64
+	modeBRequests    atomic.Uint64
+	loopbackRequests atomic.Uint64
+	ssrfBlocked      atomic.Uint64
+	authFailures     atomic.Uint64
 }
 
 var hopByHopHeaders = []string{
@@ -92,6 +111,9 @@ func NewSplitProxy(cfg SplitProxyConfig) *SplitProxy {
 		direct = NewPinnedDialer(PinnedDialerConfig{
 			Policy:       NewDirectSSRFPolicy(cfg.DirectAllowCIDRs),
 			AllowPorts:   defaultAllowPorts(cfg.DirectAllowPorts),
+			AllowDomains: cfg.DirectAllowDomains,
+			DenyDomains:  cfg.DirectDenyDomains,
+			EgressProxy:  cfg.EgressProxy,
 			PortDenyCode: protocol.CodeDirectPortDenied,
 		})
 	}
@@ -154,6 +176,26 @@ func (sp *SplitProxy) RegisterDirectTunnel(tunnelID, tunnelSecret string) error 
 	return nil
 }
 
+// SnapshotRules returns a copy of the active tunnel's current routing rules for rollback.
+func (sp *SplitProxy) SnapshotRules(tunnelID string) (TunnelRulesUpdate, bool) {
+	sp.mu.RLock()
+	defer sp.mu.RUnlock()
+	cur, ok := sp.tunnels[tunnelID]
+	if !ok {
+		return TunnelRulesUpdate{}, false
+	}
+	var ports []int
+	for p := range cur.LocalPorts {
+		ports = append(ports, p)
+	}
+	return TunnelRulesUpdate{
+		Domains:     append([]string(nil), cur.VPNDomains...),
+		CIDRs:       append([]netip.Prefix(nil), cur.VPNCIDRs...),
+		LocalPorts:  ports,
+		LoopbackTLS: cur.LoopbackTLS,
+	}, true
+}
+
 // UpdateRules atomically replaces Mode B vpnDomains, vpnCidrs, and localPorts for an active tunnel.
 func (sp *SplitProxy) UpdateRules(tunnelID string, rules TunnelRulesUpdate) error {
 	normalizedDomains, err := normalizeDomains(rules.Domains)
@@ -183,6 +225,34 @@ func (sp *SplitProxy) HasLocalPorts(tunnelID string) bool {
 	return p != nil && len(p.LocalPorts) > 0
 }
 
+// RebindTunnelOpener atomically replaces the StreamOpener of an existing tunnel during Tunnel Resume.
+func (sp *SplitProxy) RebindTunnelOpener(tunnelID string, opener StreamOpener) bool {
+	if strings.TrimSpace(tunnelID) == "" || opener == nil {
+		return false
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	cur, ok := sp.tunnels[tunnelID]
+	if !ok {
+		return false
+	}
+	updated := *cur
+	updated.Opener = opener
+	sp.tunnels[tunnelID] = &updated
+	return true
+}
+
+// MetricsSnapshot returns a point-in-time copy of SplitProxy counters.
+func (sp *SplitProxy) MetricsSnapshot() ProxyMetricsSnapshot {
+	return ProxyMetricsSnapshot{
+		DirectRequests:   sp.directRequests.Load(),
+		ModeBRequests:    sp.modeBRequests.Load(),
+		LoopbackRequests: sp.loopbackRequests.Load(),
+		SSRFBlocked:      sp.ssrfBlocked.Load(),
+		AuthFailures:     sp.authFailures.Load(),
+	}
+}
+
 // UnregisterTunnel removes a closed or revoked tunnel from the proxy table.
 func (sp *SplitProxy) UnregisterTunnel(tunnelID string) {
 	sp.mu.Lock()
@@ -194,6 +264,7 @@ func (sp *SplitProxy) UnregisterTunnel(tunnelID string) {
 func (sp *SplitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	policy, ok := sp.authenticateProxy(r)
 	if !ok {
+		sp.authFailures.Add(1)
 		w.Header().Set("Proxy-Authenticate", `Basic realm="agbr-kit"`)
 		protocol.WriteHTTPError(w, http.StatusProxyAuthRequired, protocol.NewError(protocol.ErrorParams{
 			Layer:       protocol.LayerAuth,
@@ -489,16 +560,28 @@ func loopbackPortBlockedError(host string, port int) *protocol.StructuredError {
 func (sp *SplitProxy) dialTarget(ctx context.Context, target proxyTarget) (net.Conn, error) {
 	if IsLoopbackHost(target.host) {
 		if target.policy.Opener != nil && containsPort(target.policy.LocalPorts, target.port) {
+			sp.loopbackRequests.Add(1)
 			conn, _, err := sp.dialModeB(ctx, target, modeBDialOptions{})
 			return conn, err
 		}
+		sp.ssrfBlocked.Add(1)
 		return nil, loopbackPortBlockedError(target.host, target.port)
 	}
 	if matchesModeBPolicy(target.host, target.policy) {
+		sp.modeBRequests.Add(1)
 		conn, _, err := sp.dialModeB(ctx, target, modeBDialOptions{})
 		return conn, err
 	}
-	return sp.directDialer.DialContext(ctx, "tcp", net.JoinHostPort(target.host, strconv.Itoa(target.port)))
+	sp.directRequests.Add(1)
+	conn, err := sp.directDialer.DialContext(ctx, "tcp", net.JoinHostPort(target.host, strconv.Itoa(target.port)))
+	if err != nil {
+		var se *protocol.StructuredError
+		if errors.As(err, &se) && (se.Code == protocol.CodeSSRFIPBlocked || se.Code == protocol.CodeDirectPortDenied) {
+			sp.ssrfBlocked.Add(1)
+		}
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (sp *SplitProxy) dialModeB(ctx context.Context, target proxyTarget, opts modeBDialOptions) (net.Conn, protocol.ModeBDialAck, error) {

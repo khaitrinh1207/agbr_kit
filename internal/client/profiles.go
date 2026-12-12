@@ -27,7 +27,11 @@ const (
 	ProjectConfigFilename    = ".agbr.json"
 	EnvProfilesFile          = "AGBR_PROFILES_FILE"
 	EnvSSH                   = "AGBR_SSH"
+	EnvURL                   = "AGBR_URL"
 	EnvPort                  = "AGBR_PORT"
+	EnvTLSCA                 = "AGBR_TLS_CA"
+	EnvTLSClientCert         = "AGBR_TLS_CLIENT_CERT"
+	EnvTLSClientKey          = "AGBR_TLS_CLIENT_KEY"
 	EnvKey                   = "AGBR_KEY"
 	EnvKeyFile               = "AGBR_KEY_FILE"
 	EnvMode                  = "AGBR_MODE"
@@ -43,11 +47,13 @@ const (
 	EnvLocalTLSInsecurePorts = "AGBR_LOCAL_TLS_INSECURE_PORTS"
 	EnvUploadDir             = "AGBR_UPLOAD_DIR"
 	EnvDownloadDir           = "AGBR_DOWNLOAD_DIR"
+	EnvMaxContexts           = "AGBR_MAX_CONTEXTS"
 	EnvSSHBin                = "AGBR_SSH_BIN"
 	DefaultWatchInterval     = 2 * time.Second
 
 	TransportSSH   = "ssh"
 	TransportLocal = "local"
+	TransportHTTPS = "https"
 )
 
 // VPNRuleSet bundles merged Mode B domains, CIDRs, port allowlists, and FE dev localPorts.
@@ -73,10 +79,14 @@ type ProfilesFile struct {
 	Profiles       map[string]Profile `json:"profiles"`
 }
 
-// Profile holds connection settings for a remote VPS (ssh) or local Docker host (local).
+// Profile holds connection settings for a remote VPS (ssh), TLS/WebSocket endpoint (https), or local Docker host (local).
 type Profile struct {
-	Transport             string   `json:"transport"` // "ssh" or "local"
+	Transport             string   `json:"transport"` // "ssh", "local", or "https"
 	SSHTarget             string   `json:"sshTarget"`
+	EndpointURL           string   `json:"endpointUrl,omitempty"` // https://... or wss://... when transport == "https"
+	TLSCAFile             string   `json:"tlsCaFile,omitempty"`
+	TLSClientCert         string   `json:"tlsClientCert,omitempty"`
+	TLSClientKey          string   `json:"tlsClientKey,omitempty"`
 	RemotePort            int      `json:"remotePort"`
 	ConnectKey            string   `json:"connectKey"`
 	VPNDomains            []string `json:"vpnDomains"`
@@ -130,6 +140,10 @@ type ResolveOptions struct {
 	WorkDir                     string
 	FallbackWorkDirs            []string
 	InlineSSH                   string
+	InlineURL                   string
+	InlineTLSCAFile             string
+	InlineTLSClientCert         string
+	InlineTLSClientKey          string
 	InlinePort                  int
 	InlineKey                   string
 	InlineKeyFile               string
@@ -326,7 +340,7 @@ func ResolveEffectiveProfile(opts ResolveOptions) (*EffectiveProfile, error) {
 		prof         Profile
 		profilesPath string
 	)
-	if strings.TrimSpace(opts.InlineSSH) != "" {
+	if strings.TrimSpace(opts.InlineSSH) != "" || strings.TrimSpace(opts.InlineURL) != "" {
 		name, prof, err = buildInlineProfile(opts)
 		if err != nil {
 			return nil, err
@@ -335,6 +349,18 @@ func ResolveEffectiveProfile(opts ResolveOptions) (*EffectiveProfile, error) {
 		name, prof, profilesPath, err = loadProfileFromFile(opts, projCfg)
 		if err != nil {
 			return nil, err
+		}
+		if opts.InlinePort > 0 {
+			prof.RemotePort = opts.InlinePort
+		}
+		if len(opts.InlineAllowPorts) > 0 {
+			prof.AllowPorts = append([]int(nil), opts.InlineAllowPorts...)
+		}
+		if len(opts.InlineVPNDomains) > 0 {
+			prof.VPNDomains = append(append([]string(nil), prof.VPNDomains...), opts.InlineVPNDomains...)
+		}
+		if len(opts.InlineVPNCIDRs) > 0 {
+			prof.VPNCIDRs = append(append([]string(nil), prof.VPNCIDRs...), opts.InlineVPNCIDRs...)
 		}
 	}
 
@@ -345,13 +371,20 @@ func ResolveEffectiveProfile(opts ResolveOptions) (*EffectiveProfile, error) {
 		return nil, fmt.Errorf("profile %q has invalid remotePort %d", name, prof.RemotePort)
 	}
 	if prof.Transport == "" {
-		prof.Transport = TransportSSH
+		if strings.TrimSpace(prof.EndpointURL) != "" {
+			prof.Transport = TransportHTTPS
+		} else {
+			prof.Transport = TransportSSH
+		}
 	}
-	if prof.Transport != TransportSSH && prof.Transport != TransportLocal {
-		return nil, fmt.Errorf("profile %q has invalid transport %q (want ssh or local)", name, prof.Transport)
+	if prof.Transport != TransportSSH && prof.Transport != TransportLocal && prof.Transport != TransportHTTPS {
+		return nil, fmt.Errorf("profile %q has invalid transport %q (want ssh, local, or https)", name, prof.Transport)
 	}
 	if prof.Transport == TransportSSH && strings.TrimSpace(prof.SSHTarget) == "" {
 		return nil, fmt.Errorf("profile %q uses ssh transport but sshTarget is empty", name)
+	}
+	if prof.Transport == TransportHTTPS && strings.TrimSpace(prof.EndpointURL) == "" {
+		return nil, fmt.Errorf("profile %q uses https transport but endpointUrl is empty", name)
 	}
 	if _, err := auth.ParseConnectKey(prof.ConnectKey); err != nil {
 		return nil, fmt.Errorf("profile %q has invalid connectKey: %w", name, err)
@@ -359,7 +392,7 @@ func ResolveEffectiveProfile(opts ResolveOptions) (*EffectiveProfile, error) {
 
 	allowPorts := normalizePorts(prof.AllowPorts)
 	localPorts := normalizeOptionalPorts(prof.LocalPorts)
-	if strings.TrimSpace(opts.InlineSSH) == "" && len(opts.InlineLocalPorts) > 0 {
+	if strings.TrimSpace(opts.InlineSSH) == "" && strings.TrimSpace(opts.InlineURL) == "" && len(opts.InlineLocalPorts) > 0 {
 		localPorts = normalizeOptionalPorts(opts.InlineLocalPorts)
 	}
 
@@ -378,6 +411,7 @@ func ResolveEffectiveProfile(opts ResolveOptions) (*EffectiveProfile, error) {
 				projPath, badPort, name, allowPorts,
 			)
 		}
+		allowPorts = normalizePorts(projCfg.AllowPorts)
 	}
 	if projCfg != nil && len(projCfg.LocalPorts) > 0 {
 		if badPort, widened := findWidenedPort(localPorts, projCfg.LocalPorts); widened {
@@ -392,7 +426,7 @@ func ResolveEffectiveProfile(opts ResolveOptions) (*EffectiveProfile, error) {
 	rawLocalCA := append([]string(nil), prof.LocalCA...)
 	rawLocalSPKI := append([]string(nil), prof.LocalTLSSPKI...)
 	rawInsecurePorts := append([]int(nil), prof.LocalTLSInsecurePorts...)
-	if strings.TrimSpace(opts.InlineSSH) == "" {
+	if strings.TrimSpace(opts.InlineSSH) == "" && strings.TrimSpace(opts.InlineURL) == "" {
 		rawLocalCA = append(rawLocalCA, opts.InlineLocalCA...)
 		rawLocalSPKI = append(rawLocalSPKI, opts.InlineLocalTLSSPKI...)
 		rawInsecurePorts = append(rawInsecurePorts, opts.InlineLocalTLSInsecurePorts...)
@@ -479,10 +513,14 @@ func loadProfileFromFile(opts ResolveOptions, projCfg *ProjectConfig) (string, P
 }
 
 func buildInlineProfile(opts ResolveOptions) (string, Profile, error) {
+	rawURL := strings.TrimSpace(opts.InlineURL)
 	target := strings.TrimSpace(opts.InlineSSH)
 	transport := TransportSSH
 	sshTarget := target
-	if strings.EqualFold(target, TransportLocal) {
+	if rawURL != "" {
+		transport = TransportHTTPS
+		sshTarget = ""
+	} else if strings.EqualFold(target, TransportLocal) {
 		transport = TransportLocal
 		sshTarget = ""
 	}
@@ -497,6 +535,10 @@ func buildInlineProfile(opts ResolveOptions) (string, Profile, error) {
 	return "inline", Profile{
 		Transport:             transport,
 		SSHTarget:             sshTarget,
+		EndpointURL:           rawURL,
+		TLSCAFile:             strings.TrimSpace(opts.InlineTLSCAFile),
+		TLSClientCert:         strings.TrimSpace(opts.InlineTLSClientCert),
+		TLSClientKey:          strings.TrimSpace(opts.InlineTLSClientKey),
 		RemotePort:            port,
 		ConnectKey:            rawKey,
 		VPNDomains:            append([]string(nil), opts.InlineVPNDomains...),

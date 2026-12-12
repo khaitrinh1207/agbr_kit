@@ -296,3 +296,117 @@ func TestConfigFixtureKeysFileParity(t *testing.T) {
 		t.Fatalf("unexpected keysFile fixture: %+v", doc.KeysFile)
 	}
 }
+
+func TestKeyExpirationGracePeriodScopesAndLastUsed(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "keys.json")
+	allowFalse := false
+	expSoon := time.Now().UTC().Add(2 * time.Hour)
+	rawScoped, recScoped, err := auth.AddOwned(path, auth.AddKeyOptions{
+		ClientID:  "scoped-client",
+		Label:     "scoped",
+		Owner:     auth.DefaultKeystoreOwner,
+		ExpiresAt: &expSoon,
+		Scopes: &auth.KeyScopes{
+			AllowDirectHTTP:   &allowFalse,
+			AllowModeB:        &allowFalse,
+			AllowLocalPorts:   &allowFalse,
+			AllowedModes:      []string{"code"},
+			MaxTunnels:        2,
+			MaxDirectSessions: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddOwned: %v", err)
+	}
+	if recScoped.DirectHTTPAllowed() || recScoped.ModeBAllowed() || recScoped.LocalPortsAllowed() {
+		t.Fatalf("expected direct/modeB/localPorts scopes to be false: %+v", recScoped.Scopes)
+	}
+	if !recScoped.ModeAllowed("code") || recScoped.ModeAllowed("classic") {
+		t.Fatalf("expected only code mode allowed, got classic=%v", recScoped.ModeAllowed("classic"))
+	}
+	if recScoped.MaxTunnelsLimit() != 2 || recScoped.MaxDirectSessionsLimit() != 1 {
+		t.Fatalf("unexpected limits: tunnels=%d direct=%d", recScoped.MaxTunnelsLimit(), recScoped.MaxDirectSessionsLimit())
+	}
+
+	// Expired key is immediately rejected.
+	past := time.Now().UTC().Add(-1 * time.Minute)
+	rawExpired, _, err := auth.AddOwned(path, auth.AddKeyOptions{
+		ClientID:  "expired-client",
+		Label:     "expired",
+		Owner:     auth.DefaultKeystoreOwner,
+		ExpiresAt: &past,
+	})
+	if err != nil {
+		t.Fatalf("AddOwned expired: %v", err)
+	}
+
+	ks, err := auth.LoadKeystore(path)
+	if err != nil {
+		t.Fatalf("LoadKeystore: %v", err)
+	}
+	if _, err := ks.Validate(rawExpired); !protocol.IsCode(err, protocol.CodeKeyRevoked) {
+		t.Fatalf("expected expired key to return CodeKeyRevoked, got %v", err)
+	}
+	validatedRec, err := ks.Validate(rawScoped)
+	if err != nil {
+		t.Fatalf("expected valid scoped key, got %v", err)
+	}
+	if validatedRec.LastUsedAt == "" {
+		t.Fatal("expected LastUsedAt to be populated on validated record")
+	}
+	foundLastUsed := false
+	for _, r := range ks.List() {
+		if r.Kid == recScoped.Kid && r.LastUsedAt != "" {
+			foundLastUsed = true
+		}
+	}
+	if !foundLastUsed {
+		t.Fatal("expected LastUsedAt to be populated in ks.List()")
+	}
+
+	// Rotate with short grace period: old key stays valid during grace, then expires and Watch notifies.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	expiredCh := make(chan []string, 4)
+	go ks.Watch(ctx, 25*time.Millisecond, func(kids []string) {
+		expiredCh <- kids
+	})
+
+	newRaw, newRec, err := auth.RotateWithOptions(path, recScoped.Kid, auth.RotateKeyOptions{
+		Owner:       auth.DefaultKeystoreOwner,
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RotateWithOptions: %v", err)
+	}
+	if newRec.DirectHTTPAllowed() || newRec.MaxTunnelsLimit() != 2 {
+		t.Fatalf("rotated key should inherit scopes: %+v", newRec.Scopes)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if _, err := ks.Validate(rawScoped); err != nil {
+		t.Fatalf("old key should remain valid during grace window, got %v", err)
+	}
+	if _, err := ks.Validate(newRaw); err != nil {
+		t.Fatalf("new rotated key should be valid immediately, got %v", err)
+	}
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case kids := <-expiredCh:
+			for _, k := range kids {
+				if k == recScoped.Kid {
+					goto graceExpired
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for grace-period expiration callback for kid %s", recScoped.Kid)
+		}
+	}
+graceExpired:
+	if _, err := ks.Validate(rawScoped); !protocol.IsCode(err, protocol.CodeKeyRevoked) {
+		t.Fatalf("expected old key to be rejected after grace expiry, got %v", err)
+	}
+}

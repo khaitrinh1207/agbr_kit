@@ -80,6 +80,9 @@ type PinnedDialerConfig struct {
 	Timeout      time.Duration
 	Policy       IPPolicyFunc
 	AllowPorts   []int
+	AllowDomains []string
+	DenyDomains  []string
+	EgressProxy  *EgressProxy
 	PortDenyCode protocol.Code
 	// DialValidated overrides only the final TCP connect after IP validation (for unit tests).
 	DialValidated func(ctx context.Context, network string, addr netip.AddrPort) (net.Conn, error)
@@ -93,6 +96,9 @@ type PinnedDialer struct {
 	policy        IPPolicyFunc
 	allowPorts    map[int]struct{}
 	enforcePorts  bool
+	allowDomains  []string
+	denyDomains   []string
+	egressProxy   *EgressProxy
 	portDenyCode  protocol.Code
 	dialValidated func(ctx context.Context, network string, addr netip.AddrPort) (net.Conn, error)
 }
@@ -117,6 +123,9 @@ func NewPinnedDialer(cfg PinnedDialerConfig) *PinnedDialer {
 		policy:        cfg.Policy,
 		allowPorts:    buildPortSet(cfg.AllowPorts),
 		enforcePorts:  cfg.AllowPorts != nil,
+		allowDomains:  append([]string(nil), cfg.AllowDomains...),
+		denyDomains:   append([]string(nil), cfg.DenyDomains...),
+		egressProxy:   cfg.EgressProxy,
 		portDenyCode:  portCode,
 		dialValidated: cfg.DialValidated,
 	}
@@ -175,6 +184,44 @@ func (d *PinnedDialer) DialContext(ctx context.Context, network, address string)
 				Remediation: "Use an allowed port (default: 80, 443) or update port allowlist",
 			})
 		}
+	}
+	if len(d.denyDomains) > 0 && MatchDomain(host, d.denyDomains) {
+		return nil, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerRouting,
+			Code:        protocol.CodeSSRFIPBlocked,
+			Message:     fmt.Sprintf("Target host %q is blocked by DIRECT_DENY_DOMAINS", host),
+			Remediation: "Contact your server operator if access to this domain is required",
+		})
+	}
+	if len(d.allowDomains) > 0 && !MatchDomain(host, d.allowDomains) {
+		return nil, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerRouting,
+			Code:        protocol.CodeSSRFIPBlocked,
+			Message:     fmt.Sprintf("Target host %q is not in DIRECT_ALLOW_DOMAINS", host),
+			Remediation: "Add this domain to DIRECT_ALLOW_DOMAINS or route it through Mode B vpnDomains",
+		})
+	}
+
+	if d.egressProxy != nil {
+		// Validate literal IPs and (when locally resolvable) DNS records against SSRF policy before forwarding
+		// through the upstream egress proxy, preventing metadata/private IP escapes.
+		cleanHost := NormalizeHost(host)
+		if ip, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+			if d.policy != nil {
+				if err := d.policy(ip.Unmap()); err != nil {
+					return nil, err
+				}
+			}
+		} else if ips, resErr := d.resolver.LookupNetIP(ctx, "ip", cleanHost); resErr == nil {
+			for _, ip := range ips {
+				if d.policy != nil {
+					if err := d.policy(ip.Unmap()); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+		return d.egressProxy.DialTarget(ctx, cleanHost, port, d.timeout)
 	}
 
 	ips, err := d.resolveAll(ctx, host)

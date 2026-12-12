@@ -20,6 +20,7 @@ import (
 const (
 	ProtocolVersion     = 1
 	TunnelUpgradePath   = "/v1/tunnel"
+	TunnelWSUpgradePath = "/v1/tunnel-ws"
 	TunnelUpgradeHeader = "agbr-yamux/1"
 
 	GatewayVirtualHost = "agbr-gateway.internal"
@@ -28,6 +29,8 @@ const (
 
 	HeaderClientID        = "X-AGBR-Client-Id"
 	HeaderTunnelID        = "X-AGBR-Tunnel-Id"
+	HeaderResumeToken     = "X-AGBR-Resume-Token" //nolint:gosec // HTTP header name, not a credential.
+	HeaderCorrelationID   = "X-AGBR-Correlation-Id"
 	HeaderProxyURL        = "X-AGBR-Proxy-Url"
 	HeaderHasLocalPorts   = "X-AGBR-Has-Local-Ports"
 	HeaderMcpSessionID    = "Mcp-Session-Id"
@@ -241,6 +244,13 @@ type HealthThresholds struct {
 	MaxSessions        *int `json:"maxSessions,omitempty"`
 }
 
+// HealthCodeMode reports QuickJS worker pool metrics for Code Mode.
+type HealthCodeMode struct {
+	Total  int `json:"total"`
+	Idle   int `json:"idle"`
+	Queued int `json:"queued"`
+}
+
 // HealthResponse is returned by GET /health and GET /internal/health.
 type HealthResponse struct {
 	OK                  bool              `json:"ok"`
@@ -263,6 +273,7 @@ type HealthResponse struct {
 	FilesFreeMiB        int64             `json:"filesFreeMiB"`
 	UptimeSec           *int64            `json:"uptimeSec,omitempty"`
 	Thresholds          *HealthThresholds `json:"thresholds,omitempty"`
+	CodeMode            *HealthCodeMode   `json:"codeMode,omitempty"`
 }
 
 // FileStageEntry describes an uploaded or downloaded staged file.
@@ -308,9 +319,10 @@ type LiveSessionSummary struct {
 	LastActiveAt      string            `json:"lastActiveAt"`
 	ExpiresAt         string            `json:"expiresAt,omitempty"`
 	ViewerPinned      bool              `json:"viewerPinned,omitempty"`
-	ViewerPinnedUntil string            `json:"viewerPinnedUntil,omitempty"`
-	TakeoverActive    bool              `json:"takeoverActive"`
-	HasContext        bool              `json:"hasContext,omitempty"`
+	ViewerPinnedUntil  string            `json:"viewerPinnedUntil,omitempty"`
+	TakeoverActive     bool              `json:"takeoverActive"`
+	TakeoverWaitActive bool              `json:"takeoverWaitActive,omitempty"`
+	HasContext         bool              `json:"hasContext,omitempty"`
 	StreamActive      bool              `json:"streamActive,omitempty"`
 	HDActive          bool              `json:"hdActive,omitempty"`
 	Viewport          *LiveViewport     `json:"viewport,omitempty"`

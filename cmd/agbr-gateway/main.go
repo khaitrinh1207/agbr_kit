@@ -5,8 +5,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -38,8 +41,14 @@ func main() {
 
 func runHealthcheck() int {
 	port := envInt("GATEWAY_LISTEN_PORT", 9300)
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
+	scheme := "http"
+	transport := &http.Transport{Proxy: nil}
+	if strings.TrimSpace(os.Getenv("GATEWAY_TLS_CERT")) != "" && strings.TrimSpace(os.Getenv("GATEWAY_TLS_KEY")) != "" {
+		scheme = "https"
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12} //nolint:gosec // Loopback container healthcheck only.
+	}
+	client := &http.Client{Timeout: 3 * time.Second, Transport: transport}
+	resp, err := client.Get(fmt.Sprintf("%s://127.0.0.1:%d/health", scheme, port))
 	if err != nil {
 		return 1
 	}
@@ -53,26 +62,43 @@ func runHealthcheck() int {
 func runServer() error {
 	keystorePath := envString("AGBR_KEYSTORE_PATH", "/var/lib/agbr/keys/keys.json")
 	sockPath := envString("AGBR_IPC_SOCKET", "/run/agbr-ipc/browser.sock")
+	listenHost := envString("GATEWAY_LISTEN_HOST", "0.0.0.0")
 	listenPort := envInt("GATEWAY_LISTEN_PORT", 9300)
 	proxyPort := envInt("SPLIT_PROXY_PORT", gateway.DefaultProxyPort)
 	proxyPeer := envString("AGBR_BROWSER_HOST", "agbr-browser")
 	explicitBindIP := envString("AGBR_INTERNAL_BIND_IP", "")
 	proxyAdvertise := envString("AGBR_PROXY_ADVERTISE", fmt.Sprintf("agbr-gateway:%d", proxyPort))
+	tlsCertFile := envString("GATEWAY_TLS_CERT", "")
+	tlsKeyFile := envString("GATEWAY_TLS_KEY", "")
+	tlsClientCAFile := envString("GATEWAY_TLS_CLIENT_CA", "")
 
 	allowCIDRs, err := parseCommaCIDRs(os.Getenv("DIRECT_ALLOW_CIDRS"))
 	if err != nil {
 		return fmt.Errorf("parse DIRECT_ALLOW_CIDRS: %w", err)
 	}
 	allowPorts := parseCommaPorts(os.Getenv("DIRECT_ALLOW_PORTS"))
+	allowDomains := parseCommaStrings(os.Getenv("DIRECT_ALLOW_DOMAINS"))
+	denyDomains := parseCommaStrings(os.Getenv("DIRECT_DENY_DOMAINS"))
+	egressProxy, err := proxy.ParseEgressProxyURL(os.Getenv("EGRESS_PROXY_URL"))
+	if err != nil {
+		return fmt.Errorf("parse EGRESS_PROXY_URL: %w", err)
+	}
 	allowedHosts := parseCommaStrings(os.Getenv("GATEWAY_ALLOWED_HOSTS"))
 	allowedOrigins := parseCommaStrings(os.Getenv("GATEWAY_ALLOWED_ORIGINS"))
 	sessionTTLMs := envInt("SESSION_TTL_MS", 1800000)
 	directSessionTTL := time.Duration(sessionTTLMs)*time.Millisecond + 60*time.Second
+	resumeGraceMs := envNonNegInt("TUNNEL_RESUME_GRACE_MS", 0)
+	authMaxFails := envNonNegInt("GATEWAY_AUTH_MAX_FAILS_PER_MIN", 30)
+	var auditOut io.Writer = os.Stderr
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("GATEWAY_AUDIT_LOG"))); v == "0" || v == "false" || v == "off" {
+		auditOut = nil
+	}
 
 	ks, err := auth.LoadKeystore(keystorePath)
 	if err != nil {
 		return fmt.Errorf("load keystore %s: %w", keystorePath, err)
 	}
+	ks.SetLogFunc(log.Printf)
 
 	loopbackCA, err := proxy.NewLoopbackCA()
 	if err != nil {
@@ -89,22 +115,29 @@ func runServer() error {
 	}
 
 	splitProxy := proxy.NewSplitProxy(proxy.SplitProxyConfig{
-		DirectAllowCIDRs: allowCIDRs,
-		DirectAllowPorts: allowPorts,
-		LoopbackCA:       loopbackCA,
+		DirectAllowCIDRs:   allowCIDRs,
+		DirectAllowPorts:   allowPorts,
+		DirectAllowDomains: allowDomains,
+		DirectDenyDomains:  denyDomains,
+		EgressProxy:        egressProxy,
+		LoopbackCA:         loopbackCA,
 	})
 
 	gwServer, err := gateway.NewServer(gateway.ServerConfig{
-		Keystore:         ks,
-		SplitProxy:       splitProxy,
-		LoopbackCA:       loopbackCA,
-		BrowserSockPath:  sockPath,
-		ProxyAdvertise:   proxyAdvertise,
-		ServerVersion:    version,
-		YamuxLogOutput:   os.Stderr,
-		AllowedHosts:     allowedHosts,
-		AllowedOrigins:   allowedOrigins,
-		DirectSessionTTL: directSessionTTL,
+		Keystore:           ks,
+		SplitProxy:         splitProxy,
+		LoopbackCA:         loopbackCA,
+		BrowserSockPath:    sockPath,
+		ProxyAdvertise:     proxyAdvertise,
+		ServerVersion:      version,
+		YamuxLogOutput:     os.Stderr,
+		AllowedHosts:       allowedHosts,
+		AllowedOrigins:     allowedOrigins,
+		DirectSessionTTL:   directSessionTTL,
+		TunnelResumeGrace:  time.Duration(resumeGraceMs) * time.Millisecond,
+		AuditOutput:        auditOut,
+		AuthMaxFailsPerMin: authMaxFails,
+		RequireClientCert:  tlsClientCAFile != "",
 	})
 	if err != nil {
 		return err
@@ -136,9 +169,39 @@ func runServer() error {
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 	gatewayHTTP := &http.Server{
-		Addr:              fmt.Sprintf("0.0.0.0:%d", listenPort),
+		Addr:              net.JoinHostPort(listenHost, strconv.Itoa(listenPort)),
 		Handler:           gwServer,
 		ReadHeaderTimeout: 30 * time.Second,
+	}
+	var gatewayTLS *tls.Config
+	if tlsCertFile != "" || tlsKeyFile != "" {
+		if tlsCertFile == "" || tlsKeyFile == "" {
+			return errors.New("both GATEWAY_TLS_CERT and GATEWAY_TLS_KEY must be set together")
+		}
+		cert, certErr := tls.LoadX509KeyPair(tlsCertFile, tlsKeyFile)
+		if certErr != nil {
+			return fmt.Errorf("load gateway TLS keypair: %w", certErr)
+		}
+		gatewayTLS = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{"http/1.1"}, // Keep HTTP/1.1 for /v1/tunnel & /v1/tunnel-ws upgrades.
+		}
+		if tlsClientCAFile != "" {
+			caPEM, caErr := os.ReadFile(tlsClientCAFile)
+			if caErr != nil {
+				return fmt.Errorf("read GATEWAY_TLS_CLIENT_CA %s: %w", tlsClientCAFile, caErr)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return fmt.Errorf("no valid CA certs found in GATEWAY_TLS_CLIENT_CA %s", tlsClientCAFile)
+			}
+			gatewayTLS.ClientCAs = pool
+			// Verify any presented client certificate at TLS handshake; gateway.Server enforces
+			// VerifiedChains on /v1/tunnel, /v1/tunnel-ws, and /mcp while keeping loopback /health working.
+			gatewayTLS.ClientAuth = tls.VerifyClientCertIfGiven
+		}
+		gatewayHTTP.TLSConfig = gatewayTLS
 	}
 
 	proxyLn, err := net.Listen("tcp", proxyBindAddr)
@@ -150,8 +213,11 @@ func runServer() error {
 		_ = proxyLn.Close()
 		return fmt.Errorf("listen gateway %s: %w", gatewayHTTP.Addr, err)
 	}
+	if gatewayTLS != nil {
+		gwLn = tls.NewListener(gwLn, gatewayTLS)
+	}
 
-	log.Printf("[agbr-gateway] listening gateway=%s split-proxy=%s uds=%s", gatewayHTTP.Addr, proxyBindAddr, sockPath)
+	log.Printf("[agbr-gateway] listening gateway=%s tls=%v mtls=%v split-proxy=%s uds=%s", gatewayHTTP.Addr, gatewayTLS != nil, tlsClientCAFile != "", proxyBindAddr, sockPath)
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -167,12 +233,15 @@ func runServer() error {
 
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		// Stop accepting new HTTP requests before tearing down tunnels/sessions and waiting on cleanupWg.
-		_ = gatewayHTTP.Shutdown(shutdownCtx)
+		// Bound HTTP drain to 4s so long-polling requests cannot consume the entire stop budget
+		// before gwServer.Close() tears down tunnels and notifies agbr-browser.
+		gwShutdownCtx, gwCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		_ = gatewayHTTP.Shutdown(gwShutdownCtx)
+		gwCancel()
 		gwServer.Close()
-		_ = proxyHTTP.Shutdown(shutdownCtx)
+		proxyShutdownCtx, proxyCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = proxyHTTP.Shutdown(proxyShutdownCtx)
+		proxyCancel()
 		return nil
 	case serveErr := <-errCh:
 		_ = gatewayHTTP.Close()
@@ -196,6 +265,20 @@ func envInt(key string, fallback int) int {
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n <= 0 {
+		log.Printf("[agbr-gateway] warning: ignoring invalid integer %s=%q (using default %d)", key, raw, fallback)
+		return fallback
+	}
+	return n
+}
+
+func envNonNegInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		log.Printf("[agbr-gateway] warning: ignoring invalid non-negative integer %s=%q (using default %d)", key, raw, fallback)
 		return fallback
 	}
 	return n
@@ -227,9 +310,15 @@ func parseCommaPorts(raw string) []int {
 	}
 	var out []int
 	for _, p := range strings.Split(raw, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(p))
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		n, err := strconv.Atoi(trimmed)
 		if err == nil && n >= 1 && n <= 65535 {
 			out = append(out, n)
+		} else {
+			log.Printf("[agbr-gateway] warning: ignoring invalid port %q in DIRECT_ALLOW_PORTS", trimmed)
 		}
 	}
 	return out

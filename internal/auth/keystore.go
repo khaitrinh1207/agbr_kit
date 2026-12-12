@@ -48,14 +48,104 @@ type ParsedKey struct {
 	Secret string
 }
 
+// KeyScopes optionally restricts what a connect key is allowed to use on agbr-gateway.
+// Omitted fields default to full permissions for full backward compatibility with v1 keys.json.
+type KeyScopes struct {
+	AllowDirectHTTP   *bool    `json:"allowDirectHttp,omitempty"`
+	AllowModeB        *bool    `json:"allowModeB,omitempty"`
+	AllowLocalPorts   *bool    `json:"allowLocalPorts,omitempty"`
+	AllowedModes      []string `json:"allowedModes,omitempty"`
+	MaxTunnels        int      `json:"maxTunnels,omitempty"`
+	MaxDirectSessions int      `json:"maxDirectSessions,omitempty"`
+}
+
 // KeyRecord is one hashed key entry persisted inside keys.json.
 type KeyRecord struct {
-	Kid       string  `json:"kid"`
-	SHA256Hex string  `json:"sha256Hex"`
-	ClientID  string  `json:"clientId"`
-	Label     string  `json:"label"`
-	CreatedAt string  `json:"createdAt"`
-	RevokedAt *string `json:"revokedAt"`
+	Kid        string     `json:"kid"`
+	SHA256Hex  string     `json:"sha256Hex"`
+	ClientID   string     `json:"clientId"`
+	Label      string     `json:"label"`
+	CreatedAt  string     `json:"createdAt"`
+	RevokedAt  *string    `json:"revokedAt"`
+	ExpiresAt  *string    `json:"expiresAt,omitempty"`
+	GraceUntil *string    `json:"graceUntil,omitempty"`
+	Scopes     *KeyScopes `json:"scopes,omitempty"`
+	LastUsedAt string     `json:"lastUsedAt,omitempty"`
+}
+
+// DirectHTTPAllowed reports whether this key may call Direct Streamable HTTP /mcp.
+func (r KeyRecord) DirectHTTPAllowed() bool {
+	if r.Scopes == nil || r.Scopes.AllowDirectHTTP == nil {
+		return true
+	}
+	return *r.Scopes.AllowDirectHTTP
+}
+
+// ModeBAllowed reports whether this key may configure Mode B corporate VPN rules.
+func (r KeyRecord) ModeBAllowed() bool {
+	if r.Scopes == nil || r.Scopes.AllowModeB == nil {
+		return true
+	}
+	return *r.Scopes.AllowModeB
+}
+
+// LocalPortsAllowed reports whether this key may configure --local-ports loopback forwarding.
+func (r KeyRecord) LocalPortsAllowed() bool {
+	if r.Scopes == nil || r.Scopes.AllowLocalPorts == nil {
+		return true
+	}
+	return *r.Scopes.AllowLocalPorts
+}
+
+// ModeAllowed reports whether this key may request the given MCP tool mode ("code" or "classic").
+func (r KeyRecord) ModeAllowed(mode string) bool {
+	if r.Scopes == nil || len(r.Scopes.AllowedModes) == 0 {
+		return true
+	}
+	want := strings.ToLower(strings.TrimSpace(mode))
+	if want == "" {
+		return true
+	}
+	for _, m := range r.Scopes.AllowedModes {
+		if strings.EqualFold(strings.TrimSpace(m), want) {
+			return true
+		}
+	}
+	return false
+}
+
+// MaxTunnelsLimit returns the per-key concurrent tunnel cap (0 = unlimited).
+func (r KeyRecord) MaxTunnelsLimit() int {
+	if r.Scopes == nil || r.Scopes.MaxTunnels < 0 {
+		return 0
+	}
+	return r.Scopes.MaxTunnels
+}
+
+// MaxDirectSessionsLimit returns the per-key concurrent Direct HTTP /mcp session cap (0 = unlimited).
+func (r KeyRecord) MaxDirectSessionsLimit() int {
+	if r.Scopes == nil || r.Scopes.MaxDirectSessions < 0 {
+		return 0
+	}
+	return r.Scopes.MaxDirectSessions
+}
+
+// IsActiveAt reports whether the key record is neither revoked nor past its expiration/grace window at now.
+func (r KeyRecord) IsActiveAt(now time.Time) bool {
+	if r.RevokedAt != nil {
+		return false
+	}
+	if r.GraceUntil != nil {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(*r.GraceUntil)); err == nil && now.After(t) {
+			return false
+		}
+	}
+	if r.ExpiresAt != nil {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(*r.ExpiresAt)); err == nil && now.After(t) {
+			return false
+		}
+	}
+	return true
 }
 
 // KeystoreFile is the on-disk JSON schema of keys.json.
@@ -74,9 +164,28 @@ type fileIdentity struct {
 type Keystore struct {
 	path string
 
-	mu      sync.RWMutex
-	records []KeyRecord
-	lastID  fileIdentity
+	mu            sync.RWMutex
+	records       []KeyRecord
+	lastID        fileIdentity
+	lastUsed      map[string]time.Time
+	expiredNotif  map[string]struct{}
+	logFn         func(format string, args ...any)
+}
+
+// SetLogFunc installs an optional logger for hot-reload warnings (e.g. parse/permission errors).
+func (ks *Keystore) SetLogFunc(fn func(format string, args ...any)) {
+	ks.mu.Lock()
+	ks.logFn = fn
+	ks.mu.Unlock()
+}
+
+func (ks *Keystore) logWarning(format string, args ...any) {
+	ks.mu.RLock()
+	fn := ks.logFn
+	ks.mu.RUnlock()
+	if fn != nil {
+		fn(format, args...)
+	}
 }
 
 // GenerateKey mints a new agbr_v1_<kid>_<secret> connect key and its hashed KeyRecord.
@@ -153,9 +262,11 @@ func LoadKeystore(path string) (*Keystore, error) {
 		return nil, err
 	}
 	return &Keystore{
-		path:    path,
-		records: records,
-		lastID:  identity,
+		path:         path,
+		records:      records,
+		lastID:       identity,
+		lastUsed:     make(map[string]time.Time),
+		expiredNotif: make(map[string]struct{}),
 	}, nil
 }
 
@@ -215,15 +326,48 @@ func (ks *Keystore) Validate(raw string) (KeyRecord, error) {
 			Remediation: "Create a new key via agbr keys create and update your profile with agbr init",
 		})
 	}
+	now := time.Now().UTC()
+	if matched.GraceUntil != nil {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(*matched.GraceUntil)); err == nil && now.After(t) {
+			return KeyRecord{}, protocol.NewError(protocol.ErrorParams{
+				Layer:       protocol.LayerAuth,
+				Code:        protocol.CodeKeyRevoked,
+				Message:     fmt.Sprintf("Connect key %s rotation grace period ended", matched.Kid),
+				Remediation: "Switch to the rotated replacement key via agbr init",
+			})
+		}
+	}
+	if matched.ExpiresAt != nil {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(*matched.ExpiresAt)); err == nil && now.After(t) {
+			return KeyRecord{}, protocol.NewError(protocol.ErrorParams{
+				Layer:       protocol.LayerAuth,
+				Code:        protocol.CodeKeyRevoked,
+				Message:     fmt.Sprintf("Connect key %s has expired", matched.Kid),
+				Remediation: "Create a new key via agbr keys create and update your profile with agbr init",
+			})
+		}
+	}
+	ks.mu.Lock()
+	if ks.lastUsed == nil {
+		ks.lastUsed = make(map[string]time.Time)
+	}
+	ks.lastUsed[matched.Kid] = now
+	ks.mu.Unlock()
+	matched.LastUsedAt = now.Format(time.RFC3339)
 	return matched, nil
 }
 
-// List returns a copy of all currently loaded key records.
+// List returns a copy of all currently loaded key records with in-memory LastUsedAt populated.
 func (ks *Keystore) List() []KeyRecord {
 	ks.mu.RLock()
 	defer ks.mu.RUnlock()
 	out := make([]KeyRecord, len(ks.records))
 	copy(out, ks.records)
+	for i := range out {
+		if ts, ok := ks.lastUsed[out[i].Kid]; ok && !ts.IsZero() {
+			out[i].LastUsedAt = ts.Format(time.RFC3339)
+		}
+	}
 	return out
 }
 
@@ -250,6 +394,7 @@ func (ks *Keystore) Watch(ctx context.Context, pollInterval time.Duration, onRev
 func (ks *Keystore) reloadIfChanged(onRevoked func(revokedKids []string)) {
 	info, err := os.Stat(ks.path)
 	if err != nil {
+		ks.logWarning("[agbr-auth] keystore stat failed (%s): %v", ks.path, err)
 		return
 	}
 	currentID := buildFileIdentity(info)
@@ -258,24 +403,59 @@ func (ks *Keystore) reloadIfChanged(onRevoked func(revokedKids []string)) {
 	unchanged := currentID == ks.lastID
 	ks.mu.RUnlock()
 	if unchanged {
+		if expired := ks.collectNewlyExpiredKids(time.Now().UTC()); len(expired) > 0 && onRevoked != nil {
+			onRevoked(expired)
+		}
 		return
 	}
 
 	records, freshID, err := readAndValidateKeystore(ks.path, true)
 	if err != nil {
+		ks.logWarning("[agbr-auth] keystore hot-reload failed (%s), retaining previous keystore: %v", ks.path, err)
 		return
 	}
 
+	now := time.Now().UTC()
 	ks.mu.Lock()
 	prevRecords := ks.records
 	ks.records = records
 	ks.lastID = freshID
+	if ks.expiredNotif == nil {
+		ks.expiredNotif = make(map[string]struct{})
+	}
+	for _, rec := range records {
+		if rec.IsActiveAt(now) {
+			delete(ks.expiredNotif, rec.Kid)
+		}
+	}
 	ks.mu.Unlock()
 
-	revoked := diffRevokedKids(prevRecords, records)
+	revoked := diffRevokedKids(prevRecords, records, now)
 	if len(revoked) > 0 && onRevoked != nil {
 		onRevoked(revoked)
 	}
+}
+
+func (ks *Keystore) collectNewlyExpiredKids(now time.Time) []string {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if ks.expiredNotif == nil {
+		ks.expiredNotif = make(map[string]struct{})
+	}
+	var out []string
+	for _, rec := range ks.records {
+		if rec.RevokedAt != nil {
+			continue
+		}
+		if !rec.IsActiveAt(now) {
+			if _, already := ks.expiredNotif[rec.Kid]; !already {
+				ks.expiredNotif[rec.Kid] = struct{}{}
+				out = append(out, rec.Kid)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Add appends a newly generated connect key to keys.json (creating the file if absent).
@@ -283,25 +463,64 @@ func Add(path, clientID, label string) (string, KeyRecord, error) {
 	return AddOwned(path, AddKeyOptions{ClientID: clientID, Label: label, Owner: DefaultKeystoreOwner})
 }
 
-// AddKeyOptions configures adding a new connect key with optional pre-rename root ownership.
+// AddKeyOptions configures adding a new connect key with optional expiry, scopes, and pre-rename ownership.
 type AddKeyOptions struct {
-	ClientID string
-	Label    string
-	Owner    KeystoreWriteOwner
+	ClientID  string
+	Label     string
+	ExpiresAt *time.Time
+	Scopes    *KeyScopes
+	Owner     KeystoreWriteOwner
+}
+
+// RotateKeyOptions configures rotating an existing connect key with an optional grace window.
+type RotateKeyOptions struct {
+	Owner       KeystoreWriteOwner
+	GracePeriod time.Duration
+	ExpiresAt   *time.Time
+}
+
+func generateUniqueKey(existing []KeyRecord, clientID, label string) (string, KeyRecord, error) {
+	seen := make(map[string]struct{}, len(existing))
+	for _, r := range existing {
+		seen[r.Kid] = struct{}{}
+	}
+	for attempt := 0; attempt < 8; attempt++ {
+		raw, rec, err := GenerateKey(clientID, label)
+		if err != nil {
+			return "", KeyRecord{}, err
+		}
+		if _, dup := seen[rec.Kid]; !dup {
+			return raw, rec, nil
+		}
+	}
+	return "", KeyRecord{}, errors.New("failed to generate unique key id after 8 attempts")
 }
 
 // AddOwned appends a newly generated connect key and applies Owner before atomic rename.
 func AddOwned(path string, opts AddKeyOptions) (string, KeyRecord, error) {
-	file, err := loadKeystoreFileForMutation(path, true)
+	var raw string
+	var rec KeyRecord
+	err := withKeystoreLock(path, func() error {
+		file, err := loadKeystoreFileForMutation(path, true)
+		if err != nil {
+			return err
+		}
+		var genErr error
+		raw, rec, genErr = generateUniqueKey(file.Keys, opts.ClientID, opts.Label)
+		if genErr != nil {
+			return genErr
+		}
+		if opts.ExpiresAt != nil {
+			exp := opts.ExpiresAt.UTC().Format(time.RFC3339Nano)
+			rec.ExpiresAt = &exp
+		}
+		if opts.Scopes != nil {
+			rec.Scopes = opts.Scopes
+		}
+		file.Keys = append(file.Keys, rec)
+		return writeKeystoreAtomic(path, file, opts.Owner)
+	})
 	if err != nil {
-		return "", KeyRecord{}, err
-	}
-	raw, rec, err := GenerateKey(opts.ClientID, opts.Label)
-	if err != nil {
-		return "", KeyRecord{}, err
-	}
-	file.Keys = append(file.Keys, rec)
-	if err := writeKeystoreAtomic(path, file, opts.Owner); err != nil {
 		return "", KeyRecord{}, err
 	}
 	return raw, rec, nil
@@ -314,35 +533,60 @@ func Rotate(path, kid string) (string, KeyRecord, error) {
 
 // RotateOwned rotates kid and applies owner before atomic rename.
 func RotateOwned(path, kid string, owner KeystoreWriteOwner) (string, KeyRecord, error) {
-	file, err := loadKeystoreFileForMutation(path, false)
-	if err != nil {
-		return "", KeyRecord{}, err
-	}
+	return RotateWithOptions(path, kid, RotateKeyOptions{Owner: owner})
+}
 
-	targetIdx := -1
-	for i := range file.Keys {
-		if file.Keys[i].Kid == kid {
-			targetIdx = i
-			break
+// RotateWithOptions rotates kid, optionally leaving it active until GracePeriod elapses.
+func RotateWithOptions(path, kid string, opts RotateKeyOptions) (string, KeyRecord, error) {
+	var raw string
+	var newRec KeyRecord
+	err := withKeystoreLock(path, func() error {
+		file, err := loadKeystoreFileForMutation(path, false)
+		if err != nil {
+			return err
 		}
-	}
-	if targetIdx < 0 {
-		return "", KeyRecord{}, fmt.Errorf("key %q not found", kid)
-	}
-	if file.Keys[targetIdx].RevokedAt != nil {
-		return "", KeyRecord{}, fmt.Errorf("key %q is already revoked", kid)
-	}
 
-	oldRec := file.Keys[targetIdx]
-	raw, newRec, err := GenerateKey(oldRec.ClientID, oldRec.Label)
+		targetIdx := -1
+		for i := range file.Keys {
+			if file.Keys[i].Kid == kid {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			return fmt.Errorf("key %q not found", kid)
+		}
+		if file.Keys[targetIdx].RevokedAt != nil {
+			return fmt.Errorf("key %q is already revoked", kid)
+		}
+
+		oldRec := file.Keys[targetIdx]
+		var genErr error
+		raw, newRec, genErr = generateUniqueKey(file.Keys, oldRec.ClientID, oldRec.Label)
+		if genErr != nil {
+			return genErr
+		}
+		if oldRec.Scopes != nil {
+			scopesCopy := *oldRec.Scopes
+			newRec.Scopes = &scopesCopy
+		}
+		if opts.ExpiresAt != nil {
+			exp := opts.ExpiresAt.UTC().Format(time.RFC3339Nano)
+			newRec.ExpiresAt = &exp
+		}
+		now := time.Now().UTC()
+		if opts.GracePeriod > 0 {
+			grace := now.Add(opts.GracePeriod).Format(time.RFC3339Nano)
+			file.Keys[targetIdx].GraceUntil = &grace
+		} else {
+			revokedNow := now.Format(time.RFC3339)
+			file.Keys[targetIdx].RevokedAt = &revokedNow
+		}
+		file.Keys = append(file.Keys, newRec)
+
+		return writeKeystoreAtomic(path, file, opts.Owner)
+	})
 	if err != nil {
-		return "", KeyRecord{}, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	file.Keys[targetIdx].RevokedAt = &now
-	file.Keys = append(file.Keys, newRec)
-
-	if err := writeKeystoreAtomic(path, file, owner); err != nil {
 		return "", KeyRecord{}, err
 	}
 	return raw, newRec, nil
@@ -355,21 +599,23 @@ func Revoke(path, kid string) error {
 
 // RevokeOwned marks kid as revoked and applies owner before atomic rename.
 func RevokeOwned(path, kid string, owner KeystoreWriteOwner) error {
-	file, err := loadKeystoreFileForMutation(path, false)
-	if err != nil {
-		return err
-	}
-	for i := range file.Keys {
-		if file.Keys[i].Kid == kid {
-			if file.Keys[i].RevokedAt != nil {
-				return fmt.Errorf("key %q is already revoked", kid)
-			}
-			now := time.Now().UTC().Format(time.RFC3339)
-			file.Keys[i].RevokedAt = &now
-			return writeKeystoreAtomic(path, file, owner)
+	return withKeystoreLock(path, func() error {
+		file, err := loadKeystoreFileForMutation(path, false)
+		if err != nil {
+			return err
 		}
-	}
-	return fmt.Errorf("key %q not found", kid)
+		for i := range file.Keys {
+			if file.Keys[i].Kid == kid {
+				if file.Keys[i].RevokedAt != nil {
+					return fmt.Errorf("key %q is already revoked", kid)
+				}
+				now := time.Now().UTC().Format(time.RFC3339)
+				file.Keys[i].RevokedAt = &now
+				return writeKeystoreAtomic(path, file, owner)
+			}
+		}
+		return fmt.Errorf("key %q not found", kid)
+	})
 }
 
 func readAndValidateKeystore(path string, allowZeroActive bool) ([]KeyRecord, fileIdentity, error) {
@@ -417,6 +663,7 @@ func validateKeystoreFile(file KeystoreFile, allowZeroActive bool) error {
 		return fmt.Errorf("unsupported keystore version %d (want %d)", file.Version, KeystoreVersion)
 	}
 	seenKids := make(map[string]struct{}, len(file.Keys))
+	seenHashes := make(map[string]struct{}, len(file.Keys))
 	activeCount := 0
 	for _, rec := range file.Keys {
 		if !isValidKid(rec.Kid) {
@@ -430,10 +677,29 @@ func validateKeystoreFile(file KeystoreFile, allowZeroActive bool) error {
 		if !isValidSHA256Hex(rec.SHA256Hex) {
 			return fmt.Errorf("invalid sha256Hex for kid %q", rec.Kid)
 		}
+		if _, dup := seenHashes[rec.SHA256Hex]; dup {
+			return fmt.Errorf("duplicate sha256Hex for kid %q", rec.Kid)
+		}
+		seenHashes[rec.SHA256Hex] = struct{}{}
 		if strings.TrimSpace(rec.ClientID) == "" {
 			return fmt.Errorf("empty clientId for kid %q", rec.Kid)
 		}
-		if rec.RevokedAt == nil {
+		if rec.RevokedAt != nil {
+			if _, err := time.Parse(time.RFC3339, strings.TrimSpace(*rec.RevokedAt)); err != nil {
+				return fmt.Errorf("invalid revokedAt timestamp for kid %q", rec.Kid)
+			}
+		}
+		if rec.ExpiresAt != nil {
+			if _, err := time.Parse(time.RFC3339, strings.TrimSpace(*rec.ExpiresAt)); err != nil {
+				return fmt.Errorf("invalid expiresAt timestamp for kid %q", rec.Kid)
+			}
+		}
+		if rec.GraceUntil != nil {
+			if _, err := time.Parse(time.RFC3339, strings.TrimSpace(*rec.GraceUntil)); err != nil {
+				return fmt.Errorf("invalid graceUntil timestamp for kid %q", rec.Kid)
+			}
+		}
+		if rec.IsActiveAt(time.Now().UTC()) {
 			activeCount++
 		}
 	}
@@ -468,16 +734,16 @@ func writeKeystoreAtomic(path string, file KeystoreFile, owner KeystoreWriteOwne
 	})
 }
 
-func diffRevokedKids(prev, next []KeyRecord) []string {
+func diffRevokedKids(prev, next []KeyRecord, now time.Time) []string {
 	nextActive := make(map[string]struct{}, len(next))
 	for _, rec := range next {
-		if rec.RevokedAt == nil {
+		if rec.IsActiveAt(now) {
 			nextActive[rec.Kid] = struct{}{}
 		}
 	}
 	var revoked []string
 	for _, rec := range prev {
-		if rec.RevokedAt != nil {
+		if !rec.IsActiveAt(now) && rec.RevokedAt != nil {
 			continue
 		}
 		if _, stillActive := nextActive[rec.Kid]; !stillActive {

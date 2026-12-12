@@ -57,26 +57,63 @@ func (s *Server) isAllowedOrigin(origin string) bool {
 	return ok
 }
 
-func (s *Server) authenticateBearer(r *http.Request) (auth.KeyRecord, *protocol.StructuredError) {
+func (s *Server) applyDirectCORS(w http.ResponseWriter, r *http.Request) {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return
+	}
+	if _, ok := s.allowedOrigins[origin]; !ok {
+		return
+	}
+	h := w.Header()
+	h.Set("Access-Control-Allow-Origin", origin)
+	h.Add("Vary", "Origin")
+	h.Set("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS")
+	h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id, X-AGBR-Filename")
+	h.Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-AGBR-Downloads")
+}
+
+func (s *Server) authenticateBearer(r *http.Request) (auth.KeyRecord, int, *protocol.StructuredError) {
+	ipKey := clientIPKey(r)
+	if s.authLimiter.IsLimited(ipKey) {
+		s.metrics.authRateLimited.Add(1)
+		s.audit.Log(AuditEvent{Event: "auth_rate_limited", RemoteAddr: r.RemoteAddr, Detail: r.URL.Path})
+		return auth.KeyRecord{}, http.StatusTooManyRequests, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerAuth,
+			Code:        protocol.CodeKeyInvalid,
+			Message:     "Too many failed authentication attempts from this address",
+			Remediation: "Wait 60 seconds and verify your connect key before retrying",
+		})
+	}
 	rawToken := extractBearerToken(r.Header.Get("Authorization"))
 	keyRec, err := s.keystore.Validate(rawToken)
 	if err != nil {
+		s.metrics.authFailure.Add(1)
+		s.authLimiter.RecordFailure(ipKey)
+		s.audit.Log(AuditEvent{Event: "auth_failure", RemoteAddr: r.RemoteAddr, Detail: r.URL.Path})
 		var se *protocol.StructuredError
 		if errors.As(err, &se) {
-			return auth.KeyRecord{}, se
+			return auth.KeyRecord{}, http.StatusUnauthorized, se
 		}
-		return auth.KeyRecord{}, protocol.NewError(protocol.ErrorParams{
+		return auth.KeyRecord{}, http.StatusUnauthorized, protocol.NewError(protocol.ErrorParams{
 			Layer:       protocol.LayerAuth,
 			Code:        protocol.CodeKeyInvalid,
 			Message:     err.Error(),
 			Remediation: "Provide a valid Authorization: Bearer agbr_v1_... header",
 		})
 	}
-	return keyRec, nil
+	s.metrics.authSuccess.Add(1)
+	// If this kid was previously revoked and later re-enabled in keys.json, clear the stale revocation latch.
+	s.mu.Lock()
+	delete(s.revokedKids, keyRec.Kid)
+	s.mu.Unlock()
+	return keyRec, 0, nil
 }
 
 func (s *Server) handleDirectMCP(w http.ResponseWriter, r *http.Request) {
 	if !s.isAllowedOrigin(r.Header.Get("Origin")) {
+		s.metrics.originBlocked.Add(1)
+		s.audit.Log(AuditEvent{Event: "origin_blocked", RemoteAddr: r.RemoteAddr, Detail: r.Header.Get("Origin")})
 		protocol.WriteHTTPError(w, http.StatusForbidden, protocol.NewError(protocol.ErrorParams{
 			Layer:       protocol.LayerAuth,
 			Code:        protocol.CodeSessionForbidden,
@@ -85,25 +122,158 @@ func (s *Server) handleDirectMCP(w http.ResponseWriter, r *http.Request) {
 		}))
 		return
 	}
+	s.applyDirectCORS(w, r)
 
-	keyRec, authErr := s.authenticateBearer(r)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	keyRec, authStatus, authErr := s.authenticateBearer(r)
 	if authErr != nil {
-		protocol.WriteHTTPError(w, http.StatusUnauthorized, authErr)
+		protocol.WriteHTTPError(w, authStatus, authErr)
+		return
+	}
+	if !keyRec.DirectHTTPAllowed() {
+		s.metrics.scopeDenied.Add(1)
+		s.audit.Log(AuditEvent{Event: "scope_denied", Kid: keyRec.Kid, ClientID: keyRec.ClientID, RemoteAddr: r.RemoteAddr, Detail: "directHttp"})
+		protocol.WriteHTTPError(w, http.StatusForbidden, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerAuth,
+			Code:        protocol.CodeSessionForbidden,
+			Message:     fmt.Sprintf("Key %s is not permitted to use Direct Streamable HTTP /mcp", keyRec.Kid),
+			Remediation: "Connect via yamux tunnel (`agbr mcp`) or enable scopes.allowDirectHttp in keys.json",
+		}))
+		return
+	}
+	if mode := strings.TrimSpace(r.URL.Query().Get("mode")); mode != "" && !keyRec.ModeAllowed(mode) {
+		s.metrics.scopeDenied.Add(1)
+		s.audit.Log(AuditEvent{Event: "scope_denied", Kid: keyRec.Kid, ClientID: keyRec.ClientID, RemoteAddr: r.RemoteAddr, Detail: "mode=" + mode})
+		protocol.WriteHTTPError(w, http.StatusForbidden, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerAuth,
+			Code:        protocol.CodeSessionForbidden,
+			Message:     fmt.Sprintf("Key %s is not permitted to use MCP mode %q", keyRec.Kid, mode),
+			Remediation: "Use an allowed mode or update scopes.allowedModes in keys.json",
+		}))
 		return
 	}
 
 	switch r.Method {
 	case http.MethodGet:
-		w.Header().Set("Allow", "POST, DELETE")
+		w.Header().Set("Allow", "POST, DELETE, OPTIONS")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	case http.MethodPost:
 		s.handleDirectMCPPost(w, r, keyRec)
 	case http.MethodDelete:
 		s.handleDirectMCPDelete(w, r, keyRec)
 	default:
-		w.Header().Set("Allow", "POST, DELETE")
+		w.Header().Set("Allow", "POST, DELETE, OPTIONS")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+func isDirectSessionFilesRoute(p string) (sessionID string, isUpload bool, isDownload bool) {
+	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	if len(parts) == 3 && parts[0] == "sessions" && isSingleNonEmptySegment(parts[1]) && parts[2] == "files" {
+		return parts[1], true, false
+	}
+	if len(parts) == 4 && parts[0] == "sessions" && isSingleNonEmptySegment(parts[1]) && parts[2] == "files" && isSingleNonEmptySegment(parts[3]) {
+		return parts[1], false, true
+	}
+	return "", false, false
+}
+
+func (s *Server) handleDirectFiles(w http.ResponseWriter, r *http.Request, sessionID string, isUpload, isDownload bool) {
+	if !s.isAllowedOrigin(r.Header.Get("Origin")) {
+		protocol.WriteHTTPError(w, http.StatusForbidden, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerAuth,
+			Code:        protocol.CodeSessionForbidden,
+			Message:     fmt.Sprintf("Rejected cross-origin Origin header %q on %s", r.Header.Get("Origin"), r.URL.Path),
+			Remediation: "Direct file transfer rejects browser Origin headers unless listed in GATEWAY_ALLOWED_ORIGINS",
+		}))
+		return
+	}
+	s.applyDirectCORS(w, r)
+
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	keyRec, authStatus, authErr := s.authenticateBearer(r)
+	if authErr != nil {
+		protocol.WriteHTTPError(w, authStatus, authErr)
+		return
+	}
+	if !keyRec.DirectHTTPAllowed() {
+		s.metrics.scopeDenied.Add(1)
+		protocol.WriteHTTPError(w, http.StatusForbidden, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerAuth,
+			Code:        protocol.CodeSessionForbidden,
+			Message:     fmt.Sprintf("Key %s is not permitted to use Direct Streamable HTTP /mcp", keyRec.Kid),
+			Remediation: "Connect via yamux tunnel (`agbr mcp`) or enable scopes.allowDirectHttp in keys.json",
+		}))
+		return
+	}
+
+	if isUpload && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST, OPTIONS")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if isDownload && r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET, OPTIONS")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	s.mu.Lock()
+	entry := s.directSessions[sessionID]
+	if entry != nil && entry.clientID == keyRec.ClientID {
+		entry.lastSeen = time.Now()
+	}
+	s.mu.Unlock()
+
+	if entry == nil {
+		protocol.WriteHTTPError(w, http.StatusNotFound, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerPlaywrightMCP,
+			Code:        protocol.CodeSessionNotFound,
+			Message:     fmt.Sprintf("Direct MCP session %q not found", sessionID),
+			Remediation: "Initialize a Direct MCP session via POST /mcp before uploading or downloading files",
+		}))
+		return
+	}
+	if entry.clientID != keyRec.ClientID {
+		protocol.WriteHTTPError(w, http.StatusForbidden, protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerAuth,
+			Code:        protocol.CodeSessionForbidden,
+			Message:     "Session belongs to a different clientId",
+			Remediation: "Use the same connect key that initialized this MCP session",
+		}))
+		return
+	}
+
+	if isUpload {
+		if r.ContentLength > protocol.MaxUploadFileBytes {
+			writeUploadTooLarge(w)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, protocol.MaxUploadFileBytes)
+	}
+
+	revProxy := s.newDirectMCPProxy(directProxySpec{
+		clientID: entry.clientID,
+		tunnelID: entry.tunnelID,
+		proxyURL: entry.proxyURL,
+		onResponse: func(resp *http.Response) error {
+			if resp.StatusCode == http.StatusNotFound && isUpload {
+				s.dropDirectSession(sessionID, entry.tunnelID)
+			} else {
+				s.touchDirectSession(sessionID)
+			}
+			return nil
+		},
+	})
+	revProxy.ServeHTTP(w, r)
 }
 
 func (s *Server) handleDirectMCPPost(w http.ResponseWriter, r *http.Request, keyRec auth.KeyRecord) {
@@ -143,28 +313,66 @@ func (s *Server) handleDirectMCPPost(w http.ResponseWriter, r *http.Request, key
 		clientID: entry.clientID,
 		tunnelID: entry.tunnelID,
 		proxyURL: entry.proxyURL,
-		onResponse: func(resp *http.Response) {
+		onResponse: func(resp *http.Response) error {
 			if resp.StatusCode == http.StatusNotFound {
 				s.dropDirectSession(sid, entry.tunnelID)
+			} else {
+				s.touchDirectSession(sid)
 			}
+			return nil
 		},
 	})
 	revProxy.ServeHTTP(w, r)
 }
 
+var errDirectInitRevoked = errors.New("direct session revoked during initialize")
+
 func (s *Server) handleDirectMCPInitialize(w http.ResponseWriter, r *http.Request, keyRec auth.KeyRecord) {
+	if maxSess := keyRec.MaxDirectSessionsLimit(); maxSess > 0 {
+		s.mu.RLock()
+		activeForKid := 0
+		for _, sess := range s.directSessions {
+			if sess.kid == keyRec.Kid {
+				activeForKid++
+			}
+		}
+		s.mu.RUnlock()
+		if activeForKid >= maxSess {
+			s.metrics.scopeDenied.Add(1)
+			s.audit.Log(AuditEvent{Event: "direct_session_quota_exceeded", Kid: keyRec.Kid, ClientID: keyRec.ClientID, RemoteAddr: r.RemoteAddr})
+			protocol.WriteHTTPError(w, http.StatusTooManyRequests, protocol.NewError(protocol.ErrorParams{
+				Layer:       protocol.LayerAuth,
+				Code:        protocol.CodeSessionForbidden,
+				Message:     fmt.Sprintf("Key %s reached max concurrent direct sessions limit (%d)", keyRec.Kid, maxSess),
+				Remediation: "Close an existing Direct /mcp session with DELETE /mcp or raise scopes.maxDirectSessions in keys.json",
+			}))
+			return
+		}
+	}
 	tunnelID, err := newUUIDv4()
 	if err != nil {
-		http.Error(w, "failed allocating direct session id", http.StatusInternalServerError)
+		protocol.WriteHTTPError(w, http.StatusInternalServerError, protocol.NewError(protocol.ErrorParams{
+			Layer:   protocol.LayerTransport,
+			Code:    protocol.CodeToolExecutionFailed,
+			Message: "Failed allocating direct session id",
+		}))
 		return
 	}
 	tunnelSecret, err := randomHex(32)
 	if err != nil {
-		http.Error(w, "failed allocating direct session secret", http.StatusInternalServerError)
+		protocol.WriteHTTPError(w, http.StatusInternalServerError, protocol.NewError(protocol.ErrorParams{
+			Layer:   protocol.LayerTransport,
+			Code:    protocol.CodeToolExecutionFailed,
+			Message: "Failed allocating direct session secret",
+		}))
 		return
 	}
 	if err := s.splitProxy.RegisterDirectTunnel(tunnelID, tunnelSecret); err != nil {
-		http.Error(w, "failed registering direct proxy credentials", http.StatusInternalServerError)
+		protocol.WriteHTTPError(w, http.StatusInternalServerError, protocol.NewError(protocol.ErrorParams{
+			Layer:   protocol.LayerTransport,
+			Code:    protocol.CodeToolExecutionFailed,
+			Message: "Failed registering direct proxy credentials",
+		}))
 		return
 	}
 
@@ -173,18 +381,18 @@ func (s *Server) handleDirectMCPInitialize(w http.ResponseWriter, r *http.Reques
 		clientID: keyRec.ClientID,
 		tunnelID: tunnelID,
 		proxyURL: proxyURL,
-		onResponse: func(resp *http.Response) {
+		onResponse: func(resp *http.Response) error {
 			newSID := strings.TrimSpace(resp.Header.Get(protocol.HeaderMcpSessionID))
 			if resp.StatusCode >= 400 || newSID == "" {
 				s.splitProxy.UnregisterTunnel(tunnelID)
-				return
+				return nil
 			}
 			s.mu.Lock()
 			if s.closed || s.isKidRevokedLocked(keyRec.Kid) {
 				s.mu.Unlock()
 				s.splitProxy.UnregisterTunnel(tunnelID)
 				s.scheduleTunnelTeardown(tunnelID)
-				return
+				return errDirectInitRevoked
 			}
 			s.directSessions[newSID] = &directMCPSession{
 				sessionID: newSID,
@@ -195,6 +403,9 @@ func (s *Server) handleDirectMCPInitialize(w http.ResponseWriter, r *http.Reques
 				lastSeen:  time.Now(),
 			}
 			s.mu.Unlock()
+			s.metrics.directSessionsOpened.Add(1)
+			s.audit.Log(AuditEvent{Event: "direct_session_opened", Kid: keyRec.Kid, ClientID: keyRec.ClientID, SessionID: newSID, TunnelID: tunnelID})
+			return nil
 		},
 		onError: func() {
 			s.splitProxy.UnregisterTunnel(tunnelID)
@@ -242,11 +453,13 @@ func (s *Server) handleDirectMCPDelete(w http.ResponseWriter, r *http.Request, k
 		clientID: entry.clientID,
 		tunnelID: entry.tunnelID,
 		proxyURL: entry.proxyURL,
-		onResponse: func(_ *http.Response) {
+		onResponse: func(_ *http.Response) error {
 			s.dropDirectSession(sid, entry.tunnelID)
+			return nil
 		},
 		onError: func() {
 			s.dropDirectSession(sid, entry.tunnelID)
+			s.scheduleTunnelTeardown(entry.tunnelID)
 		},
 	})
 	revProxy.ServeHTTP(w, r)
@@ -256,7 +469,7 @@ type directProxySpec struct {
 	clientID   string
 	tunnelID   string
 	proxyURL   string
-	onResponse func(*http.Response)
+	onResponse func(*http.Response) error
 	onError    func()
 }
 
@@ -266,6 +479,7 @@ func (s *Server) newDirectMCPProxy(spec directProxySpec) *httputil.ReverseProxy 
 		Transport:     s.udsTransport,
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
+			corrID := sanitizeOrMintCorrelationID(pr.In.Header.Get(protocol.HeaderCorrelationID))
 			pr.SetURL(upstreamURL)
 			pr.Out.Host = upstreamURL.Host
 			stripUntrustedAGBRHeaders(pr.Out.Header)
@@ -273,14 +487,29 @@ func (s *Server) newDirectMCPProxy(spec directProxySpec) *httputil.ReverseProxy 
 			pr.Out.Header.Set(protocol.HeaderClientID, spec.clientID)
 			pr.Out.Header.Set(protocol.HeaderTunnelID, spec.tunnelID)
 			pr.Out.Header.Set(protocol.HeaderProxyURL, spec.proxyURL)
+			pr.Out.Header.Set(protocol.HeaderCorrelationID, corrID)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if spec.onResponse != nil {
-				spec.onResponse(resp)
+				return spec.onResponse(resp)
 			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if errors.Is(err, errDirectInitRevoked) {
+				protocol.WriteHTTPError(w, http.StatusUnauthorized, protocol.NewError(protocol.ErrorParams{
+					Layer:       protocol.LayerAuth,
+					Code:        protocol.CodeKeyRevoked,
+					Message:     "Connect key was revoked during MCP session initialization",
+					Remediation: "Create a new key via agbr keys create",
+				}))
+				return
+			}
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeUploadTooLarge(w)
+				return
+			}
 			if spec.onError != nil {
 				spec.onError()
 			}
@@ -292,6 +521,14 @@ func (s *Server) newDirectMCPProxy(spec directProxySpec) *httputil.ReverseProxy 
 			}))
 		},
 	}
+}
+
+func (s *Server) touchDirectSession(sessionID string) {
+	s.mu.Lock()
+	if entry := s.directSessions[sessionID]; entry != nil {
+		entry.lastSeen = time.Now()
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) dropDirectSession(sessionID, tunnelID string) {

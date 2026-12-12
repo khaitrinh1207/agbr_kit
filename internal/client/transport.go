@@ -7,12 +7,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -31,7 +34,7 @@ const (
 	maxSSHStderrBytes     = 8192
 )
 
-// DialOptions configures opening a yamux tunnel over ssh -W or local TCP.
+// DialOptions configures opening a yamux tunnel over ssh -W, https/wss, or local TCP.
 type DialOptions struct {
 	Profile        *EffectiveProfile
 	ModeBDialer    *proxy.ModeBDialer
@@ -39,11 +42,14 @@ type DialOptions struct {
 	SSHExtraArgs   []string
 	YamuxLogOutput io.Writer
 	UpgradeTimeout time.Duration
+	ResumeTunnelID string
+	ResumeToken    string
 }
 
 // Tunnel represents an authenticated, multiplexed yamux connection to agbr-gateway.
 type Tunnel struct {
 	TunnelID    string
+	ResumeToken string
 	Client      *http.Client
 	Transport   *http.Transport
 	Session     *yamux.Session
@@ -97,7 +103,7 @@ func DialTunnel(ctx context.Context, opts DialOptions) (*Tunnel, error) {
 		upgradeTimeout = DefaultUpgradeTimeout
 	}
 
-	rawConn, sshCmd, sshDone, stderrBuf, err := openRawTransport(ctx, opts)
+	rawConn, sshCmd, sshDone, stderrBuf, epSpec, err := openRawTransport(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -107,19 +113,25 @@ func DialTunnel(ctx context.Context, opts DialOptions) (*Tunnel, error) {
 		terminateSSH(sshCmd, sshDone)
 	}
 
-	tunnelID, bufferedReader, err := performTunnelUpgrade(ctx, tunnelUpgradeParams{
-		Conn:      rawConn,
-		Profile:   prof,
-		Timeout:   upgradeTimeout,
-		StderrBuf: stderrBuf,
+	tunnelID, resumeToken, bufferedReader, err := performTunnelUpgrade(ctx, tunnelUpgradeParams{
+		Conn:           rawConn,
+		Profile:        prof,
+		Endpoint:       epSpec,
+		ResumeTunnelID: opts.ResumeTunnelID,
+		ResumeToken:    opts.ResumeToken,
+		Timeout:        upgradeTimeout,
+		StderrBuf:      stderrBuf,
 	})
 	if err != nil {
 		cleanupOnErr()
 		return nil, err
 	}
 
-	bufConn := protocol.NewBufferedConn(rawConn, bufferedReader)
-	yamuxSess, err := yamux.Client(bufConn, protocol.NewYamuxConfig(logOutput))
+	var streamConn net.Conn = protocol.NewBufferedConn(rawConn, bufferedReader)
+	if epSpec.useWS {
+		streamConn = protocol.NewWSConn(streamConn, true)
+	}
+	yamuxSess, err := yamux.Client(streamConn, protocol.NewYamuxConfig(logOutput))
 	if err != nil {
 		cleanupOnErr()
 		return nil, protocol.NewError(protocol.ErrorParams{
@@ -143,13 +155,14 @@ func DialTunnel(ctx context.Context, opts DialOptions) (*Tunnel, error) {
 
 	tun := &Tunnel{
 		TunnelID:    tunnelID,
+		ResumeToken: resumeToken,
 		Client:      &http.Client{Transport: transport},
 		Transport:   transport,
 		Session:     yamuxSess,
 		ModeBDialer: modeBDialer,
 		ctx:         tunCtx,
 		cancel:      tunCancel,
-		rawConn:     rawConn,
+		rawConn:     streamConn,
 		sshCmd:      sshCmd,
 		sshDone:     sshDone,
 		done:        make(chan struct{}),
@@ -285,11 +298,137 @@ func (t *Tunnel) acceptModeBStreams() {
 	}
 }
 
-func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cmd, <-chan struct{}, *boundedBuffer, error) {
+type endpointSpec struct {
+	hostHeader string
+	path       string
+	useWS      bool
+}
+
+func parseHTTPSEndpoint(rawURL string) (dialAddr, serverName string, useTLS bool, spec endpointSpec, err error) {
+	u, parseErr := url.Parse(strings.TrimSpace(rawURL))
+	if parseErr != nil {
+		return "", "", false, endpointSpec{}, fmt.Errorf("invalid endpoint URL %q: %w", rawURL, parseErr)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := u.Hostname()
+	if host == "" {
+		return "", "", false, endpointSpec{}, fmt.Errorf("endpoint URL %q missing host", rawURL)
+	}
+	switch scheme {
+	case "https", "wss":
+		useTLS = true
+	case "http", "ws":
+		if !proxy.IsLoopbackHost(host) {
+			return "", "", false, endpointSpec{}, fmt.Errorf("plaintext %s:// is only allowed for loopback hosts (use https:// or wss://)", scheme)
+		}
+	default:
+		return "", "", false, endpointSpec{}, fmt.Errorf("unsupported endpoint scheme %q (expected https:// or wss://)", u.Scheme)
+	}
+	useWS := scheme == "wss" || scheme == "ws"
+	port := u.Port()
+	if port == "" {
+		if useTLS {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	prefix := strings.TrimRight(u.Path, "/")
+	defaultSuffix := protocol.TunnelUpgradePath
+	if useWS {
+		defaultSuffix = protocol.TunnelWSUpgradePath
+	}
+	reqPath := prefix
+	if !strings.HasSuffix(prefix, protocol.TunnelUpgradePath) && !strings.HasSuffix(prefix, protocol.TunnelWSUpgradePath) {
+		reqPath = prefix + defaultSuffix
+	}
+	hostHeader := u.Host
+	if hostHeader == "" {
+		hostHeader = net.JoinHostPort(host, port)
+	}
+	return net.JoinHostPort(host, port), host, useTLS, endpointSpec{
+		hostHeader: hostHeader,
+		path:       reqPath,
+		useWS:      useWS,
+	}, nil
+}
+
+func buildClientTLSConfig(serverName, caFile, certFile, keyFile string) (*tls.Config, error) {
+	cfg := &tls.Config{
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"}, // Required for HTTP/1.1 Upgrade (agbr-yamux/1 and WebSocket).
+	}
+	if strings.TrimSpace(caFile) != "" {
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("read TLS CA file %s: %w", caFile, err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("no valid CA certificates in %s", caFile)
+		}
+		cfg.RootCAs = pool
+	}
+	if strings.TrimSpace(certFile) != "" || strings.TrimSpace(keyFile) != "" {
+		if strings.TrimSpace(certFile) == "" || strings.TrimSpace(keyFile) == "" {
+			return nil, errors.New("both tlsClientCert and tlsClientKey must be configured for mTLS")
+		}
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load client mTLS keypair: %w", err)
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	}
+	return cfg, nil
+}
+
+func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cmd, <-chan struct{}, *boundedBuffer, endpointSpec, error) {
 	prof := opts.Profile.Profile
 	port := prof.RemotePort
 	if port <= 0 {
 		port = DefaultRemotePort
+	}
+
+	if prof.Transport == TransportHTTPS {
+		dialAddr, serverName, useTLS, spec, err := parseHTTPSEndpoint(prof.EndpointURL)
+		if err != nil {
+			return nil, nil, nil, nil, endpointSpec{}, protocol.NewError(protocol.ErrorParams{
+				Layer:       protocol.LayerTransport,
+				Code:        protocol.CodeTunnelClosed,
+				Message:     err.Error(),
+				Remediation: "Pass a valid https:// or wss:// gateway URL",
+			})
+		}
+		d := &net.Dialer{Timeout: 10 * time.Second}
+		var conn net.Conn
+		if useTLS {
+			tlsCfg, tlsErr := buildClientTLSConfig(serverName, prof.TLSCAFile, prof.TLSClientCert, prof.TLSClientKey)
+			if tlsErr != nil {
+				return nil, nil, nil, nil, endpointSpec{}, protocol.NewError(protocol.ErrorParams{
+					Layer:       protocol.LayerTransport,
+					Code:        protocol.CodeTunnelClosed,
+					Message:     tlsErr.Error(),
+					Remediation: "Verify TLS CA / client certificate paths",
+				})
+			}
+			tlsDialer := &tls.Dialer{NetDialer: d, Config: tlsCfg}
+			conn, err = tlsDialer.DialContext(ctx, "tcp", dialAddr)
+		} else {
+			conn, err = d.DialContext(ctx, "tcp", dialAddr)
+		}
+		if err != nil {
+			return nil, nil, nil, nil, endpointSpec{}, protocol.NewError(protocol.ErrorParams{
+				Layer:       protocol.LayerTransport,
+				Code:        protocol.CodeTunnelClosed,
+				Message:     fmt.Sprintf("Failed to connect to %s: %v", prof.EndpointURL, err),
+				Remediation: "Verify gateway reachability, DNS, TLS certificate, and GATEWAY_ALLOWED_HOSTS",
+			})
+		}
+		return conn, nil, nil, nil, spec, nil
 	}
 
 	if prof.Transport == TransportLocal {
@@ -297,14 +436,14 @@ func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cm
 		d := &net.Dialer{Timeout: 10 * time.Second}
 		conn, err := d.DialContext(ctx, "tcp", addr)
 		if err != nil {
-			return nil, nil, nil, nil, protocol.NewError(protocol.ErrorParams{
+			return nil, nil, nil, nil, endpointSpec{}, protocol.NewError(protocol.ErrorParams{
 				Layer:       protocol.LayerTransport,
 				Code:        protocol.CodeLocalConnectFailed,
 				Message:     fmt.Sprintf("Failed to connect to local agbr-gateway at %s: %v", addr, err),
 				Remediation: "Start the local stack with `agbr start` or `docker compose up -d`",
 			})
 		}
-		return conn, nil, nil, nil, nil
+		return conn, nil, nil, nil, endpointSpec{hostHeader: fmt.Sprintf("127.0.0.1:%d", port), path: protocol.TunnelUpgradePath}, nil
 	}
 
 	sshBin := strings.TrimSpace(opts.SSHBinary)
@@ -313,15 +452,19 @@ func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cm
 	}
 	args := []string{
 		"-W", fmt.Sprintf("127.0.0.1:%d", port),
+	}
+	// Place caller-supplied --ssh-opt / AGBR_SSH_OPTS before defaults so OpenSSH's
+	// first-match-wins option resolution honors user overrides (e.g. ConnectTimeout, ServerAliveInterval).
+	args = append(args, opts.SSHExtraArgs...)
+	args = append(args,
 		"-o", "BatchMode=yes",
 		"-o", "Compression=no",
 		"-o", "IPQoS=throughput",
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
 		"-o", "ConnectTimeout=10",
-	}
-	args = append(args, opts.SSHExtraArgs...)
-	args = append(args, "--", prof.SSHTarget)
+		"--", prof.SSHTarget,
+	)
 
 	// Do not bind cmd lifecycle to dial ctx because the ssh tunnel outlives the handshake context.
 	cmd := exec.Command(sshBin, args...)
@@ -332,13 +475,13 @@ func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cm
 	// is still draining an immediate error response (e.g. 401 key_revoked).
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("ssh stdin pipe: %w", err)
+		return nil, nil, nil, nil, endpointSpec{}, fmt.Errorf("ssh stdin pipe: %w", err)
 	}
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdinR.Close()
 		_ = stdinW.Close()
-		return nil, nil, nil, nil, fmt.Errorf("ssh stdout pipe: %w", err)
+		return nil, nil, nil, nil, endpointSpec{}, fmt.Errorf("ssh stdout pipe: %w", err)
 	}
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
@@ -350,7 +493,7 @@ func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cm
 		_ = stdinW.Close()
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
-		return nil, nil, nil, nil, protocol.NewError(protocol.ErrorParams{
+		return nil, nil, nil, nil, endpointSpec{}, protocol.NewError(protocol.ErrorParams{
 			Layer:       protocol.LayerTransport,
 			Code:        protocol.CodeSSHConnectFailed,
 			Message:     fmt.Sprintf("Failed to spawn %s: %v", sshBin, err),
@@ -367,44 +510,77 @@ func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cm
 		_ = cmd.Wait()
 		close(sshDone)
 	}()
-	return protocol.NewStdioConn(stdoutR, stdinW, prof.SSHTarget), cmd, sshDone, stderrBuf, nil
+	return protocol.NewStdioConn(stdoutR, stdinW, prof.SSHTarget), cmd, sshDone, stderrBuf, endpointSpec{
+		hostHeader: fmt.Sprintf("127.0.0.1:%d", port),
+		path:       protocol.TunnelUpgradePath,
+	}, nil
 }
 
 type tunnelUpgradeParams struct {
-	Conn      net.Conn
-	Profile   *EffectiveProfile
-	Timeout   time.Duration
-	StderrBuf *boundedBuffer
+	Conn           net.Conn
+	Profile        *EffectiveProfile
+	Endpoint       endpointSpec
+	ResumeTunnelID string
+	ResumeToken    string
+	Timeout        time.Duration
+	StderrBuf      *boundedBuffer
 }
 
-func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (string, *bufio.Reader, error) {
+func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (string, string, *bufio.Reader, error) {
 	prof := params.Profile
 	rawConn := params.Conn
 	port := prof.Profile.RemotePort
 	if port <= 0 {
 		port = DefaultRemotePort
 	}
-	upgradeReq := fmt.Sprintf(
-		"GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: Upgrade\r\nUpgrade: %s\r\nAuthorization: Bearer %s\r\n%s: %d\r\nContent-Length: 0\r\n\r\n",
-		protocol.TunnelUpgradePath,
-		port,
-		protocol.TunnelUpgradeHeader,
-		prof.Profile.ConnectKey,
-		protocol.HeaderProtocolVersion,
-		protocol.ProtocolVersion,
-	)
+	hostHeader := params.Endpoint.hostHeader
+	if hostHeader == "" {
+		hostHeader = fmt.Sprintf("127.0.0.1:%d", port)
+	}
+	reqPath := params.Endpoint.path
+	if reqPath == "" {
+		reqPath = protocol.TunnelUpgradePath
+	}
+
+	var reqBuf strings.Builder
+	wsKey := ""
+	if params.Endpoint.useWS {
+		var keyErr error
+		wsKey, keyErr = protocol.GenerateWebSocketKey()
+		if keyErr != nil {
+			return "", "", nil, fmt.Errorf("generate websocket key: %w", keyErr)
+		}
+		fmt.Fprintf(&reqBuf,
+			"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nAuthorization: Bearer %s\r\n%s: %d\r\n",
+			reqPath, hostHeader, wsKey, prof.Profile.ConnectKey, protocol.HeaderProtocolVersion, protocol.ProtocolVersion,
+		)
+	} else {
+		fmt.Fprintf(&reqBuf,
+			"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: %s\r\nAuthorization: Bearer %s\r\n%s: %d\r\nContent-Length: 0\r\n",
+			reqPath, hostHeader, protocol.TunnelUpgradeHeader, prof.Profile.ConnectKey, protocol.HeaderProtocolVersion, protocol.ProtocolVersion,
+		)
+	}
+	if strings.TrimSpace(params.ResumeTunnelID) != "" && strings.TrimSpace(params.ResumeToken) != "" {
+		fmt.Fprintf(&reqBuf, "%s: %s\r\n%s: %s\r\n",
+			protocol.HeaderTunnelID, strings.TrimSpace(params.ResumeTunnelID),
+			protocol.HeaderResumeToken, strings.TrimSpace(params.ResumeToken),
+		)
+	}
+	reqBuf.WriteString("\r\n")
+	upgradeReq := reqBuf.String()
 
 	type upgradeResult struct {
-		tunnelID string
-		reader   *bufio.Reader
-		err      error
+		tunnelID    string
+		resumeToken string
+		reader      *bufio.Reader
+		err         error
 	}
 	resCh := make(chan upgradeResult, 1)
 
 	go func() {
 		_, writeErr := io.WriteString(rawConn, upgradeReq)
 		br := bufio.NewReader(rawConn)
-		dummyReq, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1"+protocol.TunnelUpgradePath, nil)
+		dummyReq, _ := http.NewRequest(http.MethodGet, "http://"+hostHeader+reqPath, nil)
 		resp, readErr := http.ReadResponse(br, dummyReq)
 		if readErr != nil {
 			if writeErr != nil {
@@ -424,7 +600,18 @@ func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (stri
 			resCh <- upgradeResult{err: wrapTransportErr(prof.Profile.Transport, params.StderrBuf, writeErr)}
 			return
 		}
-		if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), protocol.TunnelUpgradeHeader) {
+		if params.Endpoint.useWS {
+			if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "websocket") ||
+				strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != protocol.ComputeWebSocketAccept(wsKey) {
+				resCh <- upgradeResult{err: protocol.NewError(protocol.ErrorParams{
+					Layer:       protocol.LayerTransport,
+					Code:        protocol.CodeProtocolMismatch,
+					Message:     "Invalid RFC 6455 WebSocket upgrade response from gateway",
+					Remediation: "Ensure both client and server run matching agbr-kit versions and reverse proxy forwards WebSocket upgrades",
+				})}
+				return
+			}
+		} else if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), protocol.TunnelUpgradeHeader) {
 			resCh <- upgradeResult{err: protocol.NewError(protocol.ErrorParams{
 				Layer:       protocol.LayerTransport,
 				Code:        protocol.CodeProtocolMismatch,
@@ -443,7 +630,11 @@ func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (stri
 			})}
 			return
 		}
-		resCh <- upgradeResult{tunnelID: tunnelID, reader: br}
+		resCh <- upgradeResult{
+			tunnelID:    tunnelID,
+			resumeToken: strings.TrimSpace(resp.Header.Get(protocol.HeaderResumeToken)),
+			reader:      br,
+		}
 	}()
 
 	timer := time.NewTimer(params.Timeout)
@@ -451,13 +642,13 @@ func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (stri
 
 	select {
 	case res := <-resCh:
-		return res.tunnelID, res.reader, res.err
+		return res.tunnelID, res.resumeToken, res.reader, res.err
 	case <-ctx.Done():
 		_ = rawConn.Close()
-		return "", nil, ctx.Err()
+		return "", "", nil, ctx.Err()
 	case <-timer.C:
 		_ = rawConn.Close()
-		return "", nil, wrapTransportErr(prof.Profile.Transport, params.StderrBuf, fmt.Errorf("tunnel upgrade timed out after %s", params.Timeout))
+		return "", "", nil, wrapTransportErr(prof.Profile.Transport, params.StderrBuf, fmt.Errorf("tunnel upgrade timed out after %s", params.Timeout))
 	}
 }
 

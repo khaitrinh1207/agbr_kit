@@ -23,6 +23,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 	"github.com/khaitrinh1207/agbr_kit/internal/auth"
+	"github.com/khaitrinh1207/agbr_kit/internal/client"
 	"github.com/khaitrinh1207/agbr_kit/internal/gateway"
 	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
 	"github.com/khaitrinh1207/agbr_kit/internal/proxy"
@@ -1111,4 +1112,375 @@ func TestGatewayLiveHeartbeatSyncsDirectSessionLastSeenScopedToOwner(t *testing.
 	if waitPostResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected gateway to reject POST /api/live/takeover-wait/:id with 404, got %d", waitPostResp.StatusCode)
 	}
+}
+
+func TestDirectHTTPCORSAndSessionFilesTransfer(t *testing.T) {
+	tmpDir := t.TempDir()
+	keyPath := filepath.Join(tmpDir, "keys.json")
+	aliceKey, _, err := auth.Add(keyPath, "client-alice", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobKey, _, err := auth.Add(keyPath, "client-bob", "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := auth.LoadKeystore(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "agbr-direct-files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "browser.sock")
+	udsLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udsLn.Close()
+
+	udsSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/mcp":
+				w.Header().Set(protocol.HeaderMcpSessionID, "sess-direct-1")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/sessions/sess-direct-1/files":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"remotePath":"/run/agbr-files/sess-direct-1/uploads/a.txt","handleId":"upload-1","name":%q,"sizeBytes":4,"sha256":"abcd"}`, r.Header.Get(protocol.HeaderFilename))
+			case r.Method == http.MethodGet && r.URL.Path == "/sessions/sess-direct-1/files/report.csv":
+				w.Header().Set("Content-Type", "text/csv")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("a,b\n"))
+			default:
+				w.WriteHeader(http.StatusNoContent)
+			}
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = udsSrv.Serve(udsLn) }()
+	defer udsSrv.Close()
+
+	sp := proxy.NewSplitProxy(proxy.SplitProxyConfig{})
+	gw, err := gateway.NewServer(gateway.ServerConfig{
+		Keystore:        ks,
+		SplitProxy:      sp,
+		BrowserSockPath: sockPath,
+		ProxyAdvertise:  "agbr-gateway:3128",
+		AllowedOrigins:  []string{"https://app.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	gwTS := httptest.NewServer(gw)
+	defer gwTS.Close()
+
+	// 1. CORS OPTIONS preflight succeeds WITHOUT Authorization for allowed Origin and fails 403 for disallowed Origin.
+	optOK, _ := http.NewRequest(http.MethodOptions, gwTS.URL+"/mcp", nil)
+	optOK.Header.Set("Origin", "https://app.example.com")
+	optResp, err := http.DefaultClient.Do(optOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = optResp.Body.Close()
+	if optResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 for allowed CORS preflight, got %d", optResp.StatusCode)
+	}
+	if optResp.Header.Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("missing Access-Control-Allow-Origin header: %v", optResp.Header)
+	}
+	if !strings.Contains(optResp.Header.Get("Access-Control-Expose-Headers"), "Mcp-Session-Id") {
+		t.Fatalf("missing Mcp-Session-Id in Access-Control-Expose-Headers: %v", optResp.Header)
+	}
+
+	optBad, _ := http.NewRequest(http.MethodOptions, gwTS.URL+"/mcp", nil)
+	optBad.Header.Set("Origin", "https://evil.example")
+	optBadResp, err := http.DefaultClient.Do(optBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = optBadResp.Body.Close()
+	if optBadResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed CORS preflight, got %d", optBadResp.StatusCode)
+	}
+
+	// 2. Initialize Direct session as Alice with allowed Origin -> verify CORS header + file upload/download.
+	initReq, _ := http.NewRequest(http.MethodPost, gwTS.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+	initReq.Header.Set("Authorization", "Bearer "+aliceKey)
+	initReq.Header.Set("Origin", "https://app.example.com")
+	initResp, err := http.DefaultClient.Do(initReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = initResp.Body.Close()
+	if initResp.StatusCode != http.StatusOK || initResp.Header.Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("unexpected Direct init response: status=%d cors=%q", initResp.StatusCode, initResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	upReq, _ := http.NewRequest(http.MethodPost, gwTS.URL+"/sessions/sess-direct-1/files", strings.NewReader("data"))
+	upReq.Header.Set("Authorization", "Bearer "+aliceKey)
+	upReq.Header.Set(protocol.HeaderFilename, "note.txt")
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for Direct file upload, got %d", upResp.StatusCode)
+	}
+
+	dlReq, _ := http.NewRequest(http.MethodGet, gwTS.URL+"/sessions/sess-direct-1/files/report.csv", nil)
+	dlReq.Header.Set("Authorization", "Bearer "+aliceKey)
+	dlResp, err := http.DefaultClient.Do(dlReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlBody, _ := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK || string(dlBody) != "a,b\n" {
+		t.Fatalf("unexpected Direct download: status=%d body=%q", dlResp.StatusCode, string(dlBody))
+	}
+
+	// 3. Cross-client Bob MUST get 403 Forbidden on Alice's Direct session files.
+	bobReq, _ := http.NewRequest(http.MethodGet, gwTS.URL+"/sessions/sess-direct-1/files/report.csv", nil)
+	bobReq.Header.Set("Authorization", "Bearer "+bobKey)
+	bobResp, err := http.DefaultClient.Do(bobReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bobResp.Body.Close()
+	if bobResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-client Direct download, got %d", bobResp.StatusCode)
+	}
+}
+
+func TestWave4WSTunnelResumeScopesMetricsRateLimitAndAudit(t *testing.T) {
+	tmpDir := t.TempDir()
+	keyPath := filepath.Join(tmpDir, "keys.json")
+	fullKey, _, err := auth.Add(keyPath, "client-full", "full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowFalse := false
+	scopedKey, _, err := auth.AddOwned(keyPath, auth.AddKeyOptions{
+		ClientID: "client-scoped",
+		Label:    "scoped",
+		Owner:    auth.DefaultKeystoreOwner,
+		Scopes: &auth.KeyScopes{
+			AllowDirectHTTP: &allowFalse,
+			AllowModeB:      &allowFalse,
+			MaxTunnels:      1,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := auth.LoadKeystore(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "agbr-w4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "browser.sock")
+	udsLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udsLn.Close()
+
+	var deletedTunnels atomic.Int32
+	udsSrv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/internal/health":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true,"playwrightVersion":"1.65.2"}`))
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/internal/tunnels/"):
+				deletedTunnels.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}),
+	}
+	go func() { _ = udsSrv.Serve(udsLn) }()
+	defer udsSrv.Close()
+
+	var auditBuf bytes.Buffer
+	var auditMu sync.Mutex
+	auditWriter := &syncBuffer{buf: &auditBuf, mu: &auditMu}
+
+	gw, err := gateway.NewServer(gateway.ServerConfig{
+		Keystore:           ks,
+		SplitProxy:         proxy.NewSplitProxy(proxy.SplitProxyConfig{}),
+		BrowserSockPath:    sockPath,
+		TunnelResumeGrace:  2 * time.Second,
+		AuditOutput:        auditWriter,
+		AuthMaxFailsPerMin: 2,
+		YamuxLogOutput:     io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	gwTS := httptest.NewServer(gw)
+	defer gwTS.Close()
+
+	// 1. Dial over ws:// (/v1/tunnel-ws) and verify Tunnel Resume preserves tunnelId without deleting browser sessions.
+	wsURL := "ws://" + strings.TrimPrefix(gwTS.URL, "http://") + protocol.TunnelWSUpgradePath
+	effFull := &client.EffectiveProfile{
+		Name: "ws-full",
+		Profile: client.Profile{
+			Transport:   client.TransportHTTPS,
+			EndpointURL: wsURL,
+			ConnectKey:  fullKey,
+			AllowPorts:  []int{80, 443},
+		},
+		AllowPorts: []int{80, 443},
+	}
+	tun1, err := client.DialTunnel(context.Background(), client.DialOptions{
+		Profile:        effFull,
+		YamuxLogOutput: io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("ws DialTunnel #1: %v", err)
+	}
+	if tun1.ResumeToken == "" {
+		t.Fatal("expected non-empty ResumeToken when TunnelResumeGrace > 0")
+	}
+	h1, err := tun1.FetchHealth(context.Background())
+	if err != nil || !h1.OK {
+		t.Fatalf("FetchHealth over ws tunnel failed: h=%+v err=%v", h1, err)
+	}
+	origID := tun1.TunnelID
+	origTok := tun1.ResumeToken
+	_ = tun1.Close()
+	time.Sleep(80 * time.Millisecond)
+	if deletedTunnels.Load() != 0 {
+		t.Fatalf("expected 0 tunnel deletions during resume grace window, got %d", deletedTunnels.Load())
+	}
+
+	tun2, err := client.DialTunnel(context.Background(), client.DialOptions{
+		Profile:        effFull,
+		ResumeTunnelID: origID,
+		ResumeToken:    origTok,
+		YamuxLogOutput: io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("ws DialTunnel resume: %v", err)
+	}
+	if tun2.TunnelID != origID {
+		t.Fatalf("resumed tunnelId=%q, want %q", tun2.TunnelID, origID)
+	}
+	if h2, err := tun2.FetchHealth(context.Background()); err != nil || !h2.OK {
+		t.Fatalf("FetchHealth after resume failed: h=%+v err=%v", h2, err)
+	}
+	_ = tun2.Close()
+
+	// 2. Scoped key: Direct HTTP denied (403), Mode B denied (403), 2nd concurrent tunnel denied (429).
+	directReq, _ := http.NewRequest(http.MethodPost, gwTS.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+	directReq.Header.Set("Authorization", "Bearer "+scopedKey)
+	directResp, err := http.DefaultClient.Do(directReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = directResp.Body.Close()
+	if directResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for scoped key on Direct /mcp, got %d", directResp.StatusCode)
+	}
+
+	effScoped := &client.EffectiveProfile{
+		Name: "scoped",
+		Profile: client.Profile{
+			Transport:   client.TransportHTTPS,
+			EndpointURL: wsURL,
+			ConnectKey:  scopedKey,
+			AllowPorts:  []int{80, 443},
+		},
+		AllowPorts: []int{80, 443},
+	}
+	sTun1, err := client.DialTunnel(context.Background(), client.DialOptions{Profile: effScoped, YamuxLogOutput: io.Discard})
+	if err != nil {
+		t.Fatalf("scoped DialTunnel #1: %v", err)
+	}
+	defer sTun1.Close()
+
+	if err := sTun1.UpdateVPNRules(context.Background(), client.VPNRuleSet{Domains: []string{"app.internal"}, AllowPorts: []int{80, 443}}); err == nil {
+		t.Fatal("expected Mode B vpnDomains update to fail for AllowModeB=false key")
+	}
+	if _, err := client.DialTunnel(context.Background(), client.DialOptions{Profile: effScoped, YamuxLogOutput: io.Discard}); err == nil {
+		t.Fatal("expected 2nd concurrent tunnel for MaxTunnels=1 key to fail")
+	}
+
+	// 3. /metrics loopback-only enforcement and Prometheus output.
+	mResp, err := http.Get(gwTS.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	if mResp.StatusCode != http.StatusOK || !strings.Contains(string(mBody), `agbr_gateway_auth_total{outcome="success"}`) || !strings.Contains(string(mBody), `agbr_gateway_tunnels_total{event="resumed"} 1`) {
+		t.Fatalf("unexpected /metrics response: status=%d body=%s", mResp.StatusCode, string(mBody))
+	}
+	extMetricsReq, _ := http.NewRequest(http.MethodGet, gwTS.URL+"/metrics", nil)
+	extMetricsReq.Host = "evil.example.com"
+	extMetricsResp, err := http.DefaultClient.Do(extMetricsReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = extMetricsResp.Body.Close()
+	if extMetricsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for external Host on /metrics, got %d", extMetricsResp.StatusCode)
+	}
+
+	// 4. Auth rate limiter: 2 failures allowed, 3rd returns 429.
+	for i := 0; i < 3; i++ {
+		badReq, _ := http.NewRequest(http.MethodPost, gwTS.URL+"/mcp", strings.NewReader(`{}`))
+		badReq.Header.Set("Authorization", "Bearer agbr_v1_badkid_badsecret")
+		badResp, err := http.DefaultClient.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = badResp.Body.Close()
+		if i < 2 && badResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, badResp.StatusCode)
+		}
+		if i == 2 && badResp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("attempt 3: expected 429 rate limit, got %d", badResp.StatusCode)
+		}
+	}
+
+	// 5. Audit log recorded events and never leaked raw connect keys.
+	auditMu.Lock()
+	auditStr := auditBuf.String()
+	auditMu.Unlock()
+	if !strings.Contains(auditStr, `"event":"tunnel_opened"`) || !strings.Contains(auditStr, `"event":"tunnel_resumed"`) || !strings.Contains(auditStr, `"event":"auth_rate_limited"`) {
+		t.Fatalf("audit log missing expected events:\n%s", auditStr)
+	}
+	if strings.Contains(auditStr, fullKey) || strings.Contains(auditStr, scopedKey) {
+		t.Fatal("audit log MUST never contain raw connect keys")
+	}
+}
+
+type syncBuffer struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
 }

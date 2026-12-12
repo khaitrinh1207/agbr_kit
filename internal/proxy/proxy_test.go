@@ -755,3 +755,225 @@ func TestSplitProxyConnectYamuxHalfCloseSurvivesSlowResponse(t *testing.T) {
 		t.Fatalf("got %q, want %q (yamux half-close must not kill >2s responses)", string(got), "SLOW_OK:PING_SLOW")
 	}
 }
+
+func TestDirectDomainAllowDenyAndEgressProxy(t *testing.T) {
+	t.Parallel()
+
+	// Local backend target (allowed via test-only DirectAllowCIDRs for loopback testing).
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "BACKEND_OK")
+	}))
+	defer targetSrv.Close()
+	targetURL, _ := url.Parse(targetSrv.URL)
+	targetPort := 80
+	_, _ = fmt.Sscanf(targetURL.Port(), "%d", &targetPort)
+
+	allowLoopback, err := proxy.ParseCIDRList([]string{"127.0.0.0/8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. DIRECT_ALLOW_DOMAINS and DIRECT_DENY_DOMAINS enforcement.
+	spDomains := proxy.NewSplitProxy(proxy.SplitProxyConfig{
+		DirectDialer: proxy.NewPinnedDialer(proxy.PinnedDialerConfig{
+			Policy:       proxy.NewDirectSSRFPolicy(allowLoopback),
+			AllowPorts:   []int{targetPort},
+			AllowDomains: []string{"allowed.test"},
+			DenyDomains:  []string{"blocked.allowed.test"},
+			Resolver: staticResolver{records: map[string][]netip.Addr{
+				"allowed.test":         {netip.MustParseAddr("127.0.0.1")},
+				"blocked.allowed.test": {netip.MustParseAddr("127.0.0.1")},
+				"other.test":           {netip.MustParseAddr("127.0.0.1")},
+			}},
+		}),
+	})
+	if err := spDomains.RegisterDirectTunnel("t1", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	domainProxySrv := httptest.NewServer(spDomains)
+	defer domainProxySrv.Close()
+
+	makeClient := func(proxyURLStr string) *http.Client {
+		pURL, _ := url.Parse(proxyURLStr)
+		pURL.User = url.UserPassword("t1", "s1")
+		return &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pURL)}}
+	}
+	dc := makeClient(domainProxySrv.URL)
+
+	respOK, err := dc.Get(fmt.Sprintf("http://allowed.test:%d/", targetPort))
+	if err != nil {
+		t.Fatalf("allowed.test failed: %v", err)
+	}
+	bodyOK, _ := io.ReadAll(respOK.Body)
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK || string(bodyOK) != "BACKEND_OK" {
+		t.Fatalf("allowed.test status=%d body=%q", respOK.StatusCode, string(bodyOK))
+	}
+	for _, deniedHost := range []string{"blocked.allowed.test", "other.test"} {
+		respDeny, err := dc.Get(fmt.Sprintf("http://%s:%d/", deniedHost, targetPort))
+		if err != nil {
+			t.Fatalf("%s request error: %v", deniedHost, err)
+		}
+		_ = respDeny.Body.Close()
+		if respDeny.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s, got %d", deniedHost, respDeny.StatusCode)
+		}
+	}
+
+	// 2. Upstream HTTP CONNECT EgressProxy with Basic Auth.
+	var proxySawAuth string
+	upstreamHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		proxySawAuth = r.Header.Get("Proxy-Authorization")
+		dialAddr := r.Host
+		if strings.HasPrefix(dialAddr, "via-egress.test:") {
+			dialAddr = targetURL.Host
+		}
+		upstreamConn, dialErr := net.DialTimeout("tcp", dialAddr, 3*time.Second)
+		if dialErr != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		hj, _ := w.(http.Hijacker)
+		clientConn, bufRW, _ := hj.Hijack()
+		_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		go func() {
+			defer upstreamConn.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(upstreamConn, bufRW)
+		}()
+		_, _ = io.Copy(clientConn, upstreamConn)
+		_ = upstreamConn.Close()
+		_ = clientConn.Close()
+	}))
+	defer upstreamHTTP.Close()
+
+	egressCfg, err := proxy.ParseEgressProxyURL(strings.Replace(upstreamHTTP.URL, "http://", "http://user:pass@", 1))
+	if err != nil {
+		t.Fatalf("ParseEgressProxyURL http: %v", err)
+	}
+	spEgress := proxy.NewSplitProxy(proxy.SplitProxyConfig{
+		DirectDialer: proxy.NewPinnedDialer(proxy.PinnedDialerConfig{
+			Policy:      proxy.NewDirectSSRFPolicy(allowLoopback),
+			AllowPorts:  []int{targetPort},
+			EgressProxy: egressCfg,
+			Resolver: staticResolver{records: map[string][]netip.Addr{
+				"via-egress.test": {netip.MustParseAddr("127.0.0.1")},
+				"private-imds":    {netip.MustParseAddr("169.254.169.254")},
+			}},
+		}),
+	})
+	if err := spEgress.RegisterDirectTunnel("t1", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	egressProxySrv := httptest.NewServer(spEgress)
+	defer egressProxySrv.Close()
+
+	ec := makeClient(egressProxySrv.URL)
+	respEgress, err := ec.Get(fmt.Sprintf("http://via-egress.test:%d/", targetPort))
+	if err != nil {
+		t.Fatalf("via-egress.test failed: %v", err)
+	}
+	bodyEgress, _ := io.ReadAll(respEgress.Body)
+	_ = respEgress.Body.Close()
+	if respEgress.StatusCode != http.StatusOK || string(bodyEgress) != "BACKEND_OK" {
+		t.Fatalf("egress proxy status=%d body=%q", respEgress.StatusCode, string(bodyEgress))
+	}
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:pass"))
+	if proxySawAuth != wantAuth {
+		t.Fatalf("upstream proxy auth=%q, want %q", proxySawAuth, wantAuth)
+	}
+
+	// SSRF check must still block IMDS even when EgressProxy is configured.
+	respIMDS, err := ec.Get(fmt.Sprintf("http://private-imds:%d/", targetPort))
+	if err != nil {
+		t.Fatalf("private-imds error: %v", err)
+	}
+	_ = respIMDS.Body.Close()
+	if respIMDS.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 SSRF block for IMDS via EgressProxy, got %d", respIMDS.StatusCode)
+	}
+
+	// 3. Upstream SOCKS5 EgressProxy handshake.
+	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksLn.Close()
+	go func() {
+		for {
+			c, accErr := socksLn.Accept()
+			if accErr != nil {
+				return
+			}
+			go handleTestSOCKS5(c)
+		}
+	}()
+	socksCfg, err := proxy.ParseEgressProxyURL("socks5h://" + socksLn.Addr().String())
+	if err != nil {
+		t.Fatalf("ParseEgressProxyURL socks5h: %v", err)
+	}
+	if targetPort <= 0 || targetPort > 65535 {
+		t.Fatalf("unexpected targetPort %d", targetPort)
+	}
+	conn, err := socksCfg.DialTarget(context.Background(), "127.0.0.1", uint16(targetPort), 3*time.Second) //nolint:gosec // Bounded 1..65535 above.
+	if err != nil {
+		t.Fatalf("SOCKS5 DialContext failed: %v", err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+	rawResp, err := io.ReadAll(conn)
+	if err != nil || !strings.Contains(string(rawResp), "BACKEND_OK") {
+		t.Fatalf("SOCKS5 response unexpected: err=%v body=%q", err, string(rawResp))
+	}
+}
+
+func handleTestSOCKS5(c net.Conn) {
+	defer c.Close()
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(c, hdr); err != nil {
+		return
+	}
+	methods := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(c, methods); err != nil {
+		return
+	}
+	_, _ = c.Write([]byte{0x05, 0x00})
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(c, req); err != nil {
+		return
+	}
+	var host string
+	switch req[3] {
+	case 0x01:
+		ip := make([]byte, 4)
+		_, _ = io.ReadFull(c, ip)
+		host = net.IP(ip).String()
+	case 0x03:
+		l := make([]byte, 1)
+		_, _ = io.ReadFull(c, l)
+		dom := make([]byte, int(l[0]))
+		_, _ = io.ReadFull(c, dom)
+		host = string(dom)
+	default:
+		return
+	}
+	pBuf := make([]byte, 2)
+	_, _ = io.ReadFull(c, pBuf)
+	port := int(pBuf[0])<<8 | int(pBuf[1])
+	up, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", host, port), 3*time.Second)
+	if err != nil {
+		_, _ = c.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer up.Close()
+	_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+	go func() {
+		_, _ = io.Copy(up, c)
+		_ = up.Close()
+	}()
+	_, _ = io.Copy(c, up)
+}
