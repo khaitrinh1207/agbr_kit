@@ -1020,8 +1020,10 @@ test("Real Chromium Code Mode integration: multi-step script, cross-iframe aria-
               if (!m) throw new Error("missing iframe button ref in snapshot: " + snap);
               await browser.click({ ref: m[1] });
               const innerText = await browser.text({ frame: "#sub", target: "#inner-btn" });
+              await browser.clipboardWrite("agbr-clip-roundtrip");
+              const clip = await browser.clipboardRead();
               const shot = await browser.screenshot(undefined);
-              return { greeting, checked, innerRef: m[1], innerText, shotBytes: shot.bytes };
+              return { greeting, checked, innerRef: m[1], innerText, clipText: clip.text, shotBytes: shot.bytes };
             `,
           },
         },
@@ -1033,6 +1035,7 @@ test("Real Chromium Code Mode integration: multi-step script, cross-iframe aria-
     assert.equal(parsedFlow.result.greeting, "Hello Ada Lovelace");
     assert.equal(parsedFlow.result.checked, true);
     assert.equal(parsedFlow.result.innerText, "Inner Clicked");
+    assert.equal(parsedFlow.result.clipText, "agbr-clip-roundtrip");
     assert.ok(parsedFlow.result.shotBytes > 500);
     assert.equal(flow.json.result.content[1]?.type, "image");
     assert.equal(flow.json.result.content[1]?.mimeType, "image/jpeg");
@@ -1806,4 +1809,63 @@ test("Wave 3 Code Mode: cookies/storageState, declarative routes, artifacts (png
     await executor.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("CodeModeSession clipboardWrite/clipboardRead keeps CDP session attached across page.evaluate", async () => {
+  const events = [];
+  let clipboardBuf = "";
+  const fakePage = {
+    url: () => "https://app.test/editor",
+    on: () => {},
+    evaluate: async (_fn, arg) => {
+      events.push("evaluate");
+      if (arg !== undefined) {
+        clipboardBuf = String(arg);
+        return undefined;
+      }
+      return clipboardBuf;
+    },
+  };
+  const fakeContext = {
+    pages: () => [fakePage],
+    on: () => {},
+    newCDPSession: async () => ({
+      send: async (method) => {
+        events.push(`cdp:${method}`);
+        if (method === "Target.getTargetInfo") return { targetInfo: { browserContextId: "ctx-clip" } };
+        return {};
+      },
+      detach: async () => {
+        events.push("cdp:detach");
+      },
+    }),
+  };
+  const cm = new CodeModeSession({
+    session: { id: "sess-clip", closed: false, takeover: { active: false }, context: fakeContext, activePageIndex: 0 },
+    ensureContext: async () => fakeContext,
+    files: { stageBuffer: async () => ({}) },
+  });
+
+  const writeRes = await cm.dispatch("clipboardWrite", ["hello-clip"], {});
+  assert.deepEqual(writeRes, { ok: true, bytes: 10 });
+  assert.deepEqual(events, [
+    "cdp:Target.getTargetInfo",
+    "cdp:Browser.setPermission",
+    "cdp:Browser.setPermission",
+    "cdp:Browser.setPermission",
+    "evaluate",
+    "cdp:detach",
+  ]);
+
+  events.length = 0;
+  const readRes = await cm.dispatch("clipboardRead", [], {});
+  assert.deepEqual(readRes, { text: "hello-clip" });
+  assert.deepEqual(events, [
+    "cdp:Target.getTargetInfo",
+    "cdp:Browser.setPermission",
+    "cdp:Browser.setPermission",
+    "cdp:Browser.setPermission",
+    "evaluate",
+    "cdp:detach",
+  ]);
 });

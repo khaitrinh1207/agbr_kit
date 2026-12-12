@@ -2383,13 +2383,14 @@ export class CodeModeSession {
         return { ok: true };
       }
       case "clipboardRead": {
-        await this.#grantAdditiveClipboardPermissions(context, page);
-        const text = await page.evaluate(async () => {
-          if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
-            throw new Error("navigator.clipboard.readText is unavailable (requires secure context or localhost)");
-          }
-          return await navigator.clipboard.readText();
-        });
+        const text = await this.#withAdditiveClipboardPermissions(context, page, () =>
+          page.evaluate(async () => {
+            if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+              throw new Error("navigator.clipboard.readText is unavailable (requires secure context or localhost)");
+            }
+            return await navigator.clipboard.readText();
+          })
+        );
         return { text: String(text ?? "") };
       }
       case "clipboardWrite": {
@@ -2397,13 +2398,14 @@ export class CodeModeSession {
         if (Buffer.byteLength(value, "utf8") > 1024 * 1024) {
           throw new TypeError("clipboardWrite payload exceeds 1 MiB limit");
         }
-        await this.#grantAdditiveClipboardPermissions(context, page);
-        await page.evaluate(async (txt) => {
-          if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-            throw new Error("navigator.clipboard.writeText is unavailable (requires secure context or localhost)");
-          }
-          await navigator.clipboard.writeText(txt);
-        }, value);
+        await this.#withAdditiveClipboardPermissions(context, page, () =>
+          page.evaluate(async (txt) => {
+            if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+              throw new Error("navigator.clipboard.writeText is unavailable (requires secure context or localhost)");
+            }
+            await navigator.clipboard.writeText(txt);
+          }, value)
+        );
         return { ok: true, bytes: Buffer.byteLength(value, "utf8") };
       }
       case "handleDialog": {
@@ -2427,16 +2429,17 @@ export class CodeModeSession {
     }
   }
 
-  async #grantAdditiveClipboardPermissions(context, page) {
-    if (typeof context.newCDPSession !== "function") return;
+  async #withAdditiveClipboardPermissions(context, page, fn) {
     let origin = "";
     try {
       const u = new URL(String(page.url?.() || ""));
       if (u.protocol === "http:" || u.protocol === "https:") origin = u.origin;
     } catch {
-      return;
+      origin = "";
     }
-    if (!origin) return;
+    if (!origin || typeof context.newCDPSession !== "function") {
+      return await fn();
+    }
     let cdp = null;
     try {
       cdp = await context.newCDPSession(page);
@@ -2462,6 +2465,9 @@ export class CodeModeSession {
       ]);
     } catch {
       /* ignore if browser driver does not support CDP Browser.setPermission */
+    }
+    try {
+      return await fn();
     } finally {
       await cdp?.detach?.().catch(() => {});
     }
