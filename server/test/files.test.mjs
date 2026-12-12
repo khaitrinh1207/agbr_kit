@@ -139,6 +139,16 @@ test("FileStagingStore enforces upload limits, disk checks, download safety, and
       const symResp = await fetch(`${baseUrl}/sessions/${sessionId}/files/evil-link`);
       assert.equal(symResp.status, 403);
       assert.equal((await symResp.json()).code, "upload_not_regular_file");
+
+      // 7. RFC 5987 UTF-8 filename decoding in X-AGBR-Filename (Vietnamese / CJK)
+      const utf8Resp = await fetch(`${baseUrl}/sessions/${sessionId}/files`, {
+        method: "POST",
+        headers: { "X-AGBR-Filename": `UTF-8''${encodeURIComponent("báo cáo.pdf")}` },
+        body: "pdf-bytes",
+      });
+      assert.equal(utf8Resp.status, 201);
+      const utf8Json = await utf8Resp.json();
+      assert.ok(utf8Json.name.endsWith("-báo cáo.pdf"), `expected decoded UTF-8 filename, got ${utf8Json.name}`);
     });
 
     await store.removeSessionDir(sessionId);

@@ -378,5 +378,38 @@ func sanitizeDownloadFilename(raw string) string {
 	if base == "" || base == "." || base == ".." || base == "/" {
 		return "download"
 	}
-	return base
+	var cleaned strings.Builder
+	for _, r := range base {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			cleaned.WriteByte('_')
+		case strings.ContainsRune(`<>:"/\|?*`, r):
+			cleaned.WriteByte('_')
+		default:
+			cleaned.WriteRune(r)
+		}
+	}
+	out := strings.TrimRight(strings.TrimSpace(cleaned.String()), ". ")
+	if out == "" || out == "." || out == ".." {
+		return "download"
+	}
+	stem := out
+	if dot := strings.IndexByte(out, '.'); dot >= 0 {
+		stem = out[:dot]
+	}
+	if isWindowsReservedDeviceName(stem) {
+		out = "_" + out
+	}
+	return out
+}
+
+func isWindowsReservedDeviceName(stem string) bool {
+	switch strings.ToUpper(strings.TrimSpace(stem)) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }

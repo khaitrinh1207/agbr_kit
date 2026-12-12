@@ -280,13 +280,27 @@ export class CodeModeExecutor {
             })
             .catch((err) => {
               if (settled || slot.terminated) return;
-              slot.worker.postMessage({
-                type: "rpcResult",
-                execId,
-                callId: msg.callId,
-                ok: false,
-                errorMessage: err instanceof Error ? err.message : String(err),
-              });
+              const errorMeta =
+                err instanceof StructuredError
+                  ? {
+                      layer: err.layer,
+                      code: err.code,
+                      remediation: err.remediation || "",
+                      httpStatus: err.httpStatus || 400,
+                    }
+                  : null;
+              try {
+                slot.worker.postMessage({
+                  type: "rpcResult",
+                  execId,
+                  callId: msg.callId,
+                  ok: false,
+                  errorMessage: err instanceof Error ? err.message : String(err),
+                  ...(errorMeta ? { errorMeta } : {}),
+                });
+              } catch {
+                /* ignore terminated worker */
+              }
             });
           return;
         }
@@ -298,12 +312,14 @@ export class CodeModeExecutor {
             settleErr(abortErrorFromSignal(signal, msg.error || "Code execution aborted"), shouldRecycle);
           } else {
             const isTimeout = msg.errorCode === ERROR_CODES.RUN_CODE_TIMEOUT;
+            const meta = !isTimeout && msg.errorMeta && typeof msg.errorMeta === "object" ? msg.errorMeta : null;
             settleErr(
               new StructuredError({
-                layer: LAYERS.PLAYWRIGHT_MCP,
-                code: isTimeout ? ERROR_CODES.RUN_CODE_TIMEOUT : ERROR_CODES.TOOL_EXECUTION_FAILED,
+                layer: meta?.layer || LAYERS.PLAYWRIGHT_MCP,
+                code: isTimeout ? ERROR_CODES.RUN_CODE_TIMEOUT : meta?.code || ERROR_CODES.TOOL_EXECUTION_FAILED,
                 message: msg.error || "Script execution failed",
-                httpStatus: isTimeout ? 504 : 400,
+                remediation: meta?.remediation || "",
+                httpStatus: isTimeout ? 504 : Number(meta?.httpStatus) || 400,
               }),
               shouldRecycle || isTimeout
             );
@@ -405,7 +421,14 @@ export class CodeModeExecutor {
       if (waiter.onAbort && waiter.signal) {
         waiter.signal.removeEventListener("abort", waiter.onAbort);
       }
-      waiter.reject(new Error("Code Mode executor closed"));
+      waiter.reject(
+        new StructuredError({
+          layer: LAYERS.BROWSER,
+          code: ERROR_CODES.CONTEXT_CLOSED,
+          message: "Code Mode executor closed",
+          httpStatus: 503,
+        })
+      );
     }
     const all = [...this.workers];
     this.idleWorkers.length = 0;

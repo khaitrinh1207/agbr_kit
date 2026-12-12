@@ -7,7 +7,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -514,6 +516,9 @@ func inspectDispatchLine(rawLine []byte) dispatchInfo {
 	}
 	if env.Method == "initialize" || env.Method == "notifications/initialized" || env.Method == "tools/list" {
 		return dispatchInfo{kind: dispatchSync, id: env.ID}
+	}
+	if env.Method == "ping" || env.Method == "notifications/cancelled" {
+		return dispatchInfo{kind: dispatchOutOfBand, id: env.ID}
 	}
 	if env.Method == "tools/call" && len(env.Params) > 0 {
 		toolName, toolArgs := parseToolCallHead(env.Params)
@@ -1380,14 +1385,35 @@ func (b *Bridge) maybeInterceptFileUpload(ctx context.Context, slot *contextSlot
 		})
 	}
 
-	rewrittenPaths := make([]string, 0, len(pathSlice))
-	wroteAny := false
+	type stagedLocalFile struct {
+		file     *os.File
+		baseName string
+		size     int64
+	}
+	openedFiles := make([]stagedLocalFile, 0, len(pathSlice))
+	defer func() {
+		for _, sf := range openedFiles {
+			_ = sf.file.Close()
+		}
+	}()
+	// Validate and open every local file BEFORE uploading any of them so an invalid 2nd file
+	// never leaks session staging quota on the server.
 	for _, item := range pathSlice {
 		pStr, ok := item.(string)
 		if !ok {
-			return nil, wroteAny, fmt.Errorf("browser_file_upload paths must be strings")
+			return nil, false, fmt.Errorf("browser_file_upload paths must be strings")
 		}
-		remotePath, wrote, err := b.uploadOneFile(ctx, sid, pStr)
+		f, baseName, size, err := b.sandbox.OpenUploadFile(pStr)
+		if err != nil {
+			return nil, false, err
+		}
+		openedFiles = append(openedFiles, stagedLocalFile{file: f, baseName: baseName, size: size})
+	}
+
+	rewrittenPaths := make([]string, 0, len(openedFiles))
+	wroteAny := false
+	for _, sf := range openedFiles {
+		remotePath, wrote, err := b.uploadOpenedFile(ctx, sid, sf.file, sf.baseName, sf.size)
 		if wrote {
 			wroteAny = true
 		}
@@ -1414,13 +1440,20 @@ func (b *Bridge) maybeInterceptFileUpload(ctx context.Context, slot *contextSlot
 	return encoded, wroteAny, err
 }
 
-func (b *Bridge) uploadOneFile(ctx context.Context, sessionID, localPath string) (string, bool, error) {
-	f, baseName, size, err := b.sandbox.OpenUploadFile(localPath)
-	if err != nil {
-		return "", false, err
+func encodeUploadFilenameHeader(baseName string) string {
+	for i := 0; i < len(baseName); i++ {
+		c := baseName[i]
+		if c < 0x20 || c >= 0x7f {
+			return "UTF-8''" + url.PathEscape(baseName)
+		}
 	}
-	defer f.Close()
+	if strings.HasPrefix(strings.ToLower(baseName), "utf-8''") {
+		return "UTF-8''" + url.PathEscape(baseName)
+	}
+	return baseName
+}
 
+func (b *Bridge) uploadOpenedFile(ctx context.Context, sessionID string, f *os.File, baseName string, size int64) (string, bool, error) {
 	var wroteReq atomic.Bool
 	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
@@ -1436,7 +1469,7 @@ func (b *Bridge) uploadOneFile(ctx context.Context, sessionID, localPath string)
 	}
 	req.ContentLength = size
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set(protocol.HeaderFilename, baseName)
+	req.Header.Set(protocol.HeaderFilename, encodeUploadFilenameHeader(baseName))
 
 	resp, err := b.client.Do(req)
 	if err != nil {
@@ -1500,16 +1533,37 @@ func (b *Bridge) pullStagedDownloads(ctx context.Context, sid string, encodedHea
 			continue
 		}
 		if resp.StatusCode == http.StatusOK {
-			localPath, saveErr := b.sandbox.SaveDownload(entry.Name, resp.Body)
-			if saveErr == nil && entry.RemotePath != "" {
-				rewrites[entry.RemotePath] = localPath
-			} else if saveErr != nil {
+			h := sha256.New()
+			counter := &byteCountWriter{w: h}
+			localPath, saveErr := b.sandbox.SaveDownload(entry.Name, io.TeeReader(resp.Body, counter))
+			if saveErr != nil {
 				fmt.Fprintf(b.stderr, "[mcpbridge] warning: save download %s: %v\n", entry.Name, saveErr)
+			} else if entry.SizeBytes > 0 && counter.n != entry.SizeBytes {
+				_ = os.Remove(localPath)
+				fmt.Fprintf(b.stderr, "[mcpbridge] warning: download %s size mismatch (got %d, expected %d)\n", entry.Name, counter.n, entry.SizeBytes)
+			} else if entry.SHA256 != "" && !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), entry.SHA256) {
+				_ = os.Remove(localPath)
+				fmt.Fprintf(b.stderr, "[mcpbridge] warning: download %s SHA-256 checksum mismatch\n", entry.Name)
+			} else if entry.RemotePath != "" {
+				rewrites[entry.RemotePath] = localPath
 			}
+		} else {
+			fmt.Fprintf(b.stderr, "[mcpbridge] warning: fetch download %s returned HTTP %d\n", entry.Name, resp.StatusCode)
 		}
 		_ = resp.Body.Close()
 	}
 	return rewrites
+}
+
+type byteCountWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *byteCountWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 type pathRewritePair struct {

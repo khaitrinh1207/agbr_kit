@@ -1370,3 +1370,19 @@ func TestBridgeReconnectAuditEdgeCases(t *testing.T) {
 		t.Fatalf("Bridge.Run exited with error: %v", err)
 	}
 }
+
+func TestEncodeUploadFilenameAndSanitizeWindowsDownloads(t *testing.T) {
+	if got := encodeUploadFilenameHeader("invoice.pdf"); got != "invoice.pdf" {
+		t.Fatalf("plain ASCII filename changed unexpectedly: %q", got)
+	}
+	vn := encodeUploadFilenameHeader("báo cáo.pdf")
+	if !strings.HasPrefix(vn, "UTF-8''") || strings.Contains(vn, "á") {
+		t.Fatalf("expected RFC 5987 UTF-8 encoding for Vietnamese filename, got %q", vn)
+	}
+	if got := sanitizeDownloadFilename(`report:2026*final?.pdf`); strings.ContainsAny(got, `:*?`) {
+		t.Fatalf("expected Windows-illegal chars sanitized, got %q", got)
+	}
+	if got := sanitizeDownloadFilename("CON.txt"); !strings.HasPrefix(got, "_") {
+		t.Fatalf("expected Windows reserved device name prefixed with _, got %q", got)
+	}
+}

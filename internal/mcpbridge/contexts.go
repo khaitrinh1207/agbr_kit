@@ -305,11 +305,37 @@ func (b *Bridge) lookupSlot(key string) *contextSlot {
 	return b.contexts[key]
 }
 
+func (b *Bridge) pruneExpiredNamedSlotsLocked() {
+	for k, slot := range b.contexts {
+		if k == "" || slot == nil {
+			continue
+		}
+		if slot.activeOOB > 0 || slot.getSessionID() != "" {
+			continue
+		}
+		if slot.serialCh != nil && len(slot.serialCh) > 0 {
+			continue
+		}
+		// Only prune named slots that previously held a session and have now expired/reset cleanly.
+		if !slot.isBrowserTouched() {
+			slot.closed = true
+			if slot.serialCh != nil {
+				close(slot.serialCh)
+				slot.serialCh = nil
+			}
+			delete(b.contexts, k)
+		}
+	}
+}
+
 func (b *Bridge) getOrCreateSlot(key string) (*contextSlot, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if slot, ok := b.contexts[key]; ok {
 		return slot, nil
+	}
+	if key != "" {
+		b.pruneExpiredNamedSlotsLocked()
 	}
 	namedCount := len(b.contexts) + len(b.drainingSlots)
 	if _, hasDefault := b.contexts[""]; hasDefault {
@@ -333,6 +359,9 @@ func (b *Bridge) acquireLiveViewSlot(key string) (*contextSlot, error) {
 	defer b.mu.Unlock()
 	slot, ok := b.contexts[key]
 	if !ok {
+		if key != "" {
+			b.pruneExpiredNamedSlotsLocked()
+		}
 		namedCount := len(b.contexts) + len(b.drainingSlots)
 		if _, hasDefault := b.contexts[""]; hasDefault {
 			namedCount--

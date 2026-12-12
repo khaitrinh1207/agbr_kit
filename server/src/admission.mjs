@@ -409,7 +409,7 @@ export class AdmissionController {
     if (signal?.aborted) {
       throw new StructuredError({
         layer: LAYERS.ADMISSION,
-        code: "queue_timeout",
+        code: ERROR_CODES.QUEUE_TIMEOUT,
         message: "Session admission canceled before slot acquisition",
         httpStatus: 499,
       });
@@ -423,12 +423,21 @@ export class AdmissionController {
       if (gate.hardReject) {
         throw gate.error;
       }
+      if (this.maxQueue === 0 && gate.reason === "memory") {
+        throw new StructuredError({
+          layer: LAYERS.ADMISSION,
+          code: ERROR_CODES.MEMORY_LIMIT_REACHED,
+          message: `Container memory working set reached admission ceiling (${this.memoryAdmissionPct}%)`,
+          remediation: "Close idle browser sessions or increase BROWSER_MEM_LIMIT",
+          httpStatus: 503,
+        });
+      }
     }
 
     if (this.waitQueue.length >= this.maxQueue) {
       throw new StructuredError({
         layer: LAYERS.ADMISSION,
-        code: "queue_full",
+        code: ERROR_CODES.QUEUE_FULL,
         message: `Admission wait queue is full (${this.maxQueue} waiters)`,
         remediation: "Retry after active agent sessions finish or increase server RAM budget",
         httpStatus: 503,
@@ -466,7 +475,7 @@ export class AdmissionController {
         waiter.finishError(
           new StructuredError({
             layer: LAYERS.ADMISSION,
-            code: "queue_timeout",
+            code: ERROR_CODES.QUEUE_TIMEOUT,
             message: "Client aborted while waiting in admission queue",
             httpStatus: 499,
           })
@@ -478,7 +487,7 @@ export class AdmissionController {
         waiter.finishError(
           new StructuredError({
             layer: LAYERS.ADMISSION,
-            code: "queue_timeout",
+            code: ERROR_CODES.QUEUE_TIMEOUT,
             message: `Timed out waiting ${this.queueTimeoutMs}ms for a browser session slot`,
             remediation: "Close idle sessions or increase server RAM budget",
             httpStatus: 503,
