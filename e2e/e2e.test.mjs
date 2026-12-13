@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { extractSnapshotRef, spawnMCPClient } from "./mcp-client.mjs";
@@ -1182,5 +1183,92 @@ test("E2E-13: Loopback Split-TLS (wss://127.0.0.1 + https://127.0.0.1 via --loca
     caDaemon.close();
     spkiDaemon.close();
     fs.rmSync(certDir, { recursive: true, force: true });
+  }
+});
+
+// Opens `agbr ui` for a profile, exchanges its one-time nonce for the session cookie, and returns
+// the session list that Live View would render for that profile's connect key.
+async function listLiveSessionsViaUI(profile, profilesFile) {
+  const proc = spawn(BIN, ["ui", "--profile", profile, "--profiles-file", profilesFile, "--no-open"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  proc.stderr.on("data", (d) => {
+    stderr += d.toString("utf8");
+  });
+  const exited = new Promise((resolve) => proc.on("exit", resolve));
+  try {
+    const nonceUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`agbr ui did not print URL: ${stderr}`)), 15000);
+      readline.createInterface({ input: proc.stdout }).on("line", (line) => {
+        const m = line.match(/(http:\/\/127\.0\.0\.1:\d+\/\?nonce=\S+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      proc.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`agbr ui exited early (${code}): ${stderr}`));
+      });
+    });
+    const boot = await fetch(nonceUrl, { redirect: "manual" });
+    const cookie = String(boot.headers.get("set-cookie") || "").split(";")[0];
+    assert.ok(cookie, `expected Live View session cookie from ${profile}`);
+    const res = await fetch(new URL("/api/live/sessions", nonceUrl), {
+      headers: { Cookie: cookie, "Sec-Fetch-Site": "same-origin" },
+    });
+    assert.equal(res.status, 200, `expected 200 from /api/live/sessions for ${profile}`);
+    return await res.json();
+  } finally {
+    proc.kill("SIGTERM");
+    await exited;
+  }
+}
+
+test("E2E-14: Live View session visibility follows the connect key clientId (same key shares, other key isolated)", async () => {
+  const tmpProfiles = path.join(os.tmpdir(), `agbr-visibility-profiles-${Date.now()}.json`);
+  const sessionName = `e2e14-${crypto.randomBytes(4).toString("hex")}`;
+  let otherKid = "";
+  const agent = spawnMCP({ profile: "local" });
+  try {
+    const createOut = execFileSync(BIN, ["keys", "create", "--state-dir", STATE_DIR, "--label", "e2e-14-other"], {
+      encoding: "utf8",
+    });
+    const kidMatch = createOut.match(/kid=([a-z2-7]{8})/);
+    otherKid = kidMatch ? kidMatch[1] : "";
+    const rawKeyMatch = createOut.match(/(agbr_v1_[a-z2-7]{8}_[A-Za-z0-9_-]{43})/);
+    // Never echo createOut: it contains the raw connect key and would land in CI logs.
+    assert.ok(kidMatch && rawKeyMatch, "failed parsing `agbr keys create` output (kid or raw key not found)");
+    await sleep(2500);
+
+    const baseProfiles = JSON.parse(fs.readFileSync(PROFILES_FILE, "utf8"));
+    baseProfiles.profiles.other = { ...baseProfiles.profiles.local, connectKey: rawKeyMatch[1] };
+    fs.writeFileSync(tmpProfiles, JSON.stringify(baseProfiles, null, 2), { mode: 0o600 });
+
+    await agent.init();
+    const run = await agent.callTool("browser_execute", {
+      code: `await browser.setSessionName(${JSON.stringify(sessionName)});
+await browser.goto("data:text/html,<title>e2e14</title>");
+return "ok";`,
+    });
+    assert.ok(!run.error && !run.result?.isError, `agent setup failed: ${JSON.stringify(run)}`);
+
+    // A second client process on the SAME key stands in for another machine sharing the key.
+    const sameKey = await listLiveSessionsViaUI("local", PROFILES_FILE);
+    assert.ok(
+      (sameKey.sessions || []).some((s) => s.sessionName === sessionName),
+      `same-key Live View must list ${sessionName}: ${JSON.stringify(sameKey.sessions?.map((s) => s.sessionName))}`
+    );
+
+    const otherKey = await listLiveSessionsViaUI("other", tmpProfiles);
+    assert.ok(
+      !(otherKey.sessions || []).some((s) => s.sessionName === sessionName),
+      `a different key (default clientId) must NOT list ${sessionName}`
+    );
+  } finally {
+    await agent.closeGraceful();
+    if (otherKid) execFileSync(BIN, ["keys", "revoke", otherKid, "--state-dir", STATE_DIR], { encoding: "utf8" });
+    fs.rmSync(tmpProfiles, { force: true });
   }
 });
