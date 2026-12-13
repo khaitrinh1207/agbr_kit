@@ -12,6 +12,8 @@ import {
   validateLocale,
   validateTimezoneId,
 } from "../utils.mjs";
+import { classifyChallenge, isChallengePopupFrame } from "./challenge.mjs";
+import { analyzeFingerprint, collectFingerprintFacts } from "./fingerprint.mjs";
 
 export { maskSensitiveText, maskSensitiveUrl };
 
@@ -25,6 +27,8 @@ const MAX_SLEEP_MS = 10_000;
 const MAX_REGEXP_SOURCE_LEN = 512;
 const DEFAULT_ACTION_TIMEOUT_MS = 15_000;
 const DEFAULT_NAV_TIMEOUT_MS = 60_000;
+const CHALLENGE_TITLE_TIMEOUT_MS = 500;
+const FINGERPRINT_TIMEOUT_MS = 3_000;
 const DEFAULT_TEXT_CAP = 32_000;
 const DEFAULT_VIEWPORT = { width: 1280, height: 800 };
 
@@ -82,6 +86,8 @@ export const SDK_METHODS = Object.freeze([
   "forward",
   "url",
   "title",
+  "detectChallenge",
+  "fingerprint",
   "setViewport",
   "snapshot",
   "text",
@@ -586,6 +592,73 @@ export class CodeModeSession {
     }
   }
 
+  async #titleWithin(page, ms) {
+    let timer = null;
+    try {
+      return await Promise.race([
+        Promise.resolve()
+          .then(() => page.title())
+          .catch(() => ""),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(""), ms);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #visiblePopupFrameUrls(frames) {
+    const popups = frames.filter((f) => isChallengePopupFrame(f.url())).slice(0, 4);
+    if (popups.length === 0) return [];
+    const probe = Promise.all(
+      popups.map(async (f) => {
+        try {
+          const el = await f.frameElement();
+          return (await el.isVisible()) ? f.url() : null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    let timer = null;
+    try {
+      const urls = await Promise.race([
+        probe,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve([]), CHALLENGE_TITLE_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      return urls.filter(Boolean);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #readChallenge(page, title, resp = null) {
+    let frames = [];
+    try {
+      frames = typeof page.frames === "function" ? page.frames() : [];
+    } catch {
+      frames = [];
+    }
+    let cfMitigated = "";
+    try {
+      cfMitigated = resp && typeof resp.headers === "function" ? resp.headers()["cf-mitigated"] || "" : "";
+    } catch {
+      cfMitigated = "";
+    }
+    return classifyChallenge({
+      url: page.url(),
+      title,
+      cfMitigated,
+      frameUrls: frames.map((f) => f.url()),
+      visibleChallengeFrameUrls: await this.#visiblePopupFrameUrls(frames),
+    });
+  }
+
   async #raceAbort(promise, signal, onAbort = null) {
     if (!signal) return promise;
     if (signal.aborted) {
@@ -1042,17 +1115,42 @@ export class CodeModeSession {
           stopPageLoad
         );
         const title = await page.title().catch(() => "");
-        return { url: page.url(), status: resp ? resp.status() : null, title };
+        const challenge = await this.#readChallenge(page, title, resp);
+        return { url: page.url(), status: resp ? resp.status() : null, title, ...(challenge ? { challenge } : {}) };
       }
       case "reload": {
         const opts = asObj(args[0]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
-        await this.#raceAbort(
+        const resp = await this.#raceAbort(
           page.reload({ waitUntil: opts.waitUntil || "domcontentloaded", timeout }),
           signal,
           stopPageLoad
         );
-        return { url: page.url(), title: await page.title().catch(() => "") };
+        const title = await page.title().catch(() => "");
+        const challenge = await this.#readChallenge(page, title, resp);
+        return { url: page.url(), title, ...(challenge ? { challenge } : {}) };
+      }
+      case "detectChallenge":
+        return this.#readChallenge(page, await this.#titleWithin(page, CHALLENGE_TITLE_TIMEOUT_MS));
+      case "fingerprint": {
+        let timer = null;
+        const pending = Promise.resolve().then(() => page.evaluate(collectFingerprintFacts));
+        try {
+          const facts = await Promise.race([
+            pending,
+            new Promise((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error(`fingerprint: page did not respond within ${FINGERPRINT_TIMEOUT_MS}ms`)),
+                FINGERPRINT_TIMEOUT_MS
+              );
+              timer.unref?.();
+            }),
+          ]);
+          return analyzeFingerprint(facts);
+        } finally {
+          clearTimeout(timer);
+          pending.catch(() => {});
+        }
       }
       case "back": {
         const opts = asObj(args[0]);

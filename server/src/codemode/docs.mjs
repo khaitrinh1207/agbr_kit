@@ -6,7 +6,7 @@ export const BROWSER_EXECUTE_DESCRIPTION = `Run async JS/TS in an isolated Quick
 Target: selector string | { ref } | { selector, hasText?, has?, nth? } | { role, name? } | { label } | { placeholder } | { testId } | { text } | { within, target } | { frame, target } (RegExp supported)
 
 Key methods on \`browser\`:
-- Nav: goto, reload, back, forward, url, title, setViewport
+- Nav: goto, reload, back, forward, url, title, setViewport, detectChallenge, fingerprint (goto/reload may add \`challenge\`; see docs)
 - Inspect/Artifacts: snapshot, text, html, value, attr, allTexts, allAttrs, boundingBox, count, isVisible/isChecked/isDisabled/isEditable, screenshot({format?,save?,mask?,fullPage?,attach?}), pdf, startTracing, stopTracing, metrics
 - Interact: click, dblclick, fill, type, clear, focus, select, check, hover, press, scroll, dragAndDrop, mouseClick, mouseMove, setInputFiles, clipboardRead, clipboardWrite
 - Wait/Eval: waitFor, waitForLoadState, waitForURL, waitForText, waitForResponse, waitForPopup, waitForDownload, saveResponseBody, sleep(<=10000), eval(fn|expr,arg?,{frame?})
@@ -17,9 +17,18 @@ Call \`browser_docs\` for full TypeScript signatures & options. Use \`return <va
 
 const DOC_SECTIONS = Object.freeze({
   navigation: `// Topic: navigation
+// Present only on human-verification pages. blocking: the page is covered/replaced. handoff: a person in Live View can pass it.
+// handoff=true: wait a few seconds, re-check with detectChallenge(); if still there, browser_live_view({ open: true }) then
+// browser_wait_for_release({ waitForAcquire: true }). blocking && !handoff (cloudflare_blocked = firewall block): stop and report.
+// blocking=false: a widget is on the page; continue and re-check if a submit stalls. Never solve, bypass, or retry in a loop.
+type Challenge = { kind: "cloudflare" | "cloudflare_blocked" | "google_sorry" | "recaptcha" | "hcaptcha" | "turnstile"; blocking: boolean; handoff: boolean; hint: string };
 interface BrowserNav {
-  goto(url: string, opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; status: number | null; title: string }>;
-  reload(opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; title: string }>;
+  goto(url: string, opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; status: number | null; title: string; challenge?: Challenge }>;
+  reload(opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; title: string; challenge?: Challenge }>;
+  detectChallenge(): Promise<Challenge | null>; // Re-check the current page, e.g. after a click or form submit
+  // Facts the page can see (UA, webdriver, languages, timezone, locale, WebGL renderer, screen) plus notes on config
+  // inconsistencies to fix. The egress IP is not checked. Reports only; agbr-kit never masks automation signals.
+  fingerprint(): Promise<{ facts: Record<string, unknown>; notes: { id: string; severity: "info" | "warn"; message: string; remediation?: string }[] }>;
   back(opts?: { waitUntil?: "commit" | "domcontentloaded" | "load" | "networkidle"; timeout?: number }): Promise<{ url: string }>;
   forward(opts?: { waitUntil?: "commit" | "domcontentloaded" | "load" | "networkidle"; timeout?: number }): Promise<{ url: string }>;
   url(): Promise<string>;
