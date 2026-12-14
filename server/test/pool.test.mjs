@@ -21,6 +21,18 @@ import {
 
 const require = createRequire(import.meta.url);
 
+test("launch options disable AcceptCHFrame on top of Playwright's defaults (Google ACCEPT_CH hangs behind the authenticated proxy)", () => {
+  const opts = buildChromiumLaunchOptions({});
+  const disableArg = opts.args.find((a) => a.startsWith("--disable-features="));
+  assert.ok(disableArg, "expected a --disable-features argument");
+  const disabled = disableArg.slice("--disable-features=".length).split(",");
+  assert.ok(disabled.includes("AcceptCHFrame"), `AcceptCHFrame must be disabled, got ${disableArg}`);
+  for (const feature of CHROMIUM_DISABLED_FEATURES) {
+    assert.ok(disabled.includes(feature), `Playwright default ${feature} must stay disabled`);
+  }
+  assert.equal(opts.args.filter((a) => a.startsWith("--disable-features=")).length, 1, "Chromium honours only one --disable-features");
+});
+
 test("CHROMIUM_DISABLED_FEATURES and CHROMIUM_ENABLED_FEATURES match installed playwright-core chromiumSwitches", () => {
   const pkgPath = require.resolve("playwright-core/package.json");
   const coreBundlePath = path.join(path.dirname(pkgPath), "lib", "coreBundle.js");

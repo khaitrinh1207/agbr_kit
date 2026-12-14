@@ -24,6 +24,36 @@ test("classifyChallenge trusts Cloudflare's cf-mitigated: challenge header even 
   assert.equal(out?.handoff, true);
 });
 
+test("classifyChallenge flags a localized Cloudflare interstitial from its page marker, not the Turnstile frame", () => {
+  const out = classifyChallenge({
+    url: "https://shop.example/",
+    title: "Chờ một chút...",
+    frameUrls: [CF_FRAME],
+    pageMarkers: { cloudflareChallenge: true },
+  });
+  assert.equal(out?.kind, "cloudflare");
+  assert.equal(out?.blocking, true);
+  assert.equal(out?.handoff, true);
+});
+
+test("classifyChallenge flags the DuckDuckGo bot check as a blocking handoff", () => {
+  const out = classifyChallenge({
+    url: "https://html.duckduckgo.com/html/?q=playwright",
+    title: "DuckDuckGo",
+    frameUrls: [],
+    pageMarkers: { duckduckgoAnomaly: true },
+  });
+  assert.equal(out?.kind, "duckduckgo");
+  assert.equal(out?.blocking, true);
+  assert.equal(out?.handoff, true);
+  assert.match(out?.hint, /browser_wait_for_release/);
+});
+
+test("classifyChallenge ignores malformed page markers", () => {
+  assert.equal(classifyChallenge({ url: "https://example.com/", title: "Example", pageMarkers: "yes" }), null);
+  assert.equal(classifyChallenge({ url: "https://example.com/", title: "Example", pageMarkers: { cloudflareChallenge: "true" } }), null);
+});
+
 test("classifyChallenge flags a Cloudflare challenge query token as blocking even before the title renders", () => {
   const out = classifyChallenge({ url: "https://www.npmjs.com/package/x?__cf_chl_rt_tk=abc", title: "", frameUrls: [] });
   assert.equal(out?.kind, "cloudflare");

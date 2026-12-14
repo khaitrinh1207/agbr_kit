@@ -173,6 +173,106 @@ test("browser.detectChallenge returns null on an ordinary page", async () => {
   }
 });
 
+test("detectChallenge reads the page's Cloudflare marker so a localized interstitial is still a handoff", async () => {
+  const { cm, setUrl, cleanup } = createFakeSession({
+    title: async () => "Chờ một chút...",
+    frames: () => [{ url: () => CF_FRAME }],
+    evaluate: async () => ({ cloudflareChallenge: true, duckduckgoAnomaly: false }),
+  });
+  try {
+    setUrl("https://nowsecure.example/");
+    const out = await cm.dispatch("detectChallenge", [], { signal: new AbortController().signal });
+    assert.equal(out?.kind, "cloudflare");
+    assert.equal(out?.handoff, true);
+  } finally {
+    cleanup();
+  }
+});
+
+function timeoutError(message) {
+  const err = new Error(message);
+  err.name = "TimeoutError";
+  return err;
+}
+
+test("goto that times out on a challenge page returns the challenge instead of a bare timeout", async () => {
+  const { cm, setUrl, cleanup } = createFakeSession({
+    title: async () => "Chờ một chút...",
+    evaluate: async () => ({ cloudflareChallenge: true, duckduckgoAnomaly: false }),
+    goto: async (url) => {
+      setUrl(url);
+      throw timeoutError("page.goto: Timeout 1000ms exceeded.");
+    },
+  });
+  try {
+    const out = await cm.dispatch("goto", ["https://nowsecure.example/", { timeout: 1000 }], { signal: new AbortController().signal });
+    assert.equal(out.timedOut, true);
+    assert.equal(out.status, null);
+    assert.equal(out.challenge?.kind, "cloudflare");
+    assert.equal(out.url, "https://nowsecure.example/");
+  } finally {
+    cleanup();
+  }
+});
+
+test("goto that times out before leaving a challenge page throws instead of reporting the old page", async () => {
+  const { cm, setUrl, cleanup } = createFakeSession({
+    title: async () => "DuckDuckGo",
+    evaluate: async () => ({ cloudflareChallenge: false, duckduckgoAnomaly: true }),
+    goto: async () => {
+      throw timeoutError("page.goto: Timeout 1000ms exceeded.");
+    },
+  });
+  try {
+    setUrl("https://html.duckduckgo.com/html/?q=x");
+    await assert.rejects(
+      cm.dispatch("goto", ["https://other.example/", { timeout: 1000 }], { signal: new AbortController().signal }),
+      /Timeout 1000ms exceeded/
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("goto that times out on a page with only a non-blocking widget still throws", async () => {
+  const { cm, setUrl, cleanup } = createFakeSession({
+    title: async () => "Sign in",
+    frames: () => [{ url: () => "https://www.google.com/recaptcha/api2/anchor?k=site&size=normal" }],
+    goto: async (url) => {
+      setUrl(url);
+      throw timeoutError("page.goto: Timeout 1000ms exceeded.");
+    },
+  });
+  try {
+    await assert.rejects(
+      cm.dispatch("goto", ["https://shop.example/login", { waitUntil: "networkidle", timeout: 1000 }], {
+        signal: new AbortController().signal,
+      }),
+      /Timeout 1000ms exceeded/
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("goto that times out on an ordinary page still throws the timeout", async () => {
+  const { cm, setUrl, cleanup } = createFakeSession({
+    title: async () => "Loading",
+    goto: async (url) => {
+      setUrl(url);
+      throw timeoutError("page.goto: Timeout 1000ms exceeded.");
+    },
+  });
+  try {
+    await assert.rejects(
+      cm.dispatch("goto", ["https://slow.example/", { timeout: 1000 }], { signal: new AbortController().signal }),
+      /Timeout 1000ms exceeded/
+    );
+  } finally {
+    cleanup();
+  }
+});
+
 test("goto reads Cloudflare's cf-mitigated header so a localized interstitial is still a handoff", async () => {
   const { cm, cleanup } = createFakeSession({
     title: async () => "Một chút thôi...",

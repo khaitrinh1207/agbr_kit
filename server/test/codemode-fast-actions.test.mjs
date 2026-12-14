@@ -65,7 +65,7 @@ async function withHarness(t, fn) {
   const call = (method, ...args) => cm.dispatch(method, args, execCtx);
   try {
     await call("goto", baseUrl);
-    await fn({ call, cm, execCtx, baseUrl });
+    await fn({ call, cm, execCtx, baseUrl, context });
   } finally {
     await browser.close();
     await new Promise((resolve) => srv.close(resolve));
@@ -229,6 +229,33 @@ test("goto({ observe: 'interactive' }) returns the controls in view", async (t) 
     const res = await call("goto", `${baseUrl}/next`, { observe: "interactive" });
     assert.equal(res.title, "Next");
     assert.match(res.elements, /e\d+ button "Continue"/);
+  });
+});
+
+test("detectChallenge reads real page markers: localized Cloudflare interstitial and DuckDuckGo bot check", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    await context.route("https://cf-interstitial.test/", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<html lang="vi"><head><title>Chờ một chút...</title></head><body><script>window._cf_chl_opt = { cType: "managed" };</script></body></html>`,
+      })
+    );
+    await context.route("https://html.duckduckgo.com/html/?q=x", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<html><head><title>DuckDuckGo</title></head><body><form action="https://duckduckgo.com/anomaly.js?sv=html"><button>Submit</button></form></body></html>`,
+      })
+    );
+    await context.route("https://plain.test/", (route) =>
+      route.fulfill({ contentType: "text/html", body: `<html><head><title>Chờ một chút...</title></head><body>ok</body></html>` })
+    );
+
+    await call("goto", "https://cf-interstitial.test/");
+    assert.equal((await call("detectChallenge"))?.kind, "cloudflare");
+    await call("goto", "https://html.duckduckgo.com/html/?q=x");
+    assert.equal((await call("detectChallenge"))?.kind, "duckduckgo");
+    await call("goto", "https://plain.test/");
+    assert.equal(await call("detectChallenge"), null);
   });
 });
 

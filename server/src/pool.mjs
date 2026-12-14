@@ -28,6 +28,12 @@ export const CHROMIUM_DISABLED_FEATURES = Object.freeze([
   "msEdgeUpdateLaunchServicesPreferredVersion",
 ]);
 
+// WORKAROUND: microsoft/playwright#40194. Google's HTTP/2 ACCEPT_CH frame makes Chromium restart a request after
+// proxy authentication, and Playwright never continues that second Fetch pause, so every Google and YouTube
+// navigation hangs behind the per-tunnel authenticated split proxy. Disabling AcceptCHFrame avoids the restart.
+// Side effect: the first request to a site that asks for client hints at connection time omits Sec-CH-UA-* details.
+export const AGBR_DISABLED_FEATURES = Object.freeze(["AcceptCHFrame"]);
+
 export const CHROMIUM_ENABLED_FEATURES = Object.freeze([
   "CDPScreenshotNewSurface",
   "SkipListAccountsWithoutGaiaCookies",
@@ -64,7 +70,7 @@ export function buildChromiumLaunchOptions({
 } = {}) {
   const rendererLimit = Math.max(8, targetSessionsPerWorker * 2);
   const args = [
-    `--disable-features=${CHROMIUM_DISABLED_FEATURES.join(",")}`,
+    `--disable-features=${[...CHROMIUM_DISABLED_FEATURES, ...AGBR_DISABLED_FEATURES].join(",")}`,
     `--enable-features=${CHROMIUM_ENABLED_FEATURES.join(",")}`,
     `--renderer-process-limit=${rendererLimit}`,
     "--js-flags=--max-old-space-size=384",

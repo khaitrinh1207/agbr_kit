@@ -44,11 +44,19 @@ function strings(value) {
 
 const result = (kind, blocking, handoff, hint) => ({ kind, blocking, handoff, hint });
 
+// Language-independent page markers read from the main frame (see PAGE_MARKER_SCRIPT in sdk.mjs).
+function markerSet(value) {
+  if (!value || typeof value !== "object") return { cloudflareChallenge: false, duckduckgoAnomaly: false };
+  return { cloudflareChallenge: value.cloudflareChallenge === true, duckduckgoAnomaly: value.duckduckgoAnomaly === true };
+}
+
 /**
- * @param {{ url?: string, title?: string, frameUrls?: unknown[], visibleChallengeFrameUrls?: unknown[], cfMitigated?: string }} input
+ * @param {{ url?: string, title?: string, frameUrls?: unknown[], visibleChallengeFrameUrls?: unknown[], cfMitigated?: string, pageMarkers?: { cloudflareChallenge?: boolean, duckduckgoAnomaly?: boolean } }} input
  *   visibleChallengeFrameUrls — reCAPTCHA bframe / hCaptcha frame=challenge URLs whose iframe is currently visible.
  *   cfMitigated — value of Cloudflare's `cf-mitigated` response header on the main document, if any.
- * @returns {{ kind: "cloudflare" | "cloudflare_blocked" | "google_sorry" | "hcaptcha" | "recaptcha" | "turnstile", blocking: boolean, handoff: boolean, hint: string } | null}
+ *   pageMarkers — main-frame markers: Cloudflare's interstitial `window._cf_chl_opt` (present whatever the page
+ *   language) and DuckDuckGo's bot-check form posting to `/anomaly.js`.
+ * @returns {{ kind: "cloudflare" | "cloudflare_blocked" | "duckduckgo" | "google_sorry" | "hcaptcha" | "recaptcha" | "turnstile", blocking: boolean, handoff: boolean, hint: string } | null}
  */
 export function classifyChallenge(input) {
   const url = typeof input?.url === "string" ? input.url : "";
@@ -57,9 +65,18 @@ export function classifyChallenge(input) {
   const frameUrls = strings(input?.frameUrls);
   const visibleChallengeFrames = new Set(strings(input?.visibleChallengeFrameUrls));
   const page = parseUrl(url);
+  const markers = markerSet(input?.pageMarkers);
 
-  if (cfMitigated === "challenge" || CLOUDFLARE_CHALLENGE_QUERY_RE.test(url) || CLOUDFLARE_INTERSTITIAL_TITLE_RE.test(title)) {
+  if (
+    markers.cloudflareChallenge ||
+    cfMitigated === "challenge" ||
+    CLOUDFLARE_CHALLENGE_QUERY_RE.test(url) ||
+    CLOUDFLARE_INTERSTITIAL_TITLE_RE.test(title)
+  ) {
     return result("cloudflare", true, true, HANDOFF_HINT);
+  }
+  if (markers.duckduckgoAnomaly) {
+    return result("duckduckgo", true, true, HANDOFF_HINT);
   }
   if (CLOUDFLARE_BLOCKED_TITLE_RE.test(title)) {
     return result("cloudflare_blocked", true, false, FIREWALL_BLOCK_HINT);

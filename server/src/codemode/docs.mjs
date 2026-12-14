@@ -23,11 +23,12 @@ const DOC_SECTIONS = Object.freeze({
 // handoff=true: wait a few seconds, re-check with detectChallenge(); if still there, browser_live_view({ open: true }) then
 // browser_wait_for_release({ waitForAcquire: true }). blocking && !handoff (cloudflare_blocked = firewall block): stop and report.
 // blocking=false: a widget is on the page; continue and re-check if a submit stalls. Never solve, bypass, or retry in a loop.
-type Challenge = { kind: "cloudflare" | "cloudflare_blocked" | "google_sorry" | "recaptcha" | "hcaptcha" | "turnstile"; blocking: boolean; handoff: boolean; hint: string };
+type Challenge = { kind: "cloudflare" | "cloudflare_blocked" | "duckduckgo" | "google_sorry" | "recaptcha" | "hcaptcha" | "turnstile"; blocking: boolean; handoff: boolean; hint: string };
 // observe (see topic "interaction"): "interactive" or "diff" adds \`elements\`, the controls in view, so no snapshot is needed after goto.
+// timedOut: the new page never reached waitUntil but a blocking challenge is showing; hand off instead of retrying the goto.
 interface BrowserNav {
-  goto(url: string, opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number; observe?: Observe }): Promise<{ url: string; status: number | null; title: string; challenge?: Challenge } & Partial<Observed>>;
-  reload(opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; title: string; challenge?: Challenge }>;
+  goto(url: string, opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number; observe?: Observe }): Promise<{ url: string; status: number | null; title: string; challenge?: Challenge; timedOut?: true } & Partial<Observed>>;
+  reload(opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; title: string; challenge?: Challenge; timedOut?: true }>;
   detectChallenge(): Promise<Challenge | null>; // Re-check the current page, e.g. after a click or form submit
   // Facts the page can see (UA, webdriver, languages, timezone, locale, WebGL renderer, screen) plus notes on config
   // inconsistencies to fix. The egress IP is not checked. Reports only; agbr-kit never masks automation signals.

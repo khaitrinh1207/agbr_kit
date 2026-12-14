@@ -244,6 +244,12 @@ function playwrightReason(message) {
   return maskSensitiveText([lines[0], ...steps].join(" | "));
 }
 
+// Runs in the page's main frame. Markers that do not depend on the page language (see classifyChallenge).
+const PAGE_MARKER_SCRIPT = `(() => ({
+  cloudflareChallenge: typeof window._cf_chl_opt === "object" && window._cf_chl_opt !== null,
+  duckduckgoAnomaly: /(^|\\.)duckduckgo\\.com$/.test(location.hostname) && !!document.querySelector('form[action*="/anomaly.js"]'),
+}))()`;
+
 function isLocatorTimeout(err) {
   return err?.name === "TimeoutError" || /Timeout \d+ms exceeded/i.test(String(err?.message || ""));
 }
@@ -769,6 +775,30 @@ export class CodeModeSession {
     }
   }
 
+  // A blocking challenge page often never reaches the requested load state; report it as a challenge, not a bare
+  // timeout. urlBefore (goto only): a goto that never left the previous page must not report that page's challenge.
+  async #navigateOrChallenge(page, navigation, { signal, stopPageLoad, urlBefore = null }) {
+    try {
+      return await this.#raceAbort(navigation, signal, stopPageLoad);
+    } catch (err) {
+      if (signal?.aborted || !isLocatorTimeout(err)) throw err;
+      if (urlBefore !== null && page.url() === urlBefore) throw err;
+      const title = await this.#titleWithin(page, CHALLENGE_TITLE_TIMEOUT_MS);
+      const challenge = await this.#readChallenge(page, title);
+      if (!challenge?.blocking) throw err;
+      return { url: page.url(), title, challenge, timedOut: true };
+    }
+  }
+
+  async #pageMarkers(page) {
+    if (typeof page.evaluate !== "function") return null;
+    return withinMs(
+      page.evaluate(PAGE_MARKER_SCRIPT).catch(() => null),
+      CHALLENGE_TITLE_TIMEOUT_MS,
+      null
+    );
+  }
+
   async #readChallenge(page, title, resp = null) {
     let frames = [];
     try {
@@ -786,6 +816,7 @@ export class CodeModeSession {
       url: page.url(),
       title,
       cfMitigated,
+      pageMarkers: await this.#pageMarkers(page),
       frameUrls: frames.map((f) => f.url()),
       visibleChallengeFrameUrls: await this.#visiblePopupFrameUrls(frames),
     });
@@ -1452,14 +1483,10 @@ export class CodeModeSession {
       case "goto": {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
-        const resp = await this.#raceAbort(
-          page.goto(String(args[0]), {
-            waitUntil: opts.waitUntil || "domcontentloaded",
-            timeout,
-          }),
-          signal,
-          stopPageLoad
-        );
+        const urlBefore = page.url();
+        const nav = page.goto(String(args[0]), { waitUntil: opts.waitUntil || "domcontentloaded", timeout });
+        const resp = await this.#navigateOrChallenge(page, nav, { signal, stopPageLoad, urlBefore });
+        if (resp?.timedOut) return { ...resp, status: null };
         const title = await page.title().catch(() => "");
         const challenge = await this.#readChallenge(page, title, resp);
         return { url: page.url(), status: resp ? resp.status() : null, title, ...(challenge ? { challenge } : {}) };
@@ -1467,11 +1494,9 @@ export class CodeModeSession {
       case "reload": {
         const opts = asObj(args[0]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
-        const resp = await this.#raceAbort(
-          page.reload({ waitUntil: opts.waitUntil || "domcontentloaded", timeout }),
-          signal,
-          stopPageLoad
-        );
+        const nav = page.reload({ waitUntil: opts.waitUntil || "domcontentloaded", timeout });
+        const resp = await this.#navigateOrChallenge(page, nav, { signal, stopPageLoad });
+        if (resp?.timedOut) return resp;
         const title = await page.title().catch(() => "");
         const challenge = await this.#readChallenge(page, title, resp);
         return { url: page.url(), title, ...(challenge ? { challenge } : {}) };
