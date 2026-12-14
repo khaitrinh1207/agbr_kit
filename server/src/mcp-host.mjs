@@ -1603,7 +1603,7 @@ export class McpHost {
           status: "released",
           alreadyReleased: true,
           ...pending,
-          note: "User already released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+          note: "User already released Takeover Control. Review humanActions and call browser.snapshot({ interactive: true, viewport: true }) or browser.find(text) if you need fresh element refs before continuing.",
         };
       }
       if (session.closed) {
@@ -1681,7 +1681,7 @@ export class McpHost {
               status: "released",
               alreadyReleased: true,
               ...pendingAfter,
-              note: "User already released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+              note: "User already released Takeover Control. Review humanActions and call browser.snapshot({ interactive: true, viewport: true }) or browser.find(text) if you need fresh element refs before continuing.",
             };
           }
           if (!session.takeover.active) {
@@ -1767,7 +1767,7 @@ export class McpHost {
         return {
           status: "released",
           ...pending,
-          note: "Human released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+          note: "Human released Takeover Control. Review humanActions and call browser.snapshot({ interactive: true, viewport: true }) or browser.find(text) if you need fresh element refs before continuing.",
         };
       }
       if (session.closed) {
@@ -1807,7 +1807,7 @@ export class McpHost {
       return {
         status: "released",
         ...pub,
-        note: "Human released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+        note: "Human released Takeover Control. Review humanActions and call browser.snapshot({ interactive: true, viewport: true }) or browser.find(text) if you need fresh element refs before continuing.",
       };
     }
     if (outcome.kind === "session_closed") {
@@ -1834,7 +1834,7 @@ export class McpHost {
         return {
           status: "released",
           ...pending,
-          note: "Human released Takeover Control. Review humanActions and call browser.snapshot() if you need fresh element refs before continuing.",
+          note: "Human released Takeover Control. Review humanActions and call browser.snapshot({ interactive: true, viewport: true }) or browser.find(text) if you need fresh element refs before continuing.",
         };
       }
       if (!session.takeover.active) {

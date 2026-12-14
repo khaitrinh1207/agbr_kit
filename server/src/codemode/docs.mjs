@@ -5,9 +5,11 @@ export const BROWSER_EXECUTE_DESCRIPTION = `Run async JS/TS in an isolated Quick
 
 Target: selector string | { ref } | { selector, hasText?, has?, nth? } | { role, name? } | { label } | { placeholder } | { testId } | { text } | { within, target } | { frame, target } (RegExp supported)
 
+Fast path: act by { role, name } / { label } without a snapshot first; to look, use find or snapshot({interactive:true}); see docs for observe/missTimeout.
+
 Key methods on \`browser\`:
 - Nav: goto, reload, back, forward, url, title, setViewport, detectChallenge, fingerprint (goto/reload may add \`challenge\`; see docs)
-- Inspect/Artifacts: snapshot, text, html, value, attr, allTexts, allAttrs, boundingBox, count, isVisible/isChecked/isDisabled/isEditable, screenshot({format?,save?,mask?,fullPage?,attach?}), pdf, startTracing, stopTracing, metrics
+- Inspect/Artifacts: find, snapshot, text, html, value, attr, allTexts, allAttrs, boundingBox, count, isVisible/isChecked/isDisabled/isEditable, screenshot({format?,save?,mask?,fullPage?,attach?}), pdf, startTracing, stopTracing, metrics
 - Interact: click, dblclick, fill, type, clear, focus, select, check, hover, press, scroll, dragAndDrop, mouseClick, mouseMove, setInputFiles, clipboardRead, clipboardWrite
 - Wait/Eval: waitFor, waitForLoadState, waitForURL, waitForText, waitForResponse, waitForPopup, waitForDownload, saveResponseBody, sleep(<=10000), eval(fn|expr,arg?,{frame?})
 - Network/Mock: console, network, websockets, dialogs, clearDiagnostics, mockRoute, abortRoute, modifyRoute, unroute, routes, setExtraHTTPHeaders, setOffline
@@ -22,8 +24,9 @@ const DOC_SECTIONS = Object.freeze({
 // browser_wait_for_release({ waitForAcquire: true }). blocking && !handoff (cloudflare_blocked = firewall block): stop and report.
 // blocking=false: a widget is on the page; continue and re-check if a submit stalls. Never solve, bypass, or retry in a loop.
 type Challenge = { kind: "cloudflare" | "cloudflare_blocked" | "google_sorry" | "recaptcha" | "hcaptcha" | "turnstile"; blocking: boolean; handoff: boolean; hint: string };
+// observe (see topic "interaction"): "interactive" or "diff" adds \`elements\`, the controls in view, so no snapshot is needed after goto.
 interface BrowserNav {
-  goto(url: string, opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; status: number | null; title: string; challenge?: Challenge }>;
+  goto(url: string, opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number; observe?: Observe }): Promise<{ url: string; status: number | null; title: string; challenge?: Challenge } & Partial<Observed>>;
   reload(opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; title: string; challenge?: Challenge }>;
   detectChallenge(): Promise<Challenge | null>; // Re-check the current page, e.g. after a click or form submit
   // Facts the page can see (UA, webdriver, languages, timezone, locale, WebGL renderer, screen) plus notes on config
@@ -45,7 +48,7 @@ type TargetFilter = { hasText?: TextPattern; hasNotText?: TextPattern; has?: Tar
 type Target =
   | string // CSS or Playwright selector (e.g. "#submit", "text=Save")
   | ({ selector: string } & TargetFilter)
-  | ({ ref: string } & TargetFilter) // Ref from browser.snapshot(), including cross-iframe refs like "f1e2"
+  | ({ ref: string } & TargetFilter) // Ref from browser.find() / snapshot() / observe / error Candidates, incl. cross-iframe refs like "f1e2"
   | ({ role: string; name?: TextPattern; exact?: boolean } & TargetFilter)
   | ({ label: TextPattern; exact?: boolean } & TargetFilter)
   | ({ placeholder: TextPattern; exact?: boolean } & TargetFilter)
@@ -56,13 +59,24 @@ type Target =
 
 type KeyModifier = "Alt" | "Control" | "ControlOrMeta" | "Meta" | "Shift";
 
+// observe: true -> url/title/navigated/newTab/dialog after a short settle window (~150-300 ms; navigations it sees
+// are awaited to domcontentloaded); "diff" -> + \`changes\` since just before the action ("+ added", "~ changed",
+// "- removed" lines, max 40), or \`elements\` when the page navigated; "interactive" -> + \`elements\`.
+// Changes that happen later than the settle window are not included: waitForText/waitFor, then snapshot({ diff: true }).
+// Element lines look like: e12 button "Sign in" [disabled]. Values of inputs and of role=textbox editors are never included.
+type Observe = true | "diff" | "interactive";
+type Observed = { ok: true; url: string; title: string; navigated: boolean; newTab?: { index: number; url: string }; dialog?: { type: string; message: string; action: string }; changes?: string; elements?: string };
+// missTimeout: fail after this many ms when NO element matches (default: wait the full timeout, 15000 ms).
+// On a locator timeout the error message adds: Candidates (retry with { ref }): e5 button "Sign in"; ...
+type ActOpts = { timeout?: number; missTimeout?: number };
+
 interface BrowserInteract {
-  click(target: Target, opts?: { button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: KeyModifier[]; position?: { x: number; y: number }; delay?: number; force?: boolean; timeout?: number }): Promise<{ ok: true }>;
-  dblclick(target: Target, opts?: { button?: "left" | "right" | "middle"; modifiers?: KeyModifier[]; position?: { x: number; y: number }; delay?: number; force?: boolean; timeout?: number }): Promise<{ ok: true }>;
-  fill(target: Target, value: string, opts?: { timeout?: number }): Promise<{ ok: true }>;
-  type(target: Target, text: string, opts?: { delay?: number; timeout?: number }): Promise<{ ok: true }>;
-  clear(target: Target, opts?: { force?: boolean; timeout?: number }): Promise<{ ok: true }>;
-  focus(target: Target, opts?: { timeout?: number }): Promise<{ ok: true }>;
+  click(target: Target, opts?: ActOpts & { observe?: Observe; button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: KeyModifier[]; position?: { x: number; y: number }; delay?: number; force?: boolean }): Promise<{ ok: true } | Observed>;
+  dblclick(target: Target, opts?: ActOpts & { observe?: Observe; button?: "left" | "right" | "middle"; modifiers?: KeyModifier[]; position?: { x: number; y: number }; delay?: number; force?: boolean }): Promise<{ ok: true } | Observed>;
+  fill(target: Target, value: string, opts?: ActOpts & { observe?: Observe }): Promise<{ ok: true } | Observed>;
+  type(target: Target, text: string, opts?: ActOpts & { observe?: Observe; delay?: number }): Promise<{ ok: true } | Observed>;
+  clear(target: Target, opts?: ActOpts & { force?: boolean }): Promise<{ ok: true }>;
+  focus(target: Target, opts?: ActOpts): Promise<{ ok: true }>;
   select(target: Target, values: string | string[]): Promise<string[]>;
   check(target: Target, checked?: boolean): Promise<{ ok: true }>;
   hover(target: Target): Promise<{ ok: true }>;
@@ -91,7 +105,15 @@ interface BrowserInteract {
 
   inspection: `// Topic: inspection
 interface BrowserInspect {
-  snapshot(opts?: { selector?: Target; maxChars?: number }): Promise<string>; // AI-mode YAML ARIA tree with [ref=eN]
+  // Default: AI-mode YAML ARIA tree with [ref=eN], cut at maxChars (default 32000) with a hint line.
+  // interactive: one line per control/heading (e12 button "Sign in" [checked]), repeated siblings collapsed
+  //   (… +397 more button "View {n}"; collapse: false disables), never input values. viewport: only what is on screen.
+  // diff: compares the whole page with this tab's baseline, set by the last snapshot({ diff }), unscoped
+  //   snapshot({ interactive }) (no selector/depth), or observe "diff"/"interactive" ("+", "~", "-" lines).
+  // Text inside an editable region WITHOUT role=textbox (bare contenteditable) shows like any page text, as in snapshot().
+  snapshot(opts?: { selector?: Target; maxChars?: number; depth?: number; interactive?: boolean; viewport?: boolean; collapse?: boolean; maxItems?: number; diff?: boolean }): Promise<string>;
+  // Search names and visible text (case-insensitive substring or RegExp); far cheaper than reading a full snapshot.
+  find(query: string | RegExp, opts?: { role?: string; selector?: Target; maxResults?: number }): Promise<{ total: number; matches: Array<{ ref: string; role: string; name: string; text?: string; path: string }> }>;
   text(target?: Target, opts?: { maxChars?: number }): Promise<string>;
   html(target?: Target, opts?: { maxChars?: number }): Promise<string>;
   value(target: Target): Promise<string>;

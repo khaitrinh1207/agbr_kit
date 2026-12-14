@@ -33,7 +33,7 @@ Keep this repository **100% decoupled from any specific company or downstream pr
 | `scripts/` | `install.sh` (zero-`sudo` universal CLI installer defaulting to `~/.local/bin` with PATH shadow detection), `install.ps1` (Windows PowerShell installer with SHA-256 verification), `install-vps.sh` (idempotent Docker Engine + Compose v2 installer incl. Amazon Linux) & `embed.go` |
 | `.github/` | `CODEOWNERS`, `workflows/ci.yml`, `workflows/pr-check.yml` (`Conventional Commits` + `SPDX License Headers`), `workflows/release.yml`, `dependabot.yml`, PR/issue templates |
 | `e2e/` | Two-container Compose E2E (`e2e.test.mjs`) & Playwright Live View/IME/Studio UI tests (`live-ui.test.mjs`, `live-ui-studio.test.mjs`) |
-| `bench/` | Heavy-SPA concurrency benchmark (`bench.mjs`, `fixture.html`) |
+| `bench/` | Heavy-SPA concurrency benchmark (`bench.mjs`, `fixture.html`) and Code Mode per-step payload/latency benchmark (`agent-steps.mjs`) |
 | `docker-compose.yml` | Local development two-container stack (`agbr-gateway` + `agbr-browser`) |
 
 ## 3. Running & Verifying Changes

@@ -38,6 +38,29 @@ Note: `browser_live_view`, `browser_close_context`, and per-call `context` routi
    - Interaction & emulation: `dragAndDrop`, `mouseClick`, `mouseMove`, `dblclick`, `clear`, `focus`, `allTexts`, `allAttrs`, `boundingBox`, `isChecked`, `isDisabled`, `isEditable`, `waitForPopup`, `dialogs` / queued `handleDialog`, `clipboardRead` / `clipboardWrite`, `emulateMedia`, `setGeolocation`, `grantPermissions` / `clearPermissions`, `addCookies`, `clearCookies(filter?)`, `storageState()`, and `resetContext({ storageState, device, viewport, userAgent, isMobile, hasTouch, deviceScaleFactor, timezoneId, locale, colorScheme, geolocation, permissions })`.
    - Unscoped `browser.snapshot()`, `browser.text()`, and `browser.html()` resolve `.first()` automatically so multi-`<body>` pages never fail strict mode.
 
+### Fast Path (fewest turns, lowest latency)
+
+Each extra `browser_execute` turn costs seconds of model time; a wrong locator costs the full 15 s action timeout. Snapshot-then-act is the slow path.
+
+1. **Act directly** with semantic targets (`{ role, name: /…/i }`, `{ label }`, `{ placeholder }`, `{ text }`) — do not snapshot first.
+2. **Probe optional elements** (cookie banners, popups, optional steps) with `await browser.count(target)` (~15 ms) or pass `{ missTimeout: 2000 }` to `click`/`dblclick`/`fill`/`type`/`clear`/`focus`; never let them wait 15 s.
+3. **Verify cheaply** with `waitForURL` / `waitForText` / `url()` / `title()`, or pass `{ observe: "diff" }` to `goto`/`click`/`dblclick`/`fill`/`type` to get `{ url, title, navigated, newTab?, dialog?, changes | elements }` in the same call (`changes` = `+`/`~`/`-` element lines; `elements` = controls in view after a navigation). `observe` waits a short settle window (~150–300 ms, longer when it sees a navigation); for slower updates use `waitForText`/`waitFor`, then `snapshot({ diff: true })`. `goto(url, { observe: "interactive" })` replaces the first snapshot on a new page.
+4. **Look only when needed, and small**: `browser.find("Invoice 123")` → `{ total, matches: [{ ref, role, name, path }] }`; `browser.snapshot({ interactive: true, viewport: true })` → one line per control in view (`e12 button "Sign in" [disabled]`, repeated rows collapsed as `… +397 more button "View {n}"`); `browser.snapshot({ diff: true })` → only what changed since the last interactive/diff snapshot or observe; `snapshot({ selector: "form" })` for one region. Full `snapshot()` output is cut at `maxChars` (32 000) and covers only the top of large pages.
+5. **Recover in one turn**: a locator timeout error says whether the target was `not found` or `matched N element(s) but was not actionable`, and lists `Candidates (retry with { ref }): e5 button "Sign in"; …`. Retry with that `{ ref }`.
+6. Compact lists, `find`, diffs and candidates never include input values (passwords, OTPs, typed text, `role=textbox` rich-text editors). Text in a bare `contenteditable` without a textbox role shows like ordinary page text, as it does in `snapshot()`.
+
+```js
+// One turn: open, dismiss optional banner, log in, confirm, and see what is on the next screen.
+const page = await browser.goto("https://app.example.com/login", { observe: "interactive" });
+if (await browser.count({ role: "button", name: /accept cookies/i })) {
+  await browser.click({ role: "button", name: /accept cookies/i });
+}
+await browser.fill({ label: /email/i }, "demo@example.com");
+await browser.fill({ label: /password/i }, "demo-pass");
+const after = await browser.click({ role: "button", name: /sign in/i }, { observe: "diff" });
+return { loginControls: page.elements, navigated: after.navigated, url: after.url, next: after.elements ?? after.changes };
+```
+
 ### Sandbox & Payload Limits
 
 | Boundary | Limit / Rule |
@@ -123,7 +146,7 @@ return intl;
 **Hard Rule on `409 human_takeover_active` (Automatic Resume on Release):**
 - When the user clicks **Take Control** inside a screen frame, active scripts abort immediately with `human_takeover_active` — **never retry `browser_execute` or Playwright tools in a loop**. (`browser_docs` and `browser_wait_for_release` remain available.)
 - **Immediately call `browser_wait_for_release({ timeoutMs: 45000 })`** (passing `context` as well if running as a named subagent/swarm worker). It blocks silently with progress heartbeats and resolves **within milliseconds** when the user clicks the lit Take Control toggle button again to release control, returning `{ status: "released", before, after, humanActions }` (clicks, non-secret inputs with passwords/OTPs strictly redacted, navigations, tab changes, viewport changes, and human-triggered downloads).
-- If `status === "still_active"`, call `browser_wait_for_release` again to keep waiting without spamming the user; once `status === "released"`, review `humanActions`, call `browser.snapshot()` if fresh element refs are needed, and **continue automatically** without waiting for a manual chat prompt.
+- If `status === "still_active"`, call `browser_wait_for_release` again to keep waiting without spamming the user; once `status === "released"`, review `humanActions`, call `browser.snapshot({ interactive: true, viewport: true })` or `browser.find(text)` if fresh element refs are needed, and **continue automatically** without waiting for a manual chat prompt.
 - `goto()` / `reload()` return a `challenge` field `{ kind, blocking, handoff, hint }` on human-verification pages, and `browser.detectChallenge()` re-checks after a click or submit. `handoff: true` (Cloudflare "Just a moment", Google `/sorry/`, a visible reCAPTCHA/hCaptcha image challenge): wait a few seconds, re-check, and if it is still there hand off as below. `blocking: true` with `handoff: false` (`cloudflare_blocked`, a firewall block): no takeover can pass it, so stop and report it. `blocking: false` (a widget on the page): continue and re-check if the flow stalls. Never try to solve, bypass, or retry a challenge in a loop. `browser.fingerprint()` lists what the page can see (UA, `webdriver`, timezone, locale, WebGL) with notes on config to fix; it does not check the egress IP, so compare the timezone with the server's location yourself.
 - For proactive handoffs (CAPTCHA, 2FA/MFA, login), call `browser_live_view({ open: true })` and then `browser_wait_for_release({ waitForAcquire: true, timeoutMs: 45000 })` to wait for the user to take and release control. If the user took control and released *between* agent turns, the next `browser_execute` response also automatically attaches `humanTakeover` once.
 - **Viewport:** `browser.setViewport(1600, 1000)` and `browser.setViewport({ width: 1600, height: 1000 })` both work and return the applied size; an unreadable size throws instead of resetting to 1280×800. New tabs open at the active tab's size, and `resetContext({ viewport })` keeps its size on the first page.
@@ -131,7 +154,7 @@ return intl;
 
 ## Debugging & Error Recovery
 
-Use `browser.console({ level: "error", tab: "current" })`, `browser.network({ failedOnly: true, tab: "current" })`, `browser.websockets({ tab: "current" })`, `browser.screenshot({ attach: true })`, and scoped `browser.snapshot({ selector, maxChars })` to diagnose failing pages. Pass `tab: "all"` or a numeric `tab` index to inspect background tabs.
+Use `browser.console({ level: "error", tab: "current" })`, `browser.network({ failedOnly: true, tab: "current" })`, `browser.websockets({ tab: "current" })`, `browser.screenshot({ attach: true })`, `browser.find(text)`, `browser.snapshot({ interactive: true, viewport: true })`, and scoped `browser.snapshot({ selector, maxChars })` to diagnose failing pages. Read the `Candidates` line of a locator timeout before taking any new snapshot. Pass `tab: "all"` or a numeric `tab` index to inspect background tabs.
 
 | Error Code | Action |
 |---|---|
@@ -150,3 +173,5 @@ Use `browser.console({ level: "error", tab: "current" })`, `browser.network({ fa
 - Passing local filesystem paths straight into `browser.setInputFiles()` without staging first via `browser_file_upload({ stageOnly: true })`.
 - Polling `browser_execute` after receiving `409 human_takeover_active`, or pasting `?nonce=` Live View links into persistent logs.
 - Returning full `browser.html()` instead of a scoped `browser.snapshot()` or specific text/attributes.
+- Taking a full `browser.snapshot()` before every action, or re-snapshotting just to check an action worked (use semantic targets, `find()`, `snapshot({ interactive: true, viewport: true })`, and `{ observe: "diff" }`).
+- Letting optional elements wait the full 15 s timeout instead of probing with `count()` or `{ missTimeout }`.

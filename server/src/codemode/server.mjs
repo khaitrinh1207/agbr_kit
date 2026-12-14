@@ -307,7 +307,7 @@ function remediationForToolError(message) {
     return "URL or navigation did not settle before timeout. Check browser.url(), browser.network({ failedOnly: true }), or raise timeoutMs.";
   }
   if (/Timeout/i.test(msg) && /locator|selector|waiting for/i.test(msg)) {
-    return "Target element was not found or visible before timeout. Call browser.snapshot() to inspect current ARIA refs or verify the active tab/frame.";
+    return "Target element was not found or visible before timeout. Retry with a { role, name } / { label } locator or a { ref } from browser.find(text) or browser.snapshot({ interactive: true, viewport: true }), or verify the active tab/frame.";
   }
   if (/Target page, context or browser has been closed/i.test(msg)) {
     return "Active tab or context closed. Call browser.tabs() to switch tabs or browser.newTab() to open a new page.";

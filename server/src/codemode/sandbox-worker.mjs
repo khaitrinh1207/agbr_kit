@@ -142,7 +142,7 @@ const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
   // Maps pattern/target-accepting SDK methods to the argument indices that accept RegExp values.
   const PATTERN_ARG_INDICES = objectCreate(null);
   const patternArg0 = [
-    "snapshot", "text", "html", "value", "attr", "count", "isVisible",
+    "snapshot", "find", "text", "html", "value", "attr", "count", "isVisible",
     "allTexts", "allAttrs", "boundingBox", "isChecked", "isDisabled", "isEditable",
     "screenshot", "click", "dblclick", "fill", "type", "clear", "focus",
     "select", "check", "hover", "scroll", "setInputFiles", "waitFor",

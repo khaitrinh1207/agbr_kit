@@ -14,6 +14,16 @@ import {
 } from "../utils.mjs";
 import { classifyChallenge, isChallengePopupFrame } from "./challenge.mjs";
 import { analyzeFingerprint, collectFingerprintFacts } from "./fingerprint.mjs";
+import {
+  DEFAULT_MAX_ITEMS,
+  describeEntry,
+  diffElementStates,
+  elementStateMap,
+  findElements,
+  flattenAriaTree,
+  formatElements,
+  rankCandidates,
+} from "./snapshot-tools.mjs";
 
 export { maskSensitiveText, maskSensitiveUrl };
 
@@ -31,6 +41,35 @@ const CHALLENGE_TITLE_TIMEOUT_MS = 500;
 const FINGERPRINT_TIMEOUT_MS = 3_000;
 const DEFAULT_TEXT_CAP = 32_000;
 const DEFAULT_VIEWPORT = { width: 1280, height: 800 };
+const OBSERVE_SETTLE_MS = 1_000;
+const OBSERVE_GRACE_MS = 150;
+const OBSERVE_NAV_SETTLE_MS = 5_000;
+const OBSERVE_MAX_ITEMS = 60;
+const OBSERVE_MAX_CHARS = 8_000;
+const CANDIDATE_PROBE_MS = 1_000;
+const MAX_CALL_LOG_LINES = 3;
+const WAIT_FOR_ABSENCE_STATES = new Set(["hidden", "detached"]);
+const MAX_SNAPSHOT_ITEMS = 5_000;
+const VALID_OBSERVE_MODES = new Set([true, "diff", "interactive"]);
+// Index of the options argument for actions that accept { observe }.
+const OBSERVE_OPTS_INDEX = Object.freeze({ goto: 1, click: 1, dblclick: 1, fill: 2, type: 2 });
+// Index of the target argument for calls whose locator timeouts get closest-match candidates.
+const TARGET_ARG_INDEX = Object.freeze({
+  click: 0,
+  dblclick: 0,
+  fill: 0,
+  type: 0,
+  clear: 0,
+  focus: 0,
+  select: 0,
+  check: 0,
+  hover: 0,
+  press: 1,
+  setInputFiles: 0,
+  waitFor: 0,
+  text: 0,
+  value: 0,
+});
 
 const VALID_REGEXP_FLAGS_RE = /^[gimsuvy]*$/;
 const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "networkidle"]);
@@ -90,6 +129,7 @@ export const SDK_METHODS = Object.freeze([
   "fingerprint",
   "setViewport",
   "snapshot",
+  "find",
   "text",
   "html",
   "value",
@@ -166,6 +206,61 @@ export const SDK_METHODS = Object.freeze([
 
 function asObj(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function observeModeOf(method, args) {
+  const index = OBSERVE_OPTS_INDEX[method];
+  if (index === undefined) return null;
+  const mode = asObj(args[index]).observe;
+  if (mode === undefined || mode === null || mode === false) return null;
+  if (!VALID_OBSERVE_MODES.has(mode)) {
+    throw new TypeError('observe must be true, "diff" or "interactive"');
+  }
+  return mode;
+}
+
+function missTimeoutOf(opts) {
+  return clampNumber(opts.missTimeout, 0, DEFAULT_NAV_TIMEOUT_MS, 0);
+}
+
+function truncateWithHint(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars — use find(), snapshot({ interactive: true, viewport: true }) or snapshot({ selector })]`;
+}
+
+// First line of a Playwright error plus the last call-log steps, which carry the actual cause
+// (for example "<div> intercepts pointer events" or "element is not enabled").
+function playwrightReason(message) {
+  const lines = String(message || "").split("\n");
+  const logStart = lines.findIndex((line) => /^\s*Call log:/i.test(line));
+  const steps =
+    logStart === -1
+      ? []
+      : lines
+          .slice(logStart + 1)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .slice(-MAX_CALL_LOG_LINES);
+  return maskSensitiveText([lines[0], ...steps].join(" | "));
+}
+
+function isLocatorTimeout(err) {
+  return err?.name === "TimeoutError" || /Timeout \d+ms exceeded/i.test(String(err?.message || ""));
+}
+
+async function withinMs(promise, ms, fallback) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise).catch(() => fallback),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(fallback), ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function clampNumber(value, min, max, fallback) {
@@ -548,6 +643,8 @@ export class CodeModeSession {
     this.activeRoutes = [];
     this.nextRouteId = 1;
     this.tracingActive = false;
+    // Last compact element state per page, the baseline for snapshot({ diff }) and observe: "diff".
+    this.lastElementStates = new WeakMap();
   }
 
   #setActivePageIndex(idx) {
@@ -729,9 +826,10 @@ export class CodeModeSession {
     }
   }
 
-  async #waitLocatorAbortable(loc, state, totalTimeoutMs, signal) {
-    if (!signal || typeof loc?.waitFor !== "function") return totalTimeoutMs;
-    const deadline = Date.now() + totalTimeoutMs;
+  async #waitLocatorAbortable(loc, state, totalTimeoutMs, signal, missTimeoutMs = 0) {
+    if ((!signal && !missTimeoutMs) || typeof loc?.waitFor !== "function") return totalTimeoutMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + totalTimeoutMs;
     const chunkMs = 250;
     let lastTimeoutErr = null;
     while (true) {
@@ -746,7 +844,7 @@ export class CodeModeSession {
         this.#assertOperational(signal);
         return Math.max(100, deadline - Date.now());
       } catch (err) {
-        if (err instanceof StructuredError || signal.aborted) {
+        if (err instanceof StructuredError || signal?.aborted) {
           throw err;
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -755,6 +853,11 @@ export class CodeModeSession {
           throw err;
         }
         lastTimeoutErr = err;
+        if (missTimeoutMs && Date.now() - startedAt >= missTimeoutMs && (await loc.count().catch(() => 1)) === 0) {
+          const missing = new Error(`Timeout ${missTimeoutMs}ms exceeded (missTimeout): no element matched`);
+          missing.name = "TimeoutError";
+          throw missing;
+        }
       }
     }
   }
@@ -1133,7 +1236,215 @@ export class CodeModeSession {
       page.evaluate?.(() => window.stop()).catch(() => {});
     };
 
-    return this.#raceAbort(this.#dispatchOnPage(method, args, execCtx, { context, page, pages, signal, stopPageLoad }), signal);
+    const observeMode = observeModeOf(method, args);
+    if (!observeMode) {
+      return this.#dispatchWithCandidates(method, args, execCtx, { context, page, pages, signal, stopPageLoad });
+    }
+    const before = await this.#raceAbort(this.#observeBefore(method, context, page, pages, observeMode, signal), signal);
+    try {
+      const result = await this.#dispatchWithCandidates(method, args, execCtx, { context, page, pages, signal, stopPageLoad });
+      const observed = await this.#raceAbort(this.#observeAfter(context, page, before, observeMode, signal), signal);
+      this.#assertOperational(signal);
+      return { ...observed, ...result };
+    } finally {
+      before.watch.dispose();
+    }
+  }
+
+  async #dispatchWithCandidates(method, args, execCtx, pageCtx) {
+    try {
+      return await this.#raceAbort(this.#dispatchOnPage(method, args, execCtx, pageCtx), pageCtx.signal);
+    } catch (err) {
+      throw await this.#withCandidates(err, method, args, pageCtx.page, pageCtx.signal);
+    }
+  }
+
+  // Listens from before the action so navigations and popups that start after it returns are still seen.
+  #watchActivity(context, page) {
+    const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : null;
+    const watch = { navigating: false, newPages: [] };
+    let markActivity;
+    let markSettled;
+    watch.activity = new Promise((resolve) => {
+      markActivity = resolve;
+    });
+    watch.settled = new Promise((resolve) => {
+      markSettled = resolve;
+    });
+    let navRequest = null;
+    const onRequest = (req) => {
+      if (req.isNavigationRequest?.() && req.frame?.() === mainFrame) {
+        navRequest = req;
+        watch.navigating = true;
+        markActivity();
+      }
+    };
+    const onRequestEnd = (req) => {
+      if (req === navRequest) markSettled();
+    };
+    const onFrameNavigated = (frame) => {
+      if (frame !== mainFrame) return;
+      watch.navigating = true;
+      markActivity();
+      markSettled();
+    };
+    const onPage = (newPage) => {
+      watch.newPages.push(newPage);
+      markActivity();
+    };
+    page.on?.("request", onRequest);
+    page.on?.("requestfinished", onRequestEnd);
+    page.on?.("requestfailed", onRequestEnd);
+    page.on?.("framenavigated", onFrameNavigated);
+    context.on?.("page", onPage);
+    watch.dispose = () => {
+      page.off?.("request", onRequest);
+      page.off?.("requestfinished", onRequestEnd);
+      page.off?.("requestfailed", onRequestEnd);
+      page.off?.("framenavigated", onFrameNavigated);
+      context.off?.("page", onPage);
+    };
+    return watch;
+  }
+
+  #viewportOf(page) {
+    return (typeof page.viewportSize === "function" && page.viewportSize()) || DEFAULT_VIEWPORT;
+  }
+
+  async #ariaEntries(root, { boxes = false, depth = 0, signal = null, timeout = DEFAULT_ACTION_TIMEOUT_MS } = {}) {
+    const tree = await root.ariaSnapshotJSON({
+      mode: "ai",
+      timeout,
+      ...(boxes ? { boxes: true } : {}),
+      ...(depth ? { depth } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    return flattenAriaTree(tree);
+  }
+
+  async #snapshotElements(page, root, opts, depth, signal) {
+    const entries = await this.#ariaEntries(root, { boxes: Boolean(opts.viewport), depth, signal });
+    if (!opts.selector && !depth) {
+      this.lastElementStates.set(page, { url: page.url(), map: elementStateMap(entries) });
+    }
+    return formatElements(entries, {
+      viewport: opts.viewport ? this.#viewportOf(page) : null,
+      collapse: opts.collapse !== false,
+      maxItems: clampNumber(opts.maxItems, 1, MAX_SNAPSHOT_ITEMS, DEFAULT_MAX_ITEMS),
+    });
+  }
+
+  async #snapshotDiff(page, signal) {
+    const entries = await this.#ariaEntries(page.locator("body").first(), { boxes: true, signal });
+    const current = { url: page.url(), map: elementStateMap(entries) };
+    const previous = this.lastElementStates.get(page);
+    this.lastElementStates.set(page, current);
+    if (!previous || previous.url !== current.url) {
+      const header = previous
+        ? `# page changed to ${maskSensitiveUrl(current.url)}; interactive elements in view:`
+        : "# no previous snapshot for this tab; interactive elements in view:";
+      return `${header}\n${formatElements(entries, { viewport: this.#viewportOf(page) })}`;
+    }
+    const diff = diffElementStates(previous.map, current.map);
+    if (diff.lines.length === 0) return "# no changes since the last snapshot";
+    return `# diff: +${diff.added} ~${diff.changed} -${diff.removed}\n${diff.lines.join("\n")}`;
+  }
+
+  async #observeBefore(method, context, page, pages, mode, signal) {
+    const states =
+      mode === "diff" && method !== "goto"
+        ? elementStateMap(await this.#ariaEntries(page.locator("body").first(), { signal }))
+        : null;
+    return {
+      url: page.url(),
+      pages: new Set(pages),
+      dialogCount: (this.pageDialogLogs.get(page) || []).length,
+      states,
+      watch: this.#watchActivity(context, page),
+    };
+  }
+
+  async #settleAfterAction(page, before) {
+    const { watch } = before;
+    const twoFrames = page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))
+    );
+    await withinMs(twoFrames, OBSERVE_SETTLE_MS, false);
+    if (!watch.navigating && watch.newPages.length === 0) {
+      await withinMs(watch.activity, OBSERVE_GRACE_MS, false);
+    }
+    if (watch.navigating || page.url() !== before.url) {
+      await withinMs(watch.settled, OBSERVE_NAV_SETTLE_MS, false);
+      await withinMs(page.waitForLoadState("domcontentloaded", { timeout: OBSERVE_NAV_SETTLE_MS }), OBSERVE_NAV_SETTLE_MS, null);
+    }
+  }
+
+  async #newTabSince(context, before) {
+    const openPages = this.#openPages(context);
+    const fresh = [...before.watch.newPages, ...openPages].find((p) => !before.pages.has(p) && openPages.includes(p));
+    if (!fresh) return null;
+    await withinMs(fresh.waitForLoadState?.("domcontentloaded", { timeout: OBSERVE_NAV_SETTLE_MS }), OBSERVE_NAV_SETTLE_MS, null);
+    return { index: openPages.indexOf(fresh), url: fresh.url() };
+  }
+
+  async #observeAfter(context, page, before, mode, signal) {
+    await this.#settleAfterAction(page, before);
+    const url = page.url();
+    const out = { url, title: await this.#titleWithin(page, CHALLENGE_TITLE_TIMEOUT_MS), navigated: url !== before.url };
+    const newTab = await this.#newTabSince(context, before);
+    if (newTab) out.newTab = newTab;
+    const dialogs = this.pageDialogLogs.get(page) || [];
+    if (dialogs.length > before.dialogCount) {
+      const last = dialogs[dialogs.length - 1];
+      out.dialog = { type: last.type, message: last.message, action: last.action };
+    }
+    if (mode === true) return out;
+
+    const entries = await this.#ariaEntries(page.locator("body").first(), { boxes: true, signal });
+    const states = elementStateMap(entries);
+    this.lastElementStates.set(page, { url, map: states });
+    if (mode === "interactive" || out.navigated || !before.states) {
+      const elements = formatElements(entries, { viewport: this.#viewportOf(page), maxItems: OBSERVE_MAX_ITEMS });
+      out.elements = truncateWithHint(elements, OBSERVE_MAX_CHARS);
+      return out;
+    }
+    const diff = diffElementStates(before.states, states);
+    out.changes = diff.lines.length ? truncateWithHint(diff.lines.join("\n"), OBSERVE_MAX_CHARS) : "(no changes)";
+    return out;
+  }
+
+  async #withCandidates(err, method, args, page, signal) {
+    const target = args[TARGET_ARG_INDEX[method]];
+    if (!target || err instanceof StructuredError || signal?.aborted || this.session.takeover?.active) return err;
+    if (!isLocatorTimeout(err)) return err;
+    if (method === "waitFor" && WAIT_FOR_ABSENCE_STATES.has(asObj(args[1]).state)) return err;
+    let matched = -1;
+    try {
+      matched = await withinMs(resolveTargetLocator(page, target).count(), CANDIDATE_PROBE_MS, -1);
+    } catch {
+      return err;
+    }
+    const probe = this.#ariaEntries(page.locator("body").first(), { signal, timeout: CANDIDATE_PROBE_MS });
+    const candidates = rankCandidates(await withinMs(probe, CANDIDATE_PROBE_MS, []), target).map(describeEntry);
+    const desc = summarizeTargetForHud(target) || "target";
+    const reason = playwrightReason(err.message);
+    const summary =
+      matched === 0
+        ? `Target not found: ${desc} (no element matched). ${reason}`
+        : matched > 0
+          ? `Target matched ${matched} element(s) but was not actionable (hidden, covered, disabled or detached): ${desc}. ${reason}`
+          : reason;
+    const message = candidates.length ? `${summary}\nCandidates (retry with { ref }): ${candidates.join("; ")}` : summary;
+    return new StructuredError({
+      layer: LAYERS.PLAYWRIGHT_MCP,
+      code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+      message,
+      remediation:
+        matched > 0
+          ? "The element exists but is not actionable: wait until it is enabled or visible, scroll it into view, close overlays, or target one element with { nth } or { ref }."
+          : 'Retry with { ref: "eN" } from Candidates, or call browser.find(text) / browser.snapshot({ interactive: true, viewport: true }). Pass { missTimeout } for elements that may be absent.',
+      httpStatus: 400,
+    });
   }
 
   async #dispatchOnPage(method, args, execCtx, { context, page, pages, signal, stopPageLoad }) {
@@ -1213,18 +1524,39 @@ export class CodeModeSession {
       case "snapshot": {
         const opts = asObj(args[0]);
         const maxChars = clampNumber(opts.maxChars, 500, 128_000, DEFAULT_TEXT_CAP);
+        const depth = clampNumber(opts.depth, 0, 100, 0);
+        if (opts.diff) {
+          return truncateWithHint(await this.#snapshotDiff(page, signal), maxChars);
+        }
         const loc = opts.selector ? resolveTargetLocator(page, opts.selector) : page.locator("body").first();
+        if (opts.interactive || opts.viewport) {
+          return truncateWithHint(await this.#snapshotElements(page, loc, opts, depth, signal), maxChars);
+        }
+        const depthOpt = depth ? { depth } : {};
         let snap;
         try {
-          snap = await loc.ariaSnapshot({ mode: "ai", timeout: DEFAULT_ACTION_TIMEOUT_MS });
+          snap = await loc.ariaSnapshot({ mode: "ai", timeout: DEFAULT_ACTION_TIMEOUT_MS, ...depthOpt });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (!/unknown.*mode|unexpected.*mode|invalid.*mode/i.test(msg)) {
             throw err;
           }
-          snap = await loc.ariaSnapshot({ timeout: DEFAULT_ACTION_TIMEOUT_MS });
+          snap = await loc.ariaSnapshot({ timeout: DEFAULT_ACTION_TIMEOUT_MS, ...depthOpt });
         }
-        return snap.length > maxChars ? `${snap.slice(0, maxChars)}\n... [truncated]` : snap;
+        return truncateWithHint(snap, maxChars);
+      }
+      case "find": {
+        const query = args[0];
+        const isQuery = (typeof query === "string" && query !== "") || query instanceof RegExp || isSerializedRegExp(query);
+        if (!isQuery) {
+          throw new TypeError("find(query) requires a non-empty string or RegExp");
+        }
+        const opts = asObj(args[1]);
+        const root = opts.selector ? resolveTargetLocator(page, opts.selector) : page.locator("body").first();
+        return findElements(await this.#ariaEntries(root, { signal }), revivePattern(query), {
+          role: typeof opts.role === "string" ? opts.role : "",
+          maxResults: opts.maxResults,
+        });
       }
       case "text": {
         const opts = asObj(args[1]);
@@ -1466,7 +1798,7 @@ export class CodeModeSession {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
-        const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal);
+        const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal, missTimeoutOf(opts));
         const clickOpts = {
           button: opts.button || "left",
           clickCount: clampNumber(opts.clickCount, 1, 3, 1),
@@ -1487,7 +1819,7 @@ export class CodeModeSession {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
-        const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal);
+        const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal, missTimeoutOf(opts));
         const dblOpts = {
           button: opts.button || "left",
           force: Boolean(opts.force),
@@ -1507,7 +1839,7 @@ export class CodeModeSession {
         const opts = asObj(args[2]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
-        const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal);
+        const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal, missTimeoutOf(opts));
         await this.#raceAbort(
           loc.fill(String(args[1] ?? ""), {
             timeout: Math.max(100, rem),
@@ -1520,7 +1852,7 @@ export class CodeModeSession {
         const opts = asObj(args[2]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
-        const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal);
+        const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal, missTimeoutOf(opts));
         await this.#raceAbort(
           loc.pressSequentially(String(args[1] ?? ""), {
             delay: clampNumber(opts.delay, 0, 200, 0),
@@ -1534,7 +1866,7 @@ export class CodeModeSession {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
-        const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal);
+        const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal, missTimeoutOf(opts));
         await this.#raceAbort(loc.clear({ force: Boolean(opts.force), timeout: Math.max(100, rem) }), signal);
         return { ok: true };
       }
@@ -1542,7 +1874,7 @@ export class CodeModeSession {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
-        const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal);
+        const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal, missTimeoutOf(opts));
         await this.#raceAbort(loc.focus({ timeout: Math.max(100, rem) }), signal);
         return { ok: true };
       }
