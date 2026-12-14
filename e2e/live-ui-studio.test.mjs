@@ -297,7 +297,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
           ok: true,
           protocolVersion: 1,
           serverVersion: "1.0.0",
-          playwrightVersion: "1.65.2",
+          playwrightVersion: "1.66.0",
           toolMode: "code",
           workers: { active: 2, warm: 1, max: 6, draining: 0 },
           sessions: { active: 3, queued: 0 },
@@ -800,7 +800,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
       };
     });
     assert.equal(vpsPopMetrics.fitsViewport, true, "VPS popover must stay clamped within viewport");
-    assert.ok(vpsPopMetrics.runtime.includes("Code Mode") && vpsPopMetrics.runtime.includes("1.65.2"), `unexpected runtime badge: ${vpsPopMetrics.runtime}`);
+    assert.ok(vpsPopMetrics.runtime.includes("Code Mode") && vpsPopMetrics.runtime.includes("1.66.0"), `unexpected runtime badge: ${vpsPopMetrics.runtime}`);
     assert.ok(vpsPopMetrics.memText.includes("34.5%"), `unexpected mem pct: ${vpsPopMetrics.memText}`);
     assert.ok(vpsPopMetrics.cpuText.includes("21.4%"), `unexpected cpu pct: ${vpsPopMetrics.cpuText}`);
     assert.ok(vpsPopMetrics.sparkPaths >= 2, "VPS memory sparkline must render line & area even on cold start");
@@ -1121,7 +1121,7 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     ok: true,
     protocolVersion: 1,
     serverVersion: "1.0.0",
-    playwrightVersion: "1.65.2",
+    playwrightVersion: "1.66.0",
     toolMode: "code",
     workers: { active: 2, warm: 1, max: 6, draining: 1 },
     sessions: { active: 4, queued: 0 },
@@ -1300,7 +1300,7 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
       ok: true,
       protocolVersion: 1,
       serverVersion: "1.0.0",
-      playwrightVersion: "1.65.2",
+      playwrightVersion: "1.66.0",
       toolMode: "code",
       workers: { active: 5, warm: 1, max: 6, draining: 0 },
       sessions: { active: 9, queued: 3 },
@@ -1540,7 +1540,7 @@ test("Live View UI regressions (P2-1, P2-8 & toast dedup): hidden tab pauses WS 
     if (u.pathname === "/api/live/sessions") {
       pollHits += 1;
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ sessions, health: { ok: true, protocolVersion: 1, serverVersion: "1.0.0", playwrightVersion: "1.65.2", workers: { active: 1, warm: 0, max: 2 }, sessions: { active: 1, queued: 0 }, memoryWorkingSetPct: 20, shmPct: 5 } }));
+      res.end(JSON.stringify({ sessions, health: { ok: true, protocolVersion: 1, serverVersion: "1.0.0", playwrightVersion: "1.66.0", workers: { active: 1, warm: 0, max: 2 }, sessions: { active: 1, queued: 0 }, memoryWorkingSetPct: 20, shmPct: 5 } }));
       return;
     }
     if (req.method === "POST" && u.pathname.startsWith("/api/live/takeover/")) {
@@ -1743,7 +1743,7 @@ test("Live View Wave 1 & user features: hide unused sessions, stable 502 reconne
           ok: true,
           protocolVersion: 1,
           serverVersion: "1.0.0",
-          playwrightVersion: "1.65.2",
+          playwrightVersion: "1.66.0",
           workers: { active: 1, warm: 0, max: 2 },
           sessions: { active: sessions.filter((s) => s.hasContext).length, queued: 0 },
           memoryWorkingSetPct: 18,
@@ -2138,7 +2138,7 @@ test("Live View real Chromium E2E: live.html <-> attachSessionStream <-> Chromiu
           ok: true,
           protocolVersion: 1,
           serverVersion: "1.0.0",
-          playwrightVersion: "1.65.2",
+          playwrightVersion: "1.66.0",
           workers: { active: 1, warm: 0, max: 2 },
           sessions: { active: 1, queued: 0 },
           memoryWorkingSetPct: 16,

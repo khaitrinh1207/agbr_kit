@@ -18,12 +18,12 @@
   "dependencies": {
     "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "@playwright/mcp": "0.0.84",
-    "playwright-core": "1.65.2",
+    "@playwright/mcp": "0.0.87",
+    "playwright-core": "1.66.0",
     "quickjs-emscripten-core": "0.32.0"
   },
   "overrides": {
-    "playwright": "1.65.2",
-    "playwright-core": "1.65.2"
+    "playwright": "1.66.0",
+    "playwright-core": "1.66.0"
   }
 }

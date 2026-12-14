@@ -122,7 +122,7 @@ func TestGatewayLoopbackHostGuardHealthTunnelProxyHeaderStripAndRevocation(t *te
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(protocol.HealthResponse{
 					OK:                  true,
-					PlaywrightVersion:   "1.65.2",
+					PlaywrightVersion:   "1.66.0",
 					ToolMode:            "code",
 					Workers:             protocol.HealthWorkers{Warm: 1, Active: 2, Max: 6, Draining: &zeroInt},
 					MemoryWorkingSetPct: 12.5,
@@ -202,7 +202,7 @@ func TestGatewayLoopbackHostGuardHealthTunnelProxyHeaderStripAndRevocation(t *te
 		t.Fatal(err)
 	}
 	_ = respHealth.Body.Close()
-	if respHealth.StatusCode != http.StatusOK || !health.OK || health.PlaywrightVersion != "1.65.2" ||
+	if respHealth.StatusCode != http.StatusOK || !health.OK || health.PlaywrightVersion != "1.66.0" ||
 		health.Workers.Max != 6 || health.Workers.Draining == nil || *health.Workers.Draining != 0 ||
 		health.MemoryUsedMiB == nil || *health.MemoryUsedMiB != 512 || health.MemorySource != "cgroup-v2" ||
 		health.ShmUsedMiB == nil || *health.ShmUsedMiB != 0 || health.ShmTotalMiB == nil || *health.ShmTotalMiB != 1024 ||
@@ -1306,7 +1306,7 @@ func TestWave4WSTunnelResumeScopesMetricsRateLimitAndAudit(t *testing.T) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/internal/health":
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"ok":true,"playwrightVersion":"1.65.2"}`))
+				_, _ = w.Write([]byte(`{"ok":true,"playwrightVersion":"1.66.0"}`))
 			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/internal/tunnels/"):
 				deletedTunnels.Add(1)
 				w.WriteHeader(http.StatusNoContent)

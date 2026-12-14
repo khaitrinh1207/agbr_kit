@@ -14,7 +14,7 @@
     "ok": true,
     "protocolVersion": 1,
     "serverVersion": "1.0.0",
-    "playwrightVersion": "1.65.2",
+    "playwrightVersion": "1.66.0",
     "toolMode": "code",
     "workers": {
       "warm": 1,
@@ -137,7 +137,7 @@
       "ok": true,
       "protocolVersion": 1,
       "serverVersion": "1.0.0",
-      "playwrightVersion": "1.65.2",
+      "playwrightVersion": "1.66.0",
       "workers": {
         "warm": 1,
         "active": 1

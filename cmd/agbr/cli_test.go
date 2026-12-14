@@ -230,7 +230,7 @@ func TestDoctorAndVersionExitCodes(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(protocol.HealthResponse{
 					OK:                true,
-					PlaywrightVersion: "1.65.2",
+					PlaywrightVersion: "1.66.0",
 					Workers:           protocol.HealthWorkers{Warm: 1, Active: 2, Max: 6},
 				})
 				return
@@ -277,7 +277,7 @@ func TestDoctorAndVersionExitCodes(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("doctor failed (%d): stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "playwright=1.65.2") || !strings.Contains(stdout.String(), "workers=2/6") ||
+	if !strings.Contains(stdout.String(), "playwright=1.66.0") || !strings.Contains(stdout.String(), "workers=2/6") ||
 		!strings.Contains(stdout.String(), "port="+strconv.Itoa(port)) ||
 		!strings.Contains(stdout.String(), "localCa=0") || !strings.Contains(stdout.String(), "localTlsSpki=0") || !strings.Contains(stdout.String(), "localTlsInsecurePorts=[]") {
 		t.Fatalf("unexpected doctor output:\n%s", stdout.String())
@@ -304,7 +304,7 @@ func TestDoctorAndVersionExitCodes(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("doctor --env-file failed (%d): stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "vpnDomains=1") || !strings.Contains(stdout.String(), "playwright=1.65.2") {
+	if !strings.Contains(stdout.String(), "vpnDomains=1") || !strings.Contains(stdout.String(), "playwright=1.66.0") {
 		t.Fatalf("unexpected doctor --env-file output:\n%s", stdout.String())
 	}
 

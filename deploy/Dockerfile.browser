@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/playwright:v1.65.2-noble
+FROM mcr.microsoft.com/playwright:v1.66.0-noble
 
 LABEL org.opencontainers.image.title="agbr-kit Browser Core" \
       org.opencontainers.image.description="Isolated Chromium MCP and Code Mode sandbox container for agbr-kit" \

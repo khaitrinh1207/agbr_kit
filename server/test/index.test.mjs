@@ -49,7 +49,7 @@ test("Node golden fixtures parity check against contracts/fixtures/*.json", () =
 
   const apiFixture = JSON.parse(fs.readFileSync(path.join(FIXTURES_DIR, "internal-api.json"), "utf8"));
   assert.equal(apiFixture.version, 1);
-  assert.equal(apiFixture.health.playwrightVersion, "1.65.2");
+  assert.equal(apiFixture.health.playwrightVersion, "1.66.0");
   assert.ok(apiFixture.trustedHeaders.includes("X-AGBR-Client-Id"));
   assert.ok(apiFixture.trustedHeaders.includes("X-AGBR-Tunnel-Id"));
   assert.ok(apiFixture.trustedHeaders.includes("X-AGBR-Has-Local-Ports"));

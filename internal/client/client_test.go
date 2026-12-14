@@ -145,7 +145,7 @@ func TestDialTunnelLocalAndWatchRules(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(protocol.HealthResponse{
 					OK:                true,
-					PlaywrightVersion: "1.65.2",
+					PlaywrightVersion: "1.66.0",
 				})
 				return
 			}
@@ -194,7 +194,7 @@ func TestDialTunnelLocalAndWatchRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchHealth over tunnel failed: %v", err)
 	}
-	if !health.OK || health.ProtocolVersion != 1 || health.PlaywrightVersion != "1.65.2" {
+	if !health.OK || health.ProtocolVersion != 1 || health.PlaywrightVersion != "1.66.0" {
 		t.Fatalf("unexpected health: %+v", health)
 	}
 

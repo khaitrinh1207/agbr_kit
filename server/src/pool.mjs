@@ -7,7 +7,7 @@ import { chromium, devices } from "playwright-core";
 import { ERROR_CODES, LAYERS, StructuredError } from "./errors.mjs";
 import { parseNonNegativeInt, parsePositiveInt } from "./utils.mjs";
 
-// Exact Playwright 1.65.2 default disabled features minus HttpsUpgrades
+// Exact Playwright 1.66.0 default disabled features minus HttpsUpgrades
 // (keeping HttpsFirstBalancedModeAutoEnable disabled). Verified against coreBundle.js in pool.test.mjs.
 export const CHROMIUM_DISABLED_FEATURES = Object.freeze([
   "AvoidUnnecessaryBeforeUnloadCheckSync",
@@ -16,6 +16,7 @@ export const CHROMIUM_DISABLED_FEATURES = Object.freeze([
   "LensOverlay",
   "MediaRouter",
   "PaintHolding",
+  "SuppressFullscreenFromUnfocusedView",
   "ThirdPartyStoragePartitioning",
   "AvoidCorsURLLoaderRestartOnRedirect",
   "TcpPortRandomizationWin",

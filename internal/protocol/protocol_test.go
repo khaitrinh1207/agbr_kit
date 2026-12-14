@@ -342,7 +342,7 @@ func TestGoldenFixturesParity(t *testing.T) {
 		if !reflect.DeepEqual(doc.TrustedHeaders, protocol.TrustedHeaders) {
 			t.Fatalf("trustedHeaders mismatch: fixture=%v, go=%v", doc.TrustedHeaders, protocol.TrustedHeaders)
 		}
-		if !doc.Health.OK || doc.Health.PlaywrightVersion != "1.65.2" {
+		if !doc.Health.OK || doc.Health.PlaywrightVersion != "1.66.0" {
 			t.Fatalf("unexpected health fixture: %+v", doc.Health)
 		}
 		if len(doc.DownloadsHeader) != 1 || doc.ModeBDialAckError.Error == nil {
@@ -383,7 +383,7 @@ func TestHealthResponseOptionalZeroFieldsRoundTrip(t *testing.T) {
 		"ok": true,
 		"protocolVersion": 1,
 		"serverVersion": "1.0.0",
-		"playwrightVersion": "1.65.2",
+		"playwrightVersion": "1.66.0",
 		"toolMode": "code",
 		"workers": { "warm": 1, "active": 1, "max": 6, "draining": 0 },
 		"sessions": { "active": 0, "queued": 0 },

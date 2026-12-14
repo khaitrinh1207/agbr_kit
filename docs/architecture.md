@@ -36,7 +36,7 @@
 │                            │ /run/agbr-ipc/browser.sock │ agbr-egress   │
 │                            ▼ (mode 0660, dir 2770)      ▼ (SSRF pinned) │
 │  ┌─────────────────────────────────────────────────┐  Public Internet   │
-│  │ agbr-browser (Node + Playwright 1.65.2,         │  (or reverse dial  │
+│  │ agbr-browser (Node + Playwright 1.66.0,         │  (or reverse dial  │
 │  │   UID 1002:10000, cap_drop: ALL, seccomp)       │   over yamux to    │
 │  │  Network: agbr-internal ONLY (internal: true)   │   client Mode B /  │
 │  │  • Code Mode (QuickJS-NG WASM, 4 server tools;  │   localhost dev)   │
@@ -66,9 +66,9 @@
 - **Code Mode Engine (`codemode/`):** Default `MCP_TOOL_MODE=code` exposes `browser_execute`, `browser_docs`, `browser_file_upload`, and `browser_wait_for_release`. Guest JS/TS executes inside **QuickJS-NG WASM** hosted in an elastic `worker_threads` pool (`clamp(cpus, 2, 4)`):
   - `32 MiB` QuickJS heap cap, slice-accurate `2 s` guest CPU budget (paused across `await`), `200` RPC ops/call, `1 MiB` arg cap, `32 KiB` default compacted JSON cap (up to `256 KiB`).
   - Cross-iframe `aria-ref=` and chained `{ within, filter }` targets, route interception (`mockRoute`/`abortRoute`/`modifyRoute`), `storageState()`, `pdf()`, `startTracing()`/`stopTracing()`, device/media/geolocation emulation, `waitForPopup()`, queued `handleDialog()`, `dragAndDrop()`, additive-permission `clipboardRead()`/`clipboardWrite()`, opaque session-scoped upload handles, human-verification detection (`challenge.mjs`: `goto`/`reload` `challenge` field and `detectChallenge()`, read-only — it never interacts with a challenge), read-only `fingerprint()` diagnostics (`fingerprint.mjs`), automatic download flush before `X-AGBR-Downloads`, mid-script abort (`< 150 ms` grace) on Takeover, and automatic worker recycling (100 runs, 30 min idle, CPU interrupt, OOM, or abort).
-- **Classic Mode (`mcp-host.mjs`):** `/mcp?mode=classic` or `MCP_TOOL_MODE=classic` delegates directly to `@playwright/mcp@0.0.84` over `StreamableHTTPServerTransport`.
+- **Classic Mode (`mcp-host.mjs`):** `/mcp?mode=classic` or `MCP_TOOL_MODE=classic` delegates directly to `@playwright/mcp@0.0.87` over `StreamableHTTPServerTransport`.
 - **Admission Control (`admission.mjs`):** Measures cgroup v2 working set (`memory.current - inactive_file + shmem`, cgroup v1 / `os.totalmem()` fallback), `/dev/shm` usage, and `/run/agbr-files` free space (`>= 1 GiB`), with a `20 s` / `250 MiB` startup reservation and bounded FIFO queue (`MAX_QUEUE=16`, `30 s` timeout).
-- **Elastic WorkerPool (`pool.mjs`):** Launches Chromium directly with `ignoreDefaultArgs: ["--disable-dev-shm-usage"]`, `proxy: { server: "http://per-context", bypass: "<-loopback>" }`, Playwright 1.65.2 lockstep flags enabling native `HttpsUpgrades`, child `oom_score_adj=+600`, `MAX_PAGES_PER_SESSION=8`, staggered recycling, and an open-fd `/dev/shm` segment reaper.
+- **Elastic WorkerPool (`pool.mjs`):** Launches Chromium directly with `ignoreDefaultArgs: ["--disable-dev-shm-usage"]`, `proxy: { server: "http://per-context", bypass: "<-loopback>" }`, Playwright 1.66.0 lockstep flags enabling native `HttpsUpgrades`, child `oom_score_adj=+600`, `MAX_PAGES_PER_SESSION=8`, staggered recycling, and an open-fd `/dev/shm` segment reaper.
 - **Private Staging & Live Stream (`files.mjs`, `stream.mjs`):** `/run/agbr-files` (`0700`, `UID 1002`) enforces `50 MiB`/file, `200 MiB`/session, and `>= 1 GiB` free disk. CDP streaming attaches strictly on demand via Playwright `CDPSession` (0% idle overhead).
 
 ## 4. Security Boundaries

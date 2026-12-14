@@ -28,7 +28,8 @@ test("CHROMIUM_DISABLED_FEATURES and CHROMIUM_ENABLED_FEATURES match installed p
   const idx = src.indexOf("chromiumSwitches.ts");
   assert.ok(idx > 0, "expected chromiumSwitches.ts section in coreBundle.js");
 
-  const slice = src.slice(idx, idx + 2500);
+  // Upstream comments grow between releases; read enough of chromiumSwitches.ts to reach enabledFeatures.
+  const slice = src.slice(idx, idx + 8000);
   const disabledMatch = slice.match(/disabledFeatures\s*=\s*\[([\s\S]*?)\]\.filter/);
   assert.ok(disabledMatch, "failed to extract disabledFeatures from coreBundle.js");
   const upstreamDisabled = [...disabledMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
