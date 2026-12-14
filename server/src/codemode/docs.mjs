@@ -33,7 +33,10 @@ interface BrowserNav {
   forward(opts?: { waitUntil?: "commit" | "domcontentloaded" | "load" | "networkidle"; timeout?: number }): Promise<{ url: string }>;
   url(): Promise<string>;
   title(): Promise<string>;
+  // Also accepts setViewport({ width, height }). New tabs open at the active tab's size;
+  // resetContext({ viewport }) sets the size for every page of the fresh context.
   setViewport(width: number, height: number): Promise<{ width: number; height: number }>;
+  setViewport(size: { width: number; height: number }): Promise<{ width: number; height: number }>;
 }`,
 
   interaction: `// Topic: interaction

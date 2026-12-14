@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -50,9 +51,12 @@ type contextSlot struct {
 	initMu sync.Mutex
 	closed bool
 
-	// serialStarted and activeOOB are guarded by Bridge.mu.
+	// serialStarted, activeOOB and pendingSerial are guarded by Bridge.mu.
 	serialStarted bool
 	activeOOB     int
+	// pendingSerial counts lines queued on serialCh or still being handled by the worker, so a slot that
+	// is mid-initialize (queue already drained, no session ID yet) is never pruned as expired.
+	pendingSerial int
 
 	// serialCh is created and closed exclusively by Bridge.Run (single-producer invariant).
 	serialCh chan []byte
@@ -98,6 +102,12 @@ func (s *contextSlot) isBrowserTouched() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.browserTouched
+}
+
+func (s *contextSlot) hasResetNoticePending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resetNoticePending
 }
 
 func (s *contextSlot) consumeResetNotice() bool {
@@ -299,10 +309,114 @@ func (b *Bridge) defaultSlot() *contextSlot {
 	return b.contexts[""]
 }
 
+// markSerialQueued must run on the Run goroutine before a line is sent to slot.serialCh, so the next
+// line's getOrCreateSlot prune already sees it; markSerialDone runs after the worker handled the line.
+func (b *Bridge) markSerialQueued(slot *contextSlot) {
+	b.mu.Lock()
+	slot.pendingSerial++
+	b.mu.Unlock()
+}
+
+func (b *Bridge) markSerialDone(slot *contextSlot) {
+	b.mu.Lock()
+	if slot.pendingSerial > 0 {
+		slot.pendingSerial--
+	}
+	b.mu.Unlock()
+}
+
 func (b *Bridge) lookupSlot(key string) *contextSlot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.contexts[key]
+}
+
+// claimSessionName labels slot with name unless another open context in this bridge already carries it,
+// so a call that drops `context` cannot open a second Live View session with the same name. explicit is
+// false when name is the slot's implicit label (a named context's ID), which only changes the message.
+func (b *Bridge) claimSessionName(slot *contextSlot, name string, explicit bool) error {
+	trimmed := strings.TrimSpace(name)
+	if slot == nil || trimmed == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for key, other := range b.contexts {
+		if other == nil || other == slot || other.getSessionName() != trimmed {
+			continue
+		}
+		owner := fmt.Sprintf("context %q", key)
+		routeHint := fmt.Sprintf("pass context: %q", key)
+		if key == "" {
+			owner = "the default context (calls without `context`)"
+			routeHint = "omit `context`"
+		}
+		if !explicit {
+			return fmt.Errorf("context %q would show in Live View as %q, which %s already uses as its session_name in this MCP connection. "+
+				"Pass a different session_name with this context, use another context ID, or %s to keep working in that browser", slot.key, trimmed, owner, routeHint)
+		}
+		return fmt.Errorf("session_name %q is already used by %s in this MCP connection; "+
+			"reusing it would show two Live View sessions with the same name. Choose a different session_name, or %s to keep working in that browser", trimmed, owner, routeHint)
+	}
+	slot.setSessionName(trimmed)
+	return nil
+}
+
+// openNamedContextKeys lists the named contexts currently open in this bridge, sorted.
+func (b *Bridge) openNamedContextKeys() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	keys := make([]string, 0, len(b.contexts))
+	for key, slot := range b.contexts {
+		if key != "" && slot != nil {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func defaultContextNotice(namedKeys []string) string {
+	return fmt.Sprintf("Note: this call ran in the default browser context because it had no `context` argument, "+
+		"while named contexts are open in this MCP connection: %s. The default context is a separate browser and shows as its own Live View session. "+
+		"If you meant one of the named contexts, pass `context` on every call; pass context: \"\" to use the default context on purpose.",
+		strings.Join(namedKeys, ", "))
+}
+
+// appendToolResultNotice adds a text notice to a tools/call result (isError results included, since a
+// failing script is the likeliest place for the mistake), leaving JSON-RPC errors and the raw id untouched.
+func appendToolResultNotice(respBytes []byte, notice string) []byte {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(respBytes, &payload); err != nil {
+		return respBytes
+	}
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(payload["result"], &result); err != nil || result == nil {
+		return respBytes
+	}
+	var content []json.RawMessage
+	if err := json.Unmarshal(result["content"], &content); err != nil || content == nil {
+		return respBytes
+	}
+	item, err := json.Marshal(map[string]string{"type": "text", "text": notice})
+	if err != nil {
+		return respBytes
+	}
+	updatedContent, err := json.Marshal(append(content, item))
+	if err != nil {
+		return respBytes
+	}
+	result["content"] = updatedContent
+	updatedResult, err := json.Marshal(result)
+	if err != nil {
+		return respBytes
+	}
+	payload["result"] = updatedResult
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return respBytes
+	}
+	return out
 }
 
 func (b *Bridge) pruneExpiredNamedSlotsLocked() {
@@ -310,14 +424,15 @@ func (b *Bridge) pruneExpiredNamedSlotsLocked() {
 		if k == "" || slot == nil {
 			continue
 		}
-		if slot.activeOOB > 0 || slot.getSessionID() != "" {
+		if slot.activeOOB > 0 || slot.pendingSerial > 0 || slot.getSessionID() != "" {
 			continue
 		}
 		if slot.serialCh != nil && len(slot.serialCh) > 0 {
 			continue
 		}
-		// Only prune named slots that previously held a session and have now expired/reset cleanly.
-		if !slot.isBrowserTouched() {
+		// Only prune named slots that previously held a session and have now expired/reset cleanly; a slot
+		// still owing its "reconnected fresh session" notice after a tunnel reconnect is kept.
+		if !slot.isBrowserTouched() && !slot.hasResetNoticePending() {
 			slot.closed = true
 			if slot.serialCh != nil {
 				close(slot.serialCh)
@@ -976,6 +1091,9 @@ func (b *Bridge) writeToolJSONResult(id json.RawMessage, payload any) {
 	b.writeToolTextResult(id, string(textBytes))
 }
 
+// Kept short: the whole tools/list payload has a 6000-byte budget (e2e E2E-10).
+const liveViewShareHint = "Call " + liveViewToolName + " once per task and paste its link to the user."
+
 func enrichToolsList(respBytes []byte, includeLiveView bool) []byte {
 	var payload map[string]any
 	if err := json.Unmarshal(respBytes, &payload); err != nil {
@@ -1011,6 +1129,12 @@ func enrichToolsList(respBytes []byte, includeLiveView bool) []byte {
 			hasCloseContext = true
 		case waitForReleaseToolName:
 			hasWaitForRelease = true
+		}
+		if name == "browser_execute" && includeLiveView {
+			desc, _ := m["description"].(string)
+			if !strings.Contains(desc, liveViewToolName) {
+				m["description"] = strings.TrimSpace(desc + " " + liveViewShareHint)
+			}
 		}
 		if name == "browser_docs" || name == closeContextToolName {
 			continue
@@ -1054,7 +1178,7 @@ func enrichToolsList(respBytes []byte, includeLiveView bool) []byte {
 	if includeLiveView && !hasLiveView {
 		liveTool := map[string]any{
 			"name":        liveViewToolName,
-			"description": "Start or reuse the shared local Live View & Takeover console (one port per target server) and return a single-use URL focused on this session.",
+			"description": "Start or reuse the shared local Live View & Takeover console and return a single-use URL focused on this session. Paste the URL into your reply: the user cannot see tool output.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

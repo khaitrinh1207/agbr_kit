@@ -145,6 +145,7 @@ export function attachSessionStream({
   let cdpSession = null;
   let activePage = null;
   let activePageIndex = 0;
+  let followTarget = null;
   let cdpListeners = [];
   let pageCloseListener = null;
   let pageFileChooserListener = null;
@@ -2380,6 +2381,18 @@ export function attachSessionStream({
       const out = pendingFileChooser;
       pendingFileChooser = null;
       return out;
+    },
+    // Moves the screencast to the tab the agent made active (newTab/switchTab/closeTab/waitForPopup),
+    // unless a human holds Takeover, who then owns tab selection.
+    followPage(requestedIndex) {
+      if (disposed || suspended || isTakeoverHeld(viewerId)) return Promise.resolve();
+      const target = openPages()[Number(requestedIndex)];
+      // Compare with an in-flight follow first: activePage only changes once the CDP attach resolves.
+      if (!target || target === (followTarget || activePage)) return Promise.resolve();
+      followTarget = target;
+      return attachToPage(requestedIndex).finally(() => {
+        if (followTarget === target) followTarget = null;
+      });
     },
     getActivePage() {
       if (activePage && !activePage.isClosed?.()) return activePage;

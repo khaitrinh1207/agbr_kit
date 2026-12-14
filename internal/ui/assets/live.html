@@ -777,6 +777,12 @@
   .tile:hover .tile-chip .chip-agent {
     display: inline;
   }
+  .chip-idle {
+    color: rgba(203, 213, 225, 0.80); font-size: 10px; font-weight: 500;
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .chip-idle::before { content: "·"; margin-right: 4px; opacity: 0.55; }
+  .chip-idle.hidden { display: none; }
   .chip-state {
     display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
     color: #34D399;
@@ -1129,7 +1135,7 @@
   }
   @container (max-width: 260px) {
     .tile-chip { bottom: 6px; left: 6px; height: 20px; padding: 0 6px; font-size: 10px; max-width: calc(100% - 12px); }
-    .tile-chip .chip-state { display: none; }
+    .tile-chip .chip-state, .tile-chip .chip-idle { display: none; }
     .tile-dock { top: 6px; right: 6px; padding: 2px 3px; gap: 1px; max-width: calc(100% - 12px); }
     .tile-dock .dock-btn { min-inline-size: 24px; min-block-size: 24px; width: 24px; height: 24px; }
     .tile-dock .dock-btn .dock-ic { width: 13px; height: 13px; }
@@ -1747,6 +1753,7 @@
                 <span class="dot dot-muted" id="focus-chip-dot"></span>
                 <span class="chip-name" id="focus-chip-name">Session</span>
                 <span class="chip-agent" id="focus-chip-agent"></span>
+                <span class="chip-idle hidden" id="focus-chip-idle"></span>
                 <span class="chip-state hidden" id="focus-chip-state" aria-label="Held on view" title="Held on view">
                   <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
                 </span>
@@ -2201,6 +2208,7 @@
   const focusChipNameEl = document.getElementById("focus-chip-name");
   const focusChipAgentEl = document.getElementById("focus-chip-agent");
   const focusChipStateEl = document.getElementById("focus-chip-state");
+  const focusChipIdleEl = document.getElementById("focus-chip-idle");
   const stageHeaderRowEl = document.getElementById("stage-header-row");
   const takeoverBannerEl = document.getElementById("takeover-banner");
   const takeoverTargetLabelEl = document.getElementById("takeover-target-label");
@@ -2250,8 +2258,28 @@
 
   function displayNameOf(s) {
     if (!s) return "";
-    if (s.sessionName && s.sessionName.trim()) return s.sessionName.trim();
-    return s.id.length > 14 ? `${s.id.slice(0, 8)}…${s.id.slice(-4)}` : s.id;
+    const name = String(s.sessionName || "").trim();
+    if (!name) return s.id.length > 14 ? `${s.id.slice(0, 8)}…${s.id.slice(-4)}` : s.id;
+    // Two agents can pick the same label; a short id keeps their tiles apart.
+    const clash = state.sessions.some((o) => o.id !== s.id && String(o.sessionName || "").trim() === name);
+    return clash ? `${name} · ${s.id.slice(0, 4)}` : name;
+  }
+
+  const IDLE_LABEL_MIN_MS = 60_000;
+
+  // "idle 12m" once an agent has left a session untouched for a minute, so a stalled tile is obvious.
+  function idleLabelOf(s) {
+    if (!s || s.running || s.takeoverActive || state.takeoverId === s.id) return "";
+    // lastActiveAt marks when a call started; lastAction.at catches a long script that just finished.
+    const stamps = [Date.parse(s.lastActiveAt || ""), Date.parse(s.lastAction?.at || "")].filter(Number.isFinite);
+    if (stamps.length === 0) return "";
+    const last = Math.max(...stamps);
+    const idleMs = Date.now() - last;
+    if (idleMs < IDLE_LABEL_MIN_MS) return "";
+    const mins = Math.floor(idleMs / 60_000);
+    if (mins < 60) return `idle ${mins}m`;
+    const hours = Math.floor(mins / 60);
+    return hours < 24 ? `idle ${hours}h${mins % 60 ? ` ${mins % 60}m` : ""}` : `idle ${Math.floor(hours / 24)}d`;
   }
 
   function agentDotClass(agentName) {
@@ -3366,6 +3394,7 @@
     const isTk = state.takeoverId === sessionId;
     const isHeld = !state.hiddenIds.has(sessionId) && (s.viewerPinned || visibleSessionIds().includes(sessionId));
     const runLabel = s.lastAction?.name ? `Run · ${s.lastAction.name}` : "Running";
+    const idleLabel = idleLabelOf(s);
 
     if (sessionId === state.focusId) {
       focusBrowserWinEl.classList.toggle("running-active", Boolean(s.running));
@@ -3375,6 +3404,8 @@
       focusRunTextEl.textContent = runLabel;
       focusHdBadgeEl.classList.toggle("hidden", !isHd);
       focusChipStateEl.classList.toggle("hidden", !(!s.running && !isTk && isHeld));
+      focusChipIdleEl.textContent = idleLabel;
+      focusChipIdleEl.classList.toggle("hidden", !idleLabel);
     }
 
     const tile = gridTileEls.get(sessionId);
@@ -3388,6 +3419,8 @@
       r.runText.textContent = runLabel;
       r.hdBadge.classList.toggle("hidden", !isHd);
       r.chipState.classList.toggle("hidden", !(!s.running && !isTk && isHeld));
+      r.chipIdle.textContent = idleLabel;
+      r.chipIdle.classList.toggle("hidden", !idleLabel);
     }
   }
 
@@ -4707,13 +4740,15 @@
         refs.stLbl.textContent = s.lastAction?.name ? `Run · ${s.lastAction.name}` : "Running";
         refs.stLbl.title = formatLastAction(s.lastAction);
       } else if (isHeld || s.viewerPinned) {
+        const idle = idleLabelOf(s);
         refs.stLbl.className = "state-label state-held";
-        refs.stLbl.textContent = "Held";
-        refs.stLbl.title = "";
+        refs.stLbl.textContent = idle ? `Held · ${idle}` : "Held";
+        refs.stLbl.title = idle ? `No agent action for ${idle.slice(5)}; kept open while you view it` : "";
       } else {
+        const idle = idleLabelOf(s);
         refs.stLbl.className = "state-label";
-        refs.stLbl.textContent = s.status || "idle";
-        refs.stLbl.title = "";
+        refs.stLbl.textContent = idle ? `${s.status || "idle"} · ${idle.slice(5)}` : s.status || "idle";
+        refs.stLbl.title = idle ? `No agent action for ${idle.slice(5)}` : "";
       }
 
       if (row !== cursor) {
@@ -5176,14 +5211,16 @@
       chipState.setAttribute("aria-label", "Held on view");
       chipState.title = "Held on view";
       chipState.append(makeShieldSvg());
-      chip.append(chipDot, chipName, chipAgent, chipState, badges);
+      const chipIdle = document.createElement("span");
+      chipIdle.className = "chip-idle hidden";
+      chip.append(chipDot, chipName, chipAgent, chipIdle, chipState, badges);
 
       media.append(emptyMsg, dropBanner, scrim, dock, chip);
       tile.append(media);
 
       tile._refs = {
         grip, dock, tkBtn, hdBtn,
-        chipDot, chipName, chipAgent, chipState,
+        chipDot, chipName, chipAgent, chipIdle, chipState,
         runBadge, runText, hdBadge,
         mediaHost: media, arEl: tile, emptyMsg, emptyText,
       };

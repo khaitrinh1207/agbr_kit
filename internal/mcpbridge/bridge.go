@@ -136,13 +136,23 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 	if maxCtx <= 0 {
 		maxCtx = DefaultMaxNamedContexts
 	}
+	queryString := strings.TrimPrefix(strings.TrimSpace(opts.QueryString), "?")
+	defaultSlot := newContextSlot("")
+	// A name configured via --session-name / AGBR_SESSION_NAME / .agbr.json belongs to the default context.
+	if q, qErr := url.ParseQuery(queryString); qErr == nil {
+		name := q.Get("session_name")
+		if name == "" {
+			name = q.Get("sessionName")
+		}
+		defaultSlot.setSessionName(name)
+	}
 	contexts := map[string]*contextSlot{
-		"": newContextSlot(""),
+		"": defaultSlot,
 	}
 	return &Bridge{
 		client:           opts.Client,
 		baseURL:          baseURL,
-		queryString:      strings.TrimPrefix(strings.TrimSpace(opts.QueryString), "?"),
+		queryString:      queryString,
 		sandbox:          opts.Sandbox,
 		liveViewStarter:  opts.LiveViewStarter,
 		tunnelDone:       opts.TunnelDone,
@@ -293,7 +303,10 @@ func (b *Bridge) Run(ctx context.Context) error {
 					if !ok || runCtx.Err() != nil {
 						return
 					}
-					b.handleJSONRPCLineForSlot(runCtx, s, line)
+					func() {
+						defer b.markSerialDone(s)
+						b.handleJSONRPCLineForSlot(runCtx, s, line)
+					}()
 				}
 			}
 		}(slot, ch)
@@ -422,6 +435,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 					continue
 				}
 				ensureSlotWorker(slot)
+				b.markSerialQueued(slot)
 				select {
 				case slot.serialCh <- lineCopy:
 				case <-runCtx.Done():
@@ -453,6 +467,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 					continue
 				}
 				// Queue close behind earlier calls for this context, then close its single-producer queue.
+				b.markSerialQueued(slot)
 				select {
 				case slot.serialCh <- lineCopy:
 					close(slot.serialCh)
@@ -478,6 +493,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 					continue
 				}
 				ensureSlotWorker(slot)
+				b.markSerialQueued(slot)
 				select {
 				case slot.serialCh <- lineCopy:
 				case <-runCtx.Done():
@@ -697,9 +713,18 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 		slot = b.defaultSlot()
 	}
 
-	if env.Method == "tools/call" && toolName == "browser_execute" {
-		if name := extractSessionNameArg(toolArgs); name != "" {
-			slot.setSessionName(name)
+	if env.Method == "tools/call" && toolName != "browser_docs" {
+		label, explicit := "", false
+		if toolName == "browser_execute" {
+			label = extractSessionNameArg(toolArgs)
+			explicit = label != ""
+		}
+		if label == "" {
+			label = slot.getSessionName()
+		}
+		if claimErr := b.claimSessionName(slot, label, explicit); claimErr != nil {
+			b.writeRPCError(rpcErrorParams{ID: env.ID, Code: rpcErrInvalidParams, Message: claimErr.Error()})
+			return
 		}
 	}
 
@@ -730,6 +755,17 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 	isBrowserCall := env.Method == "tools/call" && !isDocs && toolName != liveViewToolName && toolName != closeContextToolName
 	wasBrowserTouched := slot.isBrowserTouched()
 	epochBefore := b.currentReconnectEpoch()
+
+	// Flag the first browser call that lands on the default context only because `context` was omitted
+	// while named contexts are open: that browser shows up as an extra Live View session.
+	var defaultNotice string
+	if isBrowserCall && slot.key == "" && !wasBrowserTouched {
+		if _, explicitCtx, _ := extractContextFromToolArgs(toolArgs); !explicitCtx {
+			if named := b.openNamedContextKeys(); len(named) > 0 {
+				defaultNotice = defaultContextNotice(named)
+			}
+		}
+	}
 
 	// If a previous idempotent call (e.g. tools/list or browser_docs) reconnected and wiped a touched
 	// browser session, notify the next browser tool call once instead of silently running on blank state.
@@ -1023,6 +1059,9 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 
 	// Forward valid JSON-RPC responses directly; wrap plain StructuredErrors into JSON-RPC errors.
 	if looksLikeJSONRPC(trimmed) {
+		if defaultNotice != "" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+			trimmed = appendToolResultNotice(trimmed, defaultNotice)
+		}
 		b.writeRawLine(trimmed)
 		return
 	}
@@ -1983,8 +2022,17 @@ func (b *Bridge) maybeHandleLiveViewTool(ctx context.Context, id json.RawMessage
 	if desiredName == "" {
 		desiredName = strings.TrimSpace(args.SessionNameAlt)
 	}
-	if desiredName != "" {
-		slot.setSessionName(desiredName)
+	claimName, explicitName := desiredName, desiredName != ""
+	if claimName == "" {
+		claimName = slot.getSessionName()
+	}
+	if claimName != "" {
+		if claimErr := b.claimSessionName(slot, claimName, explicitName); claimErr != nil {
+			initFailed = true
+			releaseOnce(true)
+			b.writeRPCError(rpcErrorParams{ID: id, Code: rpcErrInvalidParams, Message: claimErr.Error()})
+			return true
+		}
 	}
 
 	var sid string

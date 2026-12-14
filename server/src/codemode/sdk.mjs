@@ -175,6 +175,34 @@ function clampNumber(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 
+// setViewport(width, height) or Playwright's setViewport({ width, height }); no args keeps the 1280x800 default.
+// A size that cannot be read throws, so a typo never silently resets the viewport.
+function parseViewportArgs(args) {
+  if (args.length === 0 || args.every((a) => a === undefined)) return { ...DEFAULT_VIEWPORT };
+  const [first, second] = args;
+  const fromObject = first !== null && typeof first === "object";
+  const rawWidth = fromObject ? first.width : first;
+  const rawHeight = fromObject ? first.height : second;
+  const readable = (v) => (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) && Number.isFinite(Number(v));
+  if (!readable(rawWidth) || !readable(rawHeight)) {
+    throw new TypeError(
+      `setViewport expects (width, height) or ({ width, height }) with numbers, got ${JSON.stringify(args).slice(0, 120)}`
+    );
+  }
+  return {
+    width: clampNumber(rawWidth, 320, 3840, DEFAULT_VIEWPORT.width),
+    height: clampNumber(rawHeight, 240, 2160, DEFAULT_VIEWPORT.height),
+  };
+}
+
+// Pages inherit the context viewport (resetContext({ viewport }) or the pool default); only a
+// viewport-less context falls back to 1280x800.
+async function applyViewportIfMissing(page, fallback = DEFAULT_VIEWPORT) {
+  const current = typeof page?.viewportSize === "function" ? page.viewportSize() : null;
+  if (current) return;
+  await page?.setViewportSize?.(fallback).catch(() => {});
+}
+
 function pushRing(arr, item, maxLen = MAX_LOG_RING) {
   arr.push(item);
   if (arr.length > maxLen) {
@@ -525,6 +553,13 @@ export class CodeModeSession {
   #setActivePageIndex(idx) {
     this.activePageIndex = idx;
     this.session.activePageIndex = idx;
+    // Keep an open Live View on the agent's tab; otherwise the screen stays on the old tab.
+    const stream = this.session.activeStream;
+    if (stream && typeof stream.followPage === "function") {
+      void Promise.resolve()
+        .then(() => stream.followPage(idx))
+        .catch(() => {});
+    }
   }
 
   #resetStateForNewContext() {
@@ -957,7 +992,7 @@ export class CodeModeSession {
     for (const p of pages) this.#bindPage(p);
     if (pages.length === 0) {
       const page = await context.newPage();
-      await page.setViewportSize?.(DEFAULT_VIEWPORT).catch(() => {});
+      await applyViewportIfMissing(page);
       this.#bindPage(page);
       pages = [page];
       this.#setActivePageIndex(0);
@@ -1171,8 +1206,7 @@ export class CodeModeSession {
       case "title":
         return page.title();
       case "setViewport": {
-        const width = clampNumber(args[0], 320, 3840, 1280);
-        const height = clampNumber(args[1], 240, 2160, 800);
+        const { width, height } = parseViewportArgs(args);
         await page.setViewportSize({ width, height });
         return { width, height };
       }
@@ -1909,7 +1943,13 @@ export class CodeModeSession {
             httpStatus: 429,
           });
         }
-        await next.setViewportSize?.(DEFAULT_VIEWPORT).catch(() => {});
+        // Open at the active tab's size so a resized session keeps its viewport across tabs.
+        const activeVp = typeof page?.viewportSize === "function" ? page.viewportSize() : null;
+        if (activeVp) {
+          await next.setViewportSize?.(activeVp).catch(() => {});
+        } else {
+          await applyViewportIfMissing(next);
+        }
         this.#bindPage(next);
         if (rawUrl) {
           await next.goto(String(rawUrl), { waitUntil: "domcontentloaded", timeout: DEFAULT_NAV_TIMEOUT_MS });
