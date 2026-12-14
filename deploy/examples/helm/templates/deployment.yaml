@@ -117,6 +117,8 @@ spec:
               value: {{ .Values.gateway.allowedOrigins | quote }}
             - name: TUNNEL_RESUME_GRACE_MS
               value: {{ .Values.gateway.tunnelResumeGraceMs | quote }}
+            - name: SESSION_TTL_MS
+              value: {{ .Values.browser.sessionTtlMs | quote }}
             - name: GATEWAY_AUTH_MAX_FAILS_PER_MIN
               value: {{ .Values.gateway.authMaxFailsPerMin | quote }}
             - name: GATEWAY_AUDIT_LOG

@@ -23,6 +23,7 @@ browser.example.com {
 	reverse_proxy 127.0.0.1:9300 {
 		flush_interval -1
 		header_up Host {host}
+		# Informational only: the gateway's auth rate limit and audit log key on the TCP peer (this proxy).
 		header_up X-Real-IP {remote_host}
 	}
 }

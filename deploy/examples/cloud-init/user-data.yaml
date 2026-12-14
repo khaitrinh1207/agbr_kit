@@ -17,6 +17,7 @@ runcmd:
   - ufw default allow outgoing
   - ufw allow OpenSSH
   - ufw --force enable
-  - curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | AGBR_INSTALL_DIR=/usr/local/bin sh
+  - curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | INSTALL_DIR=/usr/local/bin sh
   - curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install-vps.sh | bash
+  - usermod -aG docker ubuntu
   - su - ubuntu -c "agbr setup -a --no-install-docker"

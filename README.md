@@ -44,10 +44,10 @@ Give **Claude Code**, **Cursor**, **Antigravity**, **Codex**, **VS Code**, **Win
 
 | Capability | **agbr-kit** | Local Playwright MCP | Cloud Browser SaaS |
 |---|---|---|---|
-| **MCP Context Footprint** | **~1,050 tokens** (6-tool QuickJS-NG **Code Mode**, or `--mode classic`) | ~12,000+ tokens (30+ tools) | ~12,000+ tokens |
+| **MCP Context Footprint** | **~1,500 tokens** (6-tool QuickJS-NG **Code Mode**; ~1,050 for the 4-tool Direct HTTP list) | ~12,000+ tokens (30+ tools) | ~12,000+ tokens |
 | **Workstation RAM / CPU** | **Offloaded to VPS** (elastic `WorkerPool` + cgroup v2 admission) | Heavy local Chromium instances | Offloaded |
 | **Localhost & Internal VPN** | **Built-in & fail-closed** (`--local-ports` Split-TLS + Mode B VPN) | Direct local access | Blocked or requires tunnel agent |
-| **CAPTCHA / 2FA / IME Takeover** | **Zero-terminal `browser_live_view`** (1-click Takeover + IME + automatic redacted resume) | Manual local window | Web dashboard |
+| **CAPTCHA / 2FA / IME Takeover** | **Zero-terminal `browser_live_view`** (challenge detection, 1-click Takeover + IME + automatic redacted resume) | Manual local window | Web dashboard |
 | **Security & Cost** | **Self-hosted Apache-2.0**, kernel-isolated `agbr-internal` (zero IMDS/internet route) | Shares host network & filesystem | Paid per minute; third-party data |
 
 ---
@@ -69,7 +69,7 @@ irm https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/instal
 
 ### 2. Connect Your AI Coding Agent (No Client Install Required)
 
-Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP JSON block to **Claude Code**, **Cursor**, **Antigravity**, or **Codex**:
+Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP block to **Claude Code**, **Cursor**, **Antigravity**, or **Codex** (Codex uses TOML; generate it with `mcp-config --client codex`):
 
 ```json
 {
@@ -115,9 +115,9 @@ npx -y -q @agbr-kit/mcp doctor --ssh user@your-vps --json
 | **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | `--client windsurf` |
 | **Zed** | `~/.config/zed/settings.json` | `--client zed` |
 | **OpenCode** | `~/.config/opencode/opencode.json` | `--client opencode` |
-| **Windows (`npx`)** | Same path under `%USERPROFILE%` (`amd64` & `arm64`) | `--os windows` |
+| **Windows (`npx`)** | Same paths under `%USERPROFILE%` (Claude Desktop: `%APPDATA%\Claude\claude_desktop_config.json`; `amd64` & `arm64`) | `--os windows` |
 
-For **Direct Streamable HTTP `/mcp`** (with CORS `OPTIONS` preflight and session-scoped `POST/GET /sessions/:id/files` transfer) behind a TLS reverse proxy (see [`deploy/examples/caddy/`](deploy/examples/caddy/) & [`deploy/examples/nginx/`](deploy/examples/nginx/) → `127.0.0.1:9300`, with `GATEWAY_ALLOWED_HOSTS` and `GATEWAY_ALLOWED_ORIGINS` set in `<stateDir>/.env`):
+For **Direct Streamable HTTP `/mcp`** (with CORS `OPTIONS` preflight and session-scoped file transfer: `POST /sessions/:id/files` upload, `GET /sessions/:id/files/:fileId` download) behind a TLS reverse proxy (see [`deploy/examples/caddy/`](deploy/examples/caddy/) & [`deploy/examples/nginx/`](deploy/examples/nginx/) → `127.0.0.1:9300`, with `GATEWAY_ALLOWED_HOSTS` and `GATEWAY_ALLOWED_ORIGINS` set in `<stateDir>/.env`):
 
 ```json
 {
@@ -146,8 +146,9 @@ For **Direct Streamable HTTP `/mcp`** (with CORS `OPTIONS` preflight and session
   <img alt="Code Mode, --local-ports Split-TLS & Human Takeover Sequence" src="docs/assets/codemode-flow-dark.png" width="100%">
 </picture>
 
-- **6 Compact Tools by Default**: `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, and `browser_close_context` run multi-step flows inside an isolated **QuickJS-NG WASM** sandbox (32 MiB heap, 2 s guest CPU budget, 200 ops/call, 1 MiB arg cap) with `eval(fn, arg?, { frame })`, `RegExp` & chained `{ within, filter }` locators, cross-iframe ARIA refs, network interception (`mockRoute`/`abortRoute`/`modifyRoute`/`setOffline`/`setExtraHTTPHeaders`), `storageState()`/`addCookies()`, `pdf()`, `startTracing()`/`stopTracing()`, device/media/geolocation emulation, `waitForPopup()`, queued `handleDialog()`, `dragAndDrop()`, `clipboardRead()`/`clipboardWrite()`, per-tab `console()`/`network()`/`websockets()`, `saveResponseBody()`, `resetContext({ storageState, device, viewport, timezoneId, locale, colorScheme, geolocation, permissions })`, human-verification detection (`goto()`/`reload()` add a `challenge` field `{ kind, blocking, handoff }` and `detectChallenge()` re-checks, so agents hand off via Live View instead of timing out, and stop on firewall blocks no person can pass), and `fingerprint()` (reports what the browser reveals plus config inconsistencies; agbr-kit never masks automation signals or solves CAPTCHAs).
-- **Snapshot-Light Fast Actions**: agents act directly with semantic targets and skip the snapshot-then-act loop. `find(text | RegExp)` returns matching refs; `snapshot({ interactive, viewport, diff, depth })` returns one line per control in view with repeated rows collapsed (≈2 KB instead of 200 KB+ on a 4,500-node page) or only what changed; `{ observe: "diff" | "interactive" }` on `goto`/`click`/`dblclick`/`fill`/`type` returns `url`, `title`, `navigated`, new tab/dialog and element changes in the same call; `{ missTimeout }` fails absent targets early, and every locator timeout lists the closest `Candidates` with refs. Compact lists, diffs and candidates never include input values.
+- **6 Compact Tools by Default**: `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, and `browser_close_context` run multi-step flows inside an isolated **QuickJS-NG WASM** sandbox (32 MiB heap, 2 s guest CPU budget, 200 ops/call, 1 MiB arg cap) with `eval(fn, arg?, { frame })`, `RegExp` & chained `{ within, target }` locators with `hasText`/`has`/`nth` filters, cross-iframe ARIA refs, network interception (`mockRoute`/`abortRoute`/`modifyRoute`/`setOffline`/`setExtraHTTPHeaders`), `storageState()`/`addCookies()`, `pdf()`, `startTracing()`/`stopTracing()`, device/media/geolocation emulation, `waitForPopup()`, queued `handleDialog()`, `dragAndDrop()`, `clipboardRead()`/`clipboardWrite()`, per-tab `console()`/`network()`/`websockets()`, `saveResponseBody()`, `resetContext({ storageState, device, viewport, timezoneId, locale, colorScheme, geolocation, permissions })`, and `fingerprint()` (reports what the browser reveals plus config inconsistencies; agbr-kit never masks automation signals or solves CAPTCHAs).
+- **CAPTCHA & Human-Verification Handoff**: `goto()`/`reload()` add `challenge: { kind, blocking, handoff, hint }` and `detectChallenge()` re-checks after a click or submit. Kinds: `cloudflare` (interstitial, detected in any page language), `cloudflare_blocked` (firewall block no person can pass: stop and report), `google_sorry`, `duckduckgo`, `recaptcha`, `hcaptcha`, `turnstile`. When a blocking challenge stalls navigation, `goto`/`reload` return `{ challenge, timedOut: true }` instead of throwing, so the agent opens Live View and waits with `browser_wait_for_release` while a person solves it. Google and YouTube load normally behind the per-tunnel authenticated proxy (Chromium `AcceptCHFrame` disabled, [microsoft/playwright#40194](https://github.com/microsoft/playwright/issues/40194)).
+- **Snapshot-Light Fast Actions**: agents act directly with semantic targets and skip the snapshot-then-act loop. `find(text | RegExp)` returns matching refs; `snapshot({ interactive, viewport, diff, depth })` returns one line per control in view with repeated rows collapsed (a few KB instead of hundreds of KB on large pages) or only what changed; `{ observe: "diff" | "interactive" }` on `goto`/`click`/`dblclick`/`fill`/`type` returns `url`, `title`, `navigated`, new tab/dialog and element changes in the same call; `{ missTimeout }` fails absent targets early, and every locator timeout lists the closest `Candidates` with refs. Compact lists, diffs and candidates never include input values.
 - **Parallel Subagent & Swarm Isolation (`context`)**: Pass an optional `context: "<worker-id>"` on any tool call to multiplex isolated remote `BrowserContext`s, queues, uploads/downloads, and Live View tiles over one shared `yamux` tunnel (`browser_close_context` frees resources immediately).
 - **Localhost Split-TLS, HTTPS/WSS Tunnel & Resume**: `--local-ports` exposes workstation HTTP/HTTPS/WSS dev servers fail-closed via an ephemeral Name-Constrained loopback CA without intercepting public or corporate TLS; connect via `ssh -W`, local Docker, or `--url wss://.../v1/tunnel-ws` (with optional mTLS and `TUNNEL_RESUME_GRACE_MS` session-preserving resume). Transient drops auto-reconnect (`1s -> 2s -> 4s -> 8s`) while permanent auth errors fail fast.
 
@@ -174,7 +175,7 @@ For **Direct Streamable HTTP `/mcp`** (with CORS `OPTIONS` preflight and session
 | **Kernel Network Isolation** | `agbr-browser` (`UID 1002`, `cap_drop: [ALL]`, `chrome-seccomp.json`) attaches **only** to `agbr-internal` (`internal: true`) — zero direct internet or cloud IMDS (`169.254.169.254`) route. |
 | **Loopback-Locked Gateway** | `agbr-gateway` (~15 MB Go distroless) binds `127.0.0.1:9300`, rejects non-loopback `Host` headers (`403`), and keeps `keys.json` mounted read-only away from `agbr-browser`. |
 | **Per-Tunnel Split-Proxy & SSRF Pinning** | All Chromium egress exits via `agbr-gateway:3128` authenticated per `tunnelId`, with `net.Dialer.Control` SSRF IP pinning and default allowlist ports `80, 443`. |
-| **Workstation Upload Jail** | Go 1.24 `os.OpenRoot` jails `--upload-dir`, refuses `$HOME` / `/`, blocks secret patterns (`.env*`, `*.key`, `*.pem`, `.ssh`, `.aws`, `.kube`, `.docker`, `.gnupg`, `.git`, `*credentials*`), and stops escaping symlinks. |
+| **Workstation Upload Jail** | Go 1.24 `os.OpenRoot` jails `--upload-dir`, refuses `$HOME`, `/` and Windows drive roots (uploads disabled), blocks secret patterns (`.env*`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.ssh`, `.aws`, `.kube`, `.docker`, `.gnupg`, `.git`, `.npmrc`, `.netrc`, `.agbr`, `*credentials*`), and stops escaping symlinks. |
 | **Fail-Closed Rule Merging** | Committed `.agbr.json` can narrow `localPorts` or list internal domains, but can **never** widen `allowPorts`/`localPorts`, inject TLD wildcards (`*.com`, `*`), or set local TLS overrides. |
 
 ---
@@ -187,16 +188,16 @@ All day-2 lifecycle and key commands run **without `sudo`** against `~/.agbr/ser
 agbr status [--json]          # Container state + live /health telemetry
 agbr logs -f                  # Stream agbr-gateway / agbr-browser logs
 agbr stop && agbr start       # Or `agbr restart` to apply .env changes cleanly
-agbr upgrade --version v1.0.2 # Pulls pinned images, verifies /health (auto-rollback on fail)
+agbr upgrade --version v1.3.1 # Pulls pinned images, verifies /health (auto-rollback on fail)
 agbr config get|set|list      # Safely read/update <stateDir>/.env
 agbr backup --output out.tgz  # Create 0600 backup archive (restore via `agbr restore`)
 agbr support-bundle           # Collect redacted diagnostics tarball (zero secrets/hashes)
 agbr destroy [--purge]        # Tear down stack (--purge removes state dir)
 
 # Zero-downtime connect keys (reloaded live within 2 s; expiration, grace, scopes)
-agbr keys create --label ci-bot --expires 90d --no-direct-http --max-tunnels 2 --json
+agbr keys create --label ci-bot --expires 90d --no-direct-http --max-tunnels 2 [--max-direct-sessions N] --json
 agbr keys list [--json]
-agbr keys rotate <kid> --grace 24h
+agbr keys rotate <kid> --grace 24h [--expires 90d]
 agbr keys revoke <kid>        # Immediately drops active tunnels & HTTP sessions
 
 # Client profile, session, routing, and shell helpers
@@ -228,7 +229,7 @@ After verifying `agbr status`, you can optionally remove the old directory (`sud
 
 #### 1. Shared Workspace `.env` File (`--env-file`)
 
-Pass `--env-file /path/to/.env` (repeatable) to `mcp`, `doctor`, `ui`, or `mcp-config` to keep connection details, VPN rules, and secrets out of MCP JSON configs. Only `AGBR_*` keys are parsed (unrelated variables are ignored and never injected into child processes), with precedence **CLI flags > process env > `--env-file` > `.agbr.json` / `profiles.json` > defaults**:
+Pass `--env-file /path/to/.env` (repeatable) to `mcp`, `doctor`, `ui`, `vpn`, or `sessions` (`mcp-config --env-file` writes the path into the generated config) to keep connection details, VPN rules, and secrets out of MCP JSON configs. Only `AGBR_*` keys are parsed (unrelated variables are ignored and never injected into child processes), with precedence **CLI flags > process env > `--env-file` > `.agbr.json` / `profiles.json` > defaults**:
 
 ```dotenv
 # Connection & authentication (never commit this file — chmod 600)
@@ -264,10 +265,10 @@ AGBR_UI_PORT=9333                  # default 9333; 0/auto for ephemeral
 | `AGBR_PROFILES_FILE` | `--profiles-file` | `~/.agbr/profiles.json` | Override saved profiles path (when using `--profile`) |
 | `AGBR_MODE` | `--mode` | `code` | MCP tool mode: `code` (6-tool QuickJS-NG) or `classic` (`@playwright/mcp`) |
 | `AGBR_SESSION_NAME` | `--session-name` | — | Default human-readable session label displayed in Live View |
-| `AGBR_MAX_CONTEXTS` | `--max-contexts` | `16` | Client-side cap on concurrent named `context` sessions per `agbr mcp` bridge (raise it for large swarms; hitting it is not a server RAM limit) |
+| `AGBR_MAX_CONTEXTS` | `--max-contexts` | `16` | Client-side cap (`1..128`) on concurrent named `context` sessions per `agbr mcp` bridge (raise it for large swarms; hitting it is not a server RAM limit) |
 | `AGBR_TIMEZONE` | `--timezone` | Server default | Browser IANA `timezoneId` (e.g. `Asia/Ho_Chi_Minh`, `America/New_York`) |
 | `AGBR_LOCALE` | `--locale` | Server default | Browser BCP-47 `locale` (e.g. `vi-VN`, `en-US`) |
-| `AGBR_UPLOAD_DIR` | `--upload-dir` | Working dir | Root directory jailed via Go `os.OpenRoot` for `browser_file_upload` (`$HOME`/`/` refused) |
+| `AGBR_UPLOAD_DIR` | `--upload-dir` | Working dir | Root directory jailed via Go `os.OpenRoot` for `browser_file_upload` (`$HOME`, `/` and drive roots disable uploads) |
 | `AGBR_DOWNLOAD_DIR` | `--download-dir` | OS cache dir | Local directory where remote browser downloads are saved (`0600`, `~/` expanded) |
 | `AGBR_VPN_DOMAINS` | `.agbr.json` | `[]` | Comma-separated Mode B private domains / wildcards (`staging.internal.corp,*.internal.corp`) |
 | `AGBR_VPN_CIDRS` | `.agbr.json` | `[]` | Comma-separated Mode B private CIDRs (`10.20.0.0/16`) |
@@ -276,10 +277,11 @@ AGBR_UI_PORT=9333                  # default 9333; 0/auto for ephemeral
 | `AGBR_LOCAL_CA` | `--local-ca` | OS trust store | Comma-separated PEM CA bundle paths for local HTTPS/WSS (workstation-only) |
 | `AGBR_LOCAL_TLS_SPKI` | `--local-tls-spki` | — | Comma-separated leaf SPKI SHA-256 pins (`sha256/<base64>`) for local TLS (workstation-only) |
 | `AGBR_LOCAL_TLS_INSECURE_PORTS` | `--local-tls-insecure-ports` | `[]` | Comma-separated opt-in loopback ports skipping local TLS verify (workstation-only) |
-| `AGBR_UI_PORT` | `--ui-port` (`--port` on `ui`) | `9333` | Preferred Live View loopback port (`0`/`auto` = ephemeral; auto-falls back if busy) |
-| `AGBR_UI_IDLE_TIMEOUT` | — | `5m` | Auto-close MCP-hosted Live View after inactivity (`0`/`off` to disable) |
+| `AGBR_UI_PORT` | `--ui-port` (`--port` on `ui`) | `9333` | Preferred Live View loopback port (`0`/`auto`/`ephemeral` = ephemeral, flags take `0`; auto-falls back if busy) |
+| `AGBR_UI_IDLE_TIMEOUT` | — | `5m` | Auto-close MCP-hosted Live View after inactivity (`10s..24h`, bare number = seconds; `0`/`off` to disable) |
 | `AGBR_UI_NONCE_TTL_SEC` | — | `300` | Single-use Live View `?nonce=` link lifetime in seconds (`10..3600`) |
 | `AGBR_UI_REGISTRY_DIR` | — | OS cache dir | Owner-only (`0700`) discovery directory for cross-session Live View port sharing |
+| `AGBR_BIN` | — | Bundled platform binary | Override the `agbr` binary that `npx @agbr-kit/mcp` runs |
 
 #### 3. Mode B `.agbr.json` &amp; FIDO2 SSH
 

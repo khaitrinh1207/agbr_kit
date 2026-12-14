@@ -27,7 +27,7 @@ gateway:
   directAllowDomains: ""
   directDenyDomains: ""
   egressProxyUrl: ""
-  tunnelResumeGraceMs: "30000"
+  tunnelResumeGraceMs: "30000" # opt-in; the gateway default (and Compose) is 0 = no resume
   authMaxFailsPerMin: "30"
   auditLog: "true"
 
