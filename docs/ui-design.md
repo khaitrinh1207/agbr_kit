@@ -19,6 +19,7 @@ Live View is **client-hosted** by `agbr ui` or lazily via the `browser_live_view
 
 - **Exact Aspect Ratio & Lane Alignment:** Viewports render at exact remote aspect ratio (0 black bars, no stretching; passive viewing never resizes the remote viewport). Topbar aligns flush to `--sidebar-w`: `Brand logo → Sidebar toggle` stays inside the sidebar lane while `Focus / Grid / Layout` controls stay inside the stage lane.
 - **Focus & Multi-Agent Grid (`Alt+1` / `Alt+2`):** Supports `Spotlight`, `2×2`, `3×3`, and real-AR `Auto` layouts with drag-to-promote/reorder (zero WebSocket reconnects) and per-tile **Hide** (`0%` CPU/bandwidth while listed as `Hidden` in the sidebar).
+- **Auto Layout (default, video-call style):** 1 visible live browser fills the stage in Focus; 2+ switch to an equal `Auto` grid with every visible session pinned (existing order kept, newcomers appended), and the stage shrinks back as agents close browsers. It pauses during Takeover and re-applies on release. Quick manual actions (Focus/Grid buttons, `Alt+1`/`Alt+2`, Expand-to-Focus, sidebar pin) pause it for the open page only; an explicit non-`Auto` pick in the preset strip or layout popover turns it off across opens (`localStorage` `agbr-layout-auto`); picking `Auto` turns it back on.
 - **Single-Row Takeover, 2-Way Copy/Paste & Vietnamese/CJK IME:**
   - Passive tiles show a compact bottom-left identity chip (`.tile-chip`) and icon-only floating dock (`.tile-dock`). The chip adds `idle Nm` (`.chip-idle`, from `lastActiveAt`) once no agent has acted for a minute, and the sidebar state reads `Held · idle Nm`. Sessions sharing a `sessionName` display a 4-character id suffix (`name · 1a2b`).
   - The screencast follows the tab the agent makes active: Code Mode `newTab`/`switchTab`/`closeTab`/`waitForPopup` call the open stream's `followPage(index)`, which re-attaches CDP and sends a fresh `ready`; it is skipped while the viewer holds Takeover.
@@ -34,7 +35,7 @@ Live View is **client-hosted** by `agbr ui` or lazily via the `browser_live_view
 | Tier | Max Resolution | Codec / Quality | Frame Rate | Frame Cap | In-Flight Window |
 |---|---|---|---|---|---|
 | **Grid Tile** (default) | `480×480` box | WebP `Q40` | `4 FPS` | `35 KB` | `1` |
-| **Focus / List** (default) | `1280×800` (up to `1920×1200`) | JPEG `Q68` | `20 FPS` | `140 KB` | `2..3` |
+| **Focus / List** (default) | follows the viewport, `1280×800`..`1920×1200` (`1920×1080` by default) | JPEG `Q68` | `20 FPS` | `140 KB` per `1280×800`, scaled by frame area (`~284 KB` at `1920×1080`, max `360 KB`) | `2..3` |
 | **Per-Screen `HD`** (max 2) | `1920×1200` | JPEG `Q85` | `24 FPS` | `360 KB` | `2..3` |
 
 - Uses `1-LATEST-ACK` pacing, `30 s` `minRttMs` window with `3 s` adaptation hysteresis, `96 KiB` WS high-water mark, zero-copy Base64 binary framing, length-first dedup, `150 ms` scroll-aware fallback screenshots, and a shared `OffscreenCanvas` render worker with rAF-coalesced pointer input.

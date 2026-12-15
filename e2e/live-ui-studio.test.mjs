@@ -153,7 +153,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
       hasContext: true,
       streamActive: false,
       hdActive: false,
-      viewport: { width: 1280, height: 800 },
+      viewport: { width: 1920, height: 1080 },
       pages: [{ index: 0, url: "https://auth.example.com/login", title: "SSO Login" }],
       activePageIndex: 0,
     },
@@ -478,6 +478,9 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    // This scenario drives the manual layouts (Focus, Spotlight, 2x2...), so start as a viewer who
+    // already picked a layout by hand; auto layout is covered by the last test in this file.
+    await context.addInitScript(() => localStorage.setItem("agbr-layout-auto", "0"));
     const page = await context.newPage();
     page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
     page.on("pageerror", (e) => pageErrors.push(String(e)));
@@ -535,6 +538,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(initCfg.enableNetwork, false);
     assert.equal(initCfg.format, "jpeg");
     assert.equal(initCfg.quality, 68);
+    assert.equal(initCfg.maxFrameBytes, 140 * 1024, "1280x800 Focus keeps the 140 KB frame budget");
     assert.ok(wsAcksBySession.get("sess-checkout").length >= 1, "expected post-decode binary ACK");
 
     // 2. Exact Aspect Ratio check (1280x800 = 1.6) & Zero black bars in Focus mode + Fit vs 100% Native Cap
@@ -631,6 +635,11 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(wsConnectCounts.get("sess-oauth"), oauthConnectsBefore, "Promoting tile to Spotlight must use live reconfigure with 0 reconnects");
     assert.equal(wsConfigsBySession.get("sess-oauth").at(-1).type, "reconfigure");
     assert.equal(wsConfigsBySession.get("sess-oauth").at(-1).quality, 68);
+    // A 1920x1080 Focus frame has ~2x the pixels of 1280x800, so its byte budget scales with area
+    // (140 KB * 2.025 = 283.5 KB) instead of forcing quality down to fit 140 KB.
+    assert.equal(wsConfigsBySession.get("sess-oauth").at(-1).maxWidth, 1920);
+    assert.equal(wsConfigsBySession.get("sess-oauth").at(-1).maxHeight, 1080);
+    assert.equal(wsConfigsBySession.get("sess-oauth").at(-1).maxFrameBytes, Math.round(283.5 * 1024));
 
     // 5b. Drag-and-Drop via hover-revealed .tile-grip promotes checkout tile back into Spotlight Primary with 0 reconnects!
     const checkoutBeforeDnd = wsConnectCounts.get("sess-checkout");
@@ -1084,6 +1093,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
     // 13. Main-thread canvas fallback (when OffscreenCanvas transferControlToOffscreen is unavailable)
     const fbCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await fbCtx.addInitScript(() => localStorage.setItem("agbr-layout-auto", "0"));
     const fbPage = await fbCtx.newPage();
     const fbErrors = [];
     fbPage.on("console", (m) => { if (m.type() === "error") fbErrors.push(m.text()); });
@@ -2602,5 +2612,186 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
     await ctx.close();
     await browser.close();
     server.close();
+  }
+});
+
+// --- Auto layout: like a video call, the stage follows the number of live browsers ---
+
+function makeAutoLayoutSession(id, agentName) {
+  const now = new Date().toISOString();
+  return {
+    id,
+    sessionName: id,
+    agentName,
+    toolMode: "code",
+    status: "running",
+    running: true,
+    createdAt: now,
+    lastActiveAt: now,
+    expiresAt: new Date(Date.now() + 1800_000).toISOString(),
+    viewerPinned: false,
+    takeoverActive: false,
+    hasContext: true,
+    streamActive: false,
+    hdActive: false,
+    viewport: { width: 1920, height: 1080 },
+    pages: [{ index: 0, url: `https://example.com/${id}`, title: id }],
+    activePageIndex: 0,
+  };
+}
+
+async function startAutoLayoutServer(sessions, jpeg) {
+  let seq = 1;
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/") {
+      const nonce = crypto.randomBytes(16).toString("base64url");
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": `default-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; worker-src 'self' blob:; img-src 'self' blob: data:; connect-src 'self' ws://${req.headers.host}`,
+      });
+      res.end(LIVE_HTML.replaceAll("__AGBR_CSP_NONCE__", nonce));
+      return;
+    }
+    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(LOGO_PNG);
+      return;
+    }
+    if (u.pathname === "/api/live/sessions") {
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ sessions, health: { ok: true, protocolVersion: 1 } }));
+      return;
+    }
+    if (req.method === "POST" && u.pathname === "/api/live/heartbeat") {
+      for await (const _ of req) { /* drain */ }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, extended: [], expired: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.on("upgrade", (req, socket, head) => {
+    const m = new URL(req.url, "http://127.0.0.1").pathname.match(/^\/api\/live\/stream\/([^/]+)$/);
+    const s = m && sessions.find((x) => x.id === decodeURIComponent(m[1]));
+    if (!s) {
+      socket.destroy();
+      return;
+    }
+    const ws = acceptWebSocket(req, socket, head);
+    if (!ws) return;
+    ws.sendJson({ type: "ready", pageIndex: 0, url: s.pages[0].url, pages: s.pages, viewport: s.viewport, viewerId: `v-${s.id}` });
+    ws.onText((txt) => {
+      const msg = JSON.parse(txt);
+      if (msg.type !== "start" && msg.type !== "reconfigure") return;
+      ws.sendRawFrame(encodeBinaryScreencastWsFrame({
+        seq: seq++,
+        flags: 0,
+        codec: CODEC_JPEG,
+        deviceWidth: s.viewport.width,
+        deviceHeight: s.viewport.height,
+        offsetTop: 0,
+        pageScaleFactor: 1,
+        sentAtMs: Date.now(),
+        jpegBuf: jpeg,
+      }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { server, port: server.address().port };
+}
+
+// What the user sees: every visible browser screen (canvas) and its box.
+async function visibleScreens(page) {
+  return page.evaluate(() =>
+    [...document.querySelectorAll("canvas")]
+      .map((c) => {
+        const r = c.getBoundingClientRect();
+        const sid = c.closest("[data-session-id]")?.getAttribute("data-session-id") || "focus";
+        const style = getComputedStyle(c);
+        return { sid, w: Math.round(r.width), h: Math.round(r.height), x: Math.round(r.x), y: Math.round(r.y), shown: style.display !== "none" && style.visibility !== "hidden" };
+      })
+      .filter((s) => s.shown && s.w > 40 && s.h > 40)
+  );
+}
+
+async function waitForScreens(page, count, timeoutMs = 9000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = [];
+  while (Date.now() < deadline) {
+    last = await visibleScreens(page);
+    if (last.length === count) return last;
+    await page.waitForTimeout(250);
+  }
+  return last;
+}
+
+test("Live View auto layout follows the number of live browsers like a video call; a hand-picked layout wins", async () => {
+  const sessions = [makeAutoLayoutSession("sess-a", "claude-code")];
+  const browser = await chromium.launch();
+  const jpeg = await makeRealTestImageBytes(browser, 960, 540, "#2563eb", "jpeg");
+  const { server, port } = await startAutoLayoutServer(sessions, jpeg);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded" });
+
+    const one = await waitForScreens(page, 1);
+    assert.equal(one.length, 1, `1 live browser must show 1 screen, got ${JSON.stringify(one)}`);
+    const soloWidth = one[0].w;
+
+    // A second agent opens a browser: both appear as equal tiles side by side, without any click.
+    sessions.push(makeAutoLayoutSession("sess-b", "codex"));
+    const two = await waitForScreens(page, 2);
+    assert.equal(two.length, 2, `2 live browsers must show 2 screens, got ${JSON.stringify(two)}`);
+    assert.ok(Math.abs(two[0].w - two[1].w) <= 4, `2 screens must be equal size, got ${JSON.stringify(two)}`);
+    assert.ok(Math.abs(two[0].y - two[1].y) <= 4, `2 screens must sit side by side, got ${JSON.stringify(two)}`);
+    assert.ok(two[0].w < soloWidth, "each tile must be smaller than the solo screen");
+
+    // Third and fourth agents: every live browser keeps an equal tile.
+    sessions.push(makeAutoLayoutSession("sess-c", "cursor"), makeAutoLayoutSession("sess-d", "antigravity"));
+    const four = await waitForScreens(page, 4);
+    assert.equal(four.length, 4, `4 live browsers must show 4 screens, got ${JSON.stringify(four)}`);
+    const widths = four.map((s) => s.w);
+    assert.ok(Math.max(...widths) - Math.min(...widths) <= 4, `4 screens must be equal size, got ${JSON.stringify(four)}`);
+
+    // Agents close their browsers: the layout shrinks back to one full screen.
+    sessions.splice(1, 3);
+    const back = await waitForScreens(page, 1);
+    assert.equal(back.length, 1, `back to 1 live browser must show 1 screen, got ${JSON.stringify(back)}`);
+    assert.ok(back[0].w >= soloWidth - 4, `the last browser must fill the stage again, got ${back[0].w} vs ${soloWidth}`);
+
+    // A quick manual switch wins on this page: Focus stays on one screen while another agent joins...
+    sessions.push(makeAutoLayoutSession("sess-e", "codex"));
+    await waitForScreens(page, 2);
+    await page.locator("#mode-list-btn").click();
+    await page.waitForTimeout(3500); // at least one more session poll
+    const manual = await visibleScreens(page);
+    assert.equal(manual.length, 1, `manual Focus must not be overridden by auto layout, got ${JSON.stringify(manual)}`);
+    // ...and the preset strip must not claim Auto is still on.
+    await page.locator("#mode-grid-btn").click();
+    assert.equal(await page.locator('#grid-controls [data-grid="auto"].active').count(), 0, "Auto preset must not look active after leaving auto layout");
+    // A quick switch is not remembered: reopening Live View follows the live browsers again.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    const reopened = await waitForScreens(page, 2);
+    assert.equal(reopened.length, 2, `a quick Focus/Grid switch must not disable auto layout for later opens, got ${JSON.stringify(reopened)}`);
+
+    // An explicit layout pick is remembered across opens: 2x2 stays put when another agent joins.
+    await page.locator('#grid-controls [data-grid="2x2"]').click();
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await waitForScreens(page, 2);
+    sessions.push(makeAutoLayoutSession("sess-f", "cursor"));
+    await page.waitForTimeout(3500);
+    const kept = await visibleScreens(page);
+    assert.ok(kept.length < 3, `an explicit 2x2 pick must not be overridden by auto layout, got ${JSON.stringify(kept)}`);
+    // Picking Auto turns it back on.
+    await page.locator("#mode-grid-btn").click();
+    await page.locator('#grid-controls [data-grid="auto"]').click();
+    const resumed = await waitForScreens(page, 3);
+    assert.equal(resumed.length, 3, `picking Auto must resume following live browsers, got ${JSON.stringify(resumed)}`);
+  } finally {
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
   }
 });

@@ -681,9 +681,9 @@
   }
 
   .browser-window {
-    --ar: 1.6;
-    --vp-w: 1280px;
-    --vp-h: 800px;
+    --ar: 1.7778;
+    --vp-w: 1920px;
+    --vp-h: 1080px;
     --chrome-h: 0px;
     width: min(100cqw, max(0px, calc((100cqh - var(--chrome-h) - 4px) * var(--ar) + 4px)));
     max-width: 100%;
@@ -716,7 +716,7 @@
 
   .browser-viewport, .spotlight-stage-box, .tile-media {
     width: 100%;
-    aspect-ratio: var(--ar, 1.6);
+    aspect-ratio: var(--ar, 1.7778);
     position: relative;
     overflow: hidden;
     background: var(--bg-panel);
@@ -1050,7 +1050,7 @@
     container-type: size; overflow: hidden;
   }
   .spotlight-primary {
-    --ar: 1.6;
+    --ar: 1.7778;
     --chrome-h: 0px;
     width: min(100cqw, max(0px, calc((100cqh - var(--chrome-h) - 4px) * var(--ar) + 4px)));
     max-width: 100%;
@@ -1085,7 +1085,7 @@
   }
 
   .tile {
-    --ar: 1.6;
+    --ar: 1.7778;
     --chrome-h: 0px;
     width: min(100%, calc(400px * var(--ar) + 4px));
     max-width: 100%;
@@ -1707,7 +1707,7 @@
           </div>
           <div class="select-wrap">
             <select class="vp-select" id="vp-preset-select" aria-label="Remote viewport preset" title="Take Control to change remote viewport preset" disabled>
-              <option value="" id="vp-current-opt">1280×800</option>
+              <option value="" id="vp-current-opt">1920×1080</option>
               <option value="1280x800">1280×800</option>
               <option value="1280x720">1280×720</option>
               <option value="1440x900">1440×900</option>
@@ -1738,7 +1738,7 @@
         <section class="stage-wrap" id="focus-stage">
           <div class="browser-window hidden-window" id="focus-browser-window">
             <div class="browser-viewport screen-surface" id="focus-browser-viewport">
-              <canvas id="screen-canvas" width="1280" height="800"></canvas>
+              <canvas id="screen-canvas" width="1920" height="1080"></canvas>
               <div class="file-drop-overlay" id="file-drop-overlay">Drop file to upload into browser</div>
               <div class="tile-scrim" aria-hidden="true"></div>
               <div class="tile-dock dock-primary" id="focus-dock" role="toolbar" aria-label="Screen controls">
@@ -1793,7 +1793,7 @@
         <span class="footer-sep">·</span>
         <span id="hud-stream">0% CDP overhead</span>
         <span class="footer-sep hud-ratio-sep">·</span>
-        <span id="hud-ratio">1280×800 · Fit</span>
+        <span id="hud-ratio">1920×1080 · Fit</span>
         <div class="footer-right">
           <span id="hud-session">No session</span>
           <span class="footer-sep">·</span>
@@ -2081,6 +2081,9 @@
     ramHistory: [],
     mode: "list",
     gridLayout: "spotlight",
+    // Follow the number of live browsers like a video call (1 = Focus, 2+ = equal Auto grid of
+    // every visible session) until the user picks a layout by hand; picking Auto turns it back on.
+    autoLayout: true,
     scaleMode: "fit",
     focusId: initialHashSession || null,
     preferredHashId: initialHashSession || null,
@@ -2430,7 +2433,44 @@
     try { localStorage.setItem("agbr-theme", state.theme); } catch { /* ignore */ }
   }
 
+  // persist: only an explicit layout pick (preset strip / layout popover) is remembered across
+  // Live View opens; quick actions (Focus/Grid toggle, Alt+1/2, Expand, pin) pause auto for this
+  // page only. Leaving auto also drops the in-memory "auto" preset it set, so the strip never
+  // shows Auto as active while newcomers are no longer added.
+  function setAutoLayout(on, { persist = false } = {}) {
+    const wasAuto = state.autoLayout;
+    state.autoLayout = Boolean(on);
+    if (wasAuto && !state.autoLayout && state.gridLayout === "auto") {
+      let saved = null;
+      try { saved = localStorage.getItem("agbr-grid-layout"); } catch { /* ignore */ }
+      state.gridLayout = saved && saved !== "auto" && VALID_GRID_LAYOUTS.has(saved) ? saved : "spotlight";
+    }
+    if (persist) {
+      try { localStorage.setItem("agbr-layout-auto", state.autoLayout ? "1" : "0"); } catch { /* ignore */ }
+    }
+  }
+
+  // Auto layout: 1 visible session fills the stage (Focus); 2+ share an equal Auto grid with every
+  // visible session pinned (existing order kept, newcomers appended). Paused during Takeover so the
+  // controlled screen never moves under the user's pointer.
+  function applyAutoLayout() {
+    if (!state.autoLayout || state.takeoverId) return;
+    const visible = state.sessions.filter((s) => !state.hiddenIds.has(s.id)).map((s) => s.id);
+    if (visible.length === 0) return;
+    if (visible.length === 1) {
+      state.mode = "list";
+      state.focusId = visible[0];
+      return;
+    }
+    const kept = state.pinnedOrder.filter((id) => visible.includes(id));
+    state.pinnedOrder = [...kept, ...visible.filter((id) => !kept.includes(id))];
+    state.gridLayout = "auto";
+    state.mode = "grid";
+    if (!state.focusId || !visible.includes(state.focusId)) state.focusId = state.pinnedOrder[0];
+  }
+
   function setGridLayout(layout, { switchToGrid = false } = {}) {
+    setAutoLayout(layout === "auto", { persist: true });
     if (VALID_GRID_LAYOUTS.has(layout)) {
       state.gridLayout = layout;
       try { localStorage.setItem("agbr-grid-layout", layout); } catch { /* ignore */ }
@@ -2795,8 +2835,8 @@
       codec: view.getUint8(3),
       seq: view.getUint32(4, false),
       meta: {
-        deviceWidth: view.getUint16(8, false) || 1280,
-        deviceHeight: view.getUint16(10, false) || 800,
+        deviceWidth: view.getUint16(8, false) || 1920,
+        deviceHeight: view.getUint16(10, false) || 1080,
         offsetTop: view.getInt16(12, false) || 0,
         pageScaleFactor: (view.getUint16(14, false) || 100) / 100,
       },
@@ -2845,16 +2885,22 @@
       };
     }
     if (isFocused) {
-      const vpW = s?.viewport?.width || 1280;
-      const vpH = s?.viewport?.height || 800;
+      const vpW = s?.viewport?.width || 1920;
+      const vpH = s?.viewport?.height || 1080;
+      const maxWidth = Math.min(1920, Math.max(1280, vpW));
+      const maxHeight = Math.min(1200, Math.max(800, vpH));
+      // 140 KB per 1280x800 frame, scaled by frame area so larger viewports keep Q68 instead of
+      // being forced blurry to fit a 1280x800 budget (~284 KB at 1920x1080, ~315 KB at the
+      // 1920x1200 maximum; the 360 KB HD budget is a safety ceiling).
+      const areaScale = (maxWidth * maxHeight) / (1280 * 800);
       return {
         tierKey: "focus",
         format: "jpeg",
         quality: 68,
-        maxWidth: Math.min(1920, Math.max(1280, vpW)),
-        maxHeight: Math.min(1200, Math.max(800, vpH)),
+        maxWidth,
+        maxHeight,
         targetFps: 20,
-        maxFrameBytes: 140 * 1024,
+        maxFrameBytes: Math.round(Math.min(360, 140 * areaScale) * 1024),
         hd: false,
         binary: true,
         enableLogs,
@@ -2882,8 +2928,8 @@
 
   function applyAspectRatio(el, meta, bmpW, bmpH) {
     if (!el) return;
-    const metaW = Math.max(160, Number(meta?.deviceWidth) || bmpW || 1280);
-    const metaH = Math.max(100, Number(meta?.deviceHeight) || bmpH || 800);
+    const metaW = Math.max(160, Number(meta?.deviceWidth) || bmpW || 1920);
+    const metaH = Math.max(100, Number(meta?.deviceHeight) || bmpH || 1080);
     const metaAR = metaW / metaH;
     let effectiveAR = metaAR;
     // Advisor 2% AR Guard: prefer actual decoded bitmap AR if metadata diverges by >= 2%.
@@ -2932,8 +2978,8 @@
       } else {
         const ars = pinned.map((s) => {
           const st = streams.get(s.id);
-          const w = st?.frameMeta?.deviceWidth || s.viewport?.width || 1280;
-          const h = st?.frameMeta?.deviceHeight || s.viewport?.height || 800;
+          const w = st?.frameMeta?.deviceWidth || s.viewport?.width || 1920;
+          const h = st?.frameMeta?.deviceHeight || s.viewport?.height || 1080;
           return Math.max(0.3, w / Math.max(1, h));
         });
         let bestCols = 1;
@@ -2985,8 +3031,8 @@
   function mapCanvasCoords(e, canvas, meta) {
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-    const w = meta?.deviceWidth || 1280;
-    const h = meta?.deviceHeight || 800;
+    const w = meta?.deviceWidth || 1920;
+    const h = meta?.deviceHeight || 1080;
     const offTop = Number(meta?.offsetTop || 0);
     const x = Math.round(((e.clientX - rect.left) / rect.width) * w);
     const y = Math.round(((e.clientY - rect.top) / rect.height) * h + offTop);
@@ -3187,7 +3233,7 @@
     if (st) return st;
 
     const s = byId(sessionId);
-    const initVp = s?.viewport || { width: 1280, height: 800 };
+    const initVp = s?.viewport || { width: 1920, height: 1080 };
     const canvas = document.createElement("canvas");
     canvas.width = initVp.width;
     canvas.height = initVp.height;
@@ -4078,6 +4124,8 @@
       showToast(`Takeover ${isTk ? "active" : "released"} (${reason})`);
     }
     if (skipRender) return;
+    // Auto layout pauses during Takeover; re-apply it on release instead of on the next poll.
+    if (changed && !isTk && state.autoLayout) renderAll();
     reconcileActiveStreams();
     renderTabs();
     updateChromeControls();
@@ -4495,7 +4543,7 @@
   }
 
   function renderLayoutPopover() {
-    const activeChoice = state.mode === "list" ? "focus" : state.gridLayout;
+    const activeChoice = state.autoLayout ? "auto" : state.mode === "list" ? "focus" : state.gridLayout;
     layoutPopoverEl.querySelectorAll("[data-layout-choice]").forEach((card) => {
       const isActive = card.dataset.layoutChoice === activeChoice;
       card.classList.toggle("active", isActive);
@@ -4679,6 +4727,7 @@
           pinBtn.className = "btn btn-ghost btn-xs srow-act-pin";
           pinBtn.addEventListener("click", (e) => {
             e.stopPropagation();
+            setAutoLayout(false);
             if (state.pinnedOrder.includes(s.id)) {
               state.pinnedOrder = state.pinnedOrder.filter((x) => x !== s.id);
               if (state.mode === "grid" && state.focusId === s.id) {
@@ -4889,8 +4938,8 @@
     recordWebmBtn.setAttribute("aria-pressed", String(isRec));
     recordWebmBtn.title = isRec ? "Stop WebM recording and download" : "Record stream to WebM";
 
-    const vpW = st?.frameMeta?.deviceWidth || s?.viewport?.width || 1280;
-    const vpH = st?.frameMeta?.deviceHeight || s?.viewport?.height || 800;
+    const vpW = st?.frameMeta?.deviceWidth || s?.viewport?.width || 1920;
+    const vpH = st?.frameMeta?.deviceHeight || s?.viewport?.height || 1080;
     vpCurrentOptEl.textContent = `${vpW}×${vpH}`;
 
     scaleFitBtn.classList.toggle("active", state.scaleMode === "fit");
@@ -5135,6 +5184,7 @@
         expandBtn.append(makeExpandSvg());
         expandBtn.addEventListener("click", (e) => {
           e.stopPropagation();
+          setAutoLayout(false);
           state.mode = "list";
           state.focusId = s.id;
           renderAll();
@@ -5152,6 +5202,7 @@
         media.addEventListener("dblclick", (e) => {
           if (state.takeoverId === s.id) return;
           if (e.target.closest("button, .tile-dock")) return;
+          setAutoLayout(false);
           state.mode = "list";
           state.focusId = s.id;
           renderAll();
@@ -5258,7 +5309,7 @@
       r.emptyMsg.classList.toggle("hidden", st.paintedOnce);
       if (!st.paintedOnce) r.emptyText.textContent = "Connecting stream…";
     } else {
-      const vp = s.viewport || { width: 1280, height: 800 };
+      const vp = s.viewport || { width: 1920, height: 1080 };
       applyAspectRatio(arTarget, { deviceWidth: vp.width, deviceHeight: vp.height }, 0, 0);
       r.emptyMsg.classList.remove("hidden");
       r.emptyText.textContent = s.hasContext || (s.pages && s.pages.length > 0) ? "Connecting stream…" : "Waiting for navigation";
@@ -6274,7 +6325,7 @@
       hudActivityEl.textContent = "Idle";
       hudActivityEl.title = "";
       hudStreamEl.textContent = "0% CDP overhead";
-      hudRatioEl.textContent = `1280×800 · ${state.scaleMode === "native" ? "100%" : "Fit"}`;
+      hudRatioEl.textContent = `1920×1080 · ${state.scaleMode === "native" ? "100%" : "Fit"}`;
       hudSessionEl.textContent = "No session";
       hudSessionEl.title = "";
       return;
@@ -6300,14 +6351,15 @@
       hudStreamEl.textContent = "0% CDP overhead";
     }
 
-    const w = st?.frameMeta?.deviceWidth || s.viewport?.width || 1280;
-    const h = st?.frameMeta?.deviceHeight || s.viewport?.height || 800;
+    const w = st?.frameMeta?.deviceWidth || s.viewport?.width || 1920;
+    const h = st?.frameMeta?.deviceHeight || s.viewport?.height || 1080;
     hudRatioEl.textContent = `${w}×${h} · ${state.scaleMode === "native" ? "100% Native" : "Fit"}`;
     hudSessionEl.textContent = `${displayNameOf(s)} · ${s.agentName || "agent"}`;
     hudSessionEl.title = hudSessionEl.textContent;
   }
 
   function renderAll() {
+    applyAutoLayout();
     const isGrid = state.mode === "grid";
     modeListBtn.classList.toggle("active", !isGrid);
     modeListBtn.setAttribute("aria-selected", String(!isGrid));
@@ -6917,11 +6969,13 @@
   });
 
   modeListBtn.addEventListener("click", () => {
+    setAutoLayout(false);
     state.mode = "list";
     renderAll();
   });
 
   modeGridBtn.addEventListener("click", () => {
+    setAutoLayout(false);
     state.mode = "grid";
     ensurePinnedOnEnterGrid();
     renderAll();
@@ -6955,6 +7009,7 @@
     card.addEventListener("click", () => {
       const choice = card.dataset.layoutChoice;
       if (choice === "focus") {
+        setAutoLayout(false, { persist: true });
         state.mode = "list";
         renderAll();
       } else {
@@ -7152,12 +7207,14 @@
       if (inEditable) return;
       if (e.code === "Digit1") {
         e.preventDefault();
+        setAutoLayout(false);
         state.mode = "list";
         renderAll();
         closeAllPopovers({ restoreImeFocus: true });
         if (state.takeoverId !== null) imeProxyEl.focus({ preventScroll: true });
       } else if (e.code === "Digit2") {
         e.preventDefault();
+        setAutoLayout(false);
         state.mode = "grid";
         ensurePinnedOnEnterGrid();
         renderAll();
@@ -7206,8 +7263,8 @@
     let w = 0;
     let h = 0;
     if (val === "custom") {
-      const curW = st.frameMeta?.deviceWidth || 1280;
-      const curH = st.frameMeta?.deviceHeight || 800;
+      const curW = st.frameMeta?.deviceWidth || 1920;
+      const curH = st.frameMeta?.deviceHeight || 1080;
       const raw = window.prompt("Custom viewport (WIDTHxHEIGHT, 320..3840 × 240..2160):", `${curW}x${curH}`);
       if (!raw) return;
       const m = String(raw).trim().match(/^(\d{3,4})\s*[x×, ]\s*(\d{3,4})$/i);
@@ -7335,6 +7392,7 @@
     if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
     const savedLayout = localStorage.getItem("agbr-grid-layout");
     if (savedLayout && VALID_GRID_LAYOUTS.has(savedLayout)) state.gridLayout = savedLayout;
+    if (localStorage.getItem("agbr-layout-auto") === "0") state.autoLayout = false;
     if (localStorage.getItem("agbr-desktop-alerts") === "1") {
       state.desktopAlerts = true;
       lpNotifyBadgeEl.textContent = "On";
