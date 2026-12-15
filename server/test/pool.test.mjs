@@ -659,3 +659,39 @@ test("Real Chromium integration: native HttpsUpgrades attempts CONNECT :443 and 
     await new Promise((resolve) => proxyServer.close(resolve));
   }
 });
+
+test("acquireContext defaults to a 24-inch desktop viewport (1920x1080); an explicit viewport still wins", async () => {
+  const seen = [];
+  const pool = new WorkerPool({
+    warmWorkers: 1,
+    maxWorkers: 1,
+    shmReapIntervalMs: 0,
+    getWorkingSetPct: () => 10,
+    launchBrowser: async () => {
+      const browser = new EventEmitter();
+      browser.isConnected = () => true;
+      browser.close = async () => {};
+      browser.newContext = async (opts) => {
+        seen.push(opts.viewport);
+        const ctx = new EventEmitter();
+        ctx.pages = () => [];
+        ctx.close = async () => {};
+        return ctx;
+      };
+      return browser;
+    },
+  });
+  await pool.start();
+  try {
+    const a = await pool.acquireContext();
+    const b = await pool.acquireContext({ viewport: { width: 1366, height: 768 } });
+    assert.deepEqual(seen, [
+      { width: 1920, height: 1080 },
+      { width: 1366, height: 768 },
+    ]);
+    await a.release();
+    await b.release();
+  } finally {
+    await pool.close();
+  }
+});

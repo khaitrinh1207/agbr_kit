@@ -85,10 +85,10 @@ test("browser.setViewport accepts both (width, height) and { width, height }", a
   }
 });
 
-test("browser.setViewport() with no arguments resets to 1280x800", async () => {
+test("browser.setViewport() with no arguments resets to the 1920x1080 default", async () => {
   const h = makeHarness({ width: 1600, height: 1000 });
   try {
-    assert.deepEqual(await h.cm.dispatch("setViewport", [], h.execCtx), { width: 1280, height: 800 });
+    assert.deepEqual(await h.cm.dispatch("setViewport", [], h.execCtx), { width: 1920, height: 1080 });
   } finally {
     h.cleanup();
   }
@@ -107,11 +107,11 @@ test("the first page keeps the context viewport instead of being forced to 1280x
   }
 });
 
-test("a context without a viewport still gets the 1280x800 default", async () => {
+test("a context without a viewport still gets the 1920x1080 default", async () => {
   const h = makeHarness(null);
   try {
     await h.cm.dispatch("url", [], h.execCtx);
-    assert.deepEqual(h.pages[0].calls, [{ width: 1280, height: 800 }]);
+    assert.deepEqual(h.pages[0].calls, [{ width: 1920, height: 1080 }]);
   } finally {
     h.cleanup();
   }

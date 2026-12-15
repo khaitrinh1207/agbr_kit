@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ERROR_CODES } from "./errors.mjs";
-import { maskSensitivePostData, maskSensitiveUrl } from "./utils.mjs";
+import { DEFAULT_VIEWPORT, maskSensitivePostData, maskSensitiveUrl } from "./utils.mjs";
 import {
   CODEC_JPEG,
   CODEC_WEBP,
@@ -1419,7 +1419,7 @@ export function attachSessionStream({
       pageIndex: activePageIndex,
       url: typeof activePage.url === "function" ? activePage.url() : "",
       pages: describePages(),
-      viewport: vp || { width: 1280, height: 800 },
+      viewport: vp || { ...DEFAULT_VIEWPORT },
       viewerId,
       capabilities: { ping: true, clipboard: true, tabs: true, capturePng: true, upload: true, timeline: true },
     });

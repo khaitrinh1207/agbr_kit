@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { chromium, devices } from "playwright-core";
 import { ERROR_CODES, LAYERS, StructuredError } from "./errors.mjs";
-import { parseNonNegativeInt, parsePositiveInt } from "./utils.mjs";
+import { DEFAULT_VIEWPORT, parseNonNegativeInt, parsePositiveInt } from "./utils.mjs";
 
 // Exact Playwright 1.66.0 default disabled features minus HttpsUpgrades
 // (keeping HttpsFirstBalancedModeAutoEnable disabled). Verified against coreBundle.js in pool.test.mjs.
@@ -650,7 +650,7 @@ export class WorkerPool {
 
     const contextOptions = {
       acceptDownloads: true,
-      viewport: { width: 1280, height: 800 },
+      viewport: { ...DEFAULT_VIEWPORT },
     };
     if (device) {
       const preset = devices[String(device)];

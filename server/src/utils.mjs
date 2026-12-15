@@ -5,6 +5,9 @@ import { ERROR_CODES, LAYERS, StructuredError } from "./errors.mjs";
 
 export const BROWSER_VIRTUAL_ORIGIN = "http://agbr-browser.internal";
 
+// Default page viewport: a 24-inch 1920x1080 desktop monitor.
+export const DEFAULT_VIEWPORT = Object.freeze({ width: 1920, height: 1080 });
+
 export const MAX_SESSION_NAME_LEN = 64;
 export const MAX_AGENT_FIELD_LEN = 64;
 

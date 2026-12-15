@@ -13,6 +13,7 @@ import { ERROR_CODES, LAYERS, StructuredError, sendJsonResponse } from "./errors
 import { TakeoverJournal, captureSessionPageSnapshot } from "./takeover-journal.mjs";
 import {
   BROWSER_VIRTUAL_ORIGIN,
+  DEFAULT_VIEWPORT,
   MAX_AGENT_FIELD_LEN,
   parsePositiveInt,
   readJsonBody,
@@ -1964,7 +1965,7 @@ export class McpHost {
     const results = await Promise.all(
       matching.map(async (session) => {
         let pages = [];
-        let viewport = { width: 1280, height: 800 };
+        let viewport = { ...DEFAULT_VIEWPORT };
         if (session.context && typeof session.context.pages === "function") {
           const open = session.context.pages().filter((p) => typeof p.isClosed !== "function" || !p.isClosed());
           pages = await Promise.all(

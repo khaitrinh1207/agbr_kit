@@ -1,4 +1,15 @@
-FROM mcr.microsoft.com/playwright:v1.66.0-noble
+# Source stage: the official Playwright image pins the exact Chromium build for playwright-core
+# (lockstep with server/package-lock.json). Only Node, node_modules and Chromium are copied out.
+FROM mcr.microsoft.com/playwright:v1.66.0-noble AS playwright
+
+WORKDIR /app
+COPY server/package.json server/package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+# agbr drives only Chromium; drop Firefox and WebKit before copying. The headless shell stays:
+# the in-image Chromium test suite and bench launch it (chromium.launch() without a channel).
+RUN rm -rf /ms-playwright/firefox-* /ms-playwright/webkit-*
+
+FROM ubuntu:noble-20261120.1
 
 LABEL org.opencontainers.image.title="agbr-kit Browser Core" \
       org.opencontainers.image.description="Isolated Chromium MCP and Code Mode sandbox container for agbr-kit" \
@@ -7,14 +18,38 @@ LABEL org.opencontainers.image.title="agbr-kit Browser Core" \
       org.opencontainers.image.authors="Khai Trinh <https://github.com/khaitrinh1207>" \
       org.opencontainers.image.licenses="Apache-2.0"
 
+ARG DEBIAN_FRONTEND=noninteractive
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+COPY --from=playwright /usr/local/bin/node /usr/local/bin/node
+COPY --from=playwright /app/node_modules /app/node_modules
+COPY --from=playwright /ms-playwright /ms-playwright
+
+# Chromium runtime libraries (the exact list playwright-core installs), NSS tools for the
+# loopback CA, and common desktop fonts with Vietnamese coverage. The Playwright base alone makes
+# WenQuanYi Zen Hei (CJK, no Vietnamese) the default sans-serif and monospace font.
+# Metric-compatible stand-ins: Arimo/Tinos/Cousine (Arial/Times New Roman/Courier New),
+# Carlito/Caladea (Calibri/Cambria); Inter (SF Pro-like UI), Roboto, Open Sans, Ubuntu,
+# Noto and DejaVu (Verdana/Tahoma-like) for system-font CSS stacks.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends libnss3-tools \
+  && apt-get install -y --no-install-recommends libatomic1 \
+  && node /app/node_modules/playwright-core/cli.js install-deps chromium \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates libnss3-tools \
+    fonts-noto-core fonts-noto-ui-core fonts-noto-mono \
+    fonts-dejavu-core fonts-croscore \
+    fonts-crosextra-carlito fonts-crosextra-caladea \
+    fonts-inter fonts-roboto-unhinted fonts-open-sans fonts-ubuntu \
   && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
+COPY deploy/fontconfig/99-agbr-fonts.conf /etc/fonts/conf.d/99-agbr-fonts.conf
+RUN fc-cache -f
 
+WORKDIR /app
 COPY server/package.json server/package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
 
 RUN groupadd --gid 10000 --force agbrgroup \
   && useradd --uid 1002 --gid 10000 --create-home --shell /usr/sbin/nologin agbrbrowser \
@@ -32,7 +67,6 @@ ENV NODE_ENV=production \
     AGBR_SERVER_VERSION=${VERSION} \
     HOME=/home/agbrbrowser \
     XDG_DATA_HOME=/home/agbrbrowser/.local/share \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     AGBR_IPC_SOCKET=/run/agbr-ipc/browser.sock \
     AGBR_FILES_DIR=/run/agbr-files
 

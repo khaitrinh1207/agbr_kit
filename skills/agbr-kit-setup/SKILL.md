@@ -176,6 +176,7 @@ agbr doctor --ssh user@your-vps --local-ports 3000 --test-url https://127.0.0.1:
 | `key_missing` / `key_invalid` / `key_revoked` | Permanent auth error (fail-fast, no retry) — verify `AGBR_KEY_FILE` (`chmod 600`) and check active `kid` via `keys list`. |
 | `ssrf_ip_blocked` / `vpn_not_allowlisted` / `direct_port_denied` | Add port to `--local-ports`, add domain/CIDR with `agbr vpn add`, or update `DIRECT_ALLOW_PORTS`. |
 | `memory_limit_reached` / `shm_limit_reached` / `seccomp_rejected` | Inspect `agbr status`; tune `BROWSER_MEM_LIMIT`/`BROWSER_SHM_SIZE` and keep `chrome-seccomp.json` intact. |
+| Pages render with odd fonts or detached Vietnamese diacritics | The `agbr-browser` image predates the bundled desktop fonts (`deploy/fontconfig/99-agbr-fonts.conf`); run `agbr upgrade`. Inside the container, `fc-match sans-serif` should print `Noto Sans`, not `WenQuanYi Zen Hei`. |
 
 ## 6. Hard Security Invariants
 

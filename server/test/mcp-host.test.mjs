@@ -1132,7 +1132,7 @@ test("McpHost Round 2: timezone/locale query validation, browser.resetContext (s
       "stream:suspend",
       "release:1",
       "acquire:Asia/Ho_Chi_Minh:ja-JP",
-      "viewport:2:1280x800",
+      "viewport:2:1920x1080",
       "stream:rebind:2",
     ]);
 

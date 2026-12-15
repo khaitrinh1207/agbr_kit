@@ -5,6 +5,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { ERROR_CODES, LAYERS, StructuredError } from "../errors.mjs";
 import {
+  DEFAULT_VIEWPORT,
   maskSensitiveText,
   maskSensitiveUrl,
   sanitizeLabel,
@@ -40,7 +41,6 @@ const DEFAULT_NAV_TIMEOUT_MS = 60_000;
 const CHALLENGE_TITLE_TIMEOUT_MS = 500;
 const FINGERPRINT_TIMEOUT_MS = 3_000;
 const DEFAULT_TEXT_CAP = 32_000;
-const DEFAULT_VIEWPORT = { width: 1280, height: 800 };
 const OBSERVE_SETTLE_MS = 1_000;
 const OBSERVE_GRACE_MS = 150;
 const OBSERVE_NAV_SETTLE_MS = 5_000;
@@ -276,7 +276,7 @@ function clampNumber(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 
-// setViewport(width, height) or Playwright's setViewport({ width, height }); no args keeps the 1280x800 default.
+// setViewport(width, height) or Playwright's setViewport({ width, height }); no args keeps the 1920x1080 default.
 // A size that cannot be read throws, so a typo never silently resets the viewport.
 function parseViewportArgs(args) {
   if (args.length === 0 || args.every((a) => a === undefined)) return { ...DEFAULT_VIEWPORT };
@@ -297,7 +297,7 @@ function parseViewportArgs(args) {
 }
 
 // Pages inherit the context viewport (resetContext({ viewport }) or the pool default); only a
-// viewport-less context falls back to 1280x800.
+// viewport-less context falls back to 1920x1080.
 async function applyViewportIfMissing(page, fallback = DEFAULT_VIEWPORT) {
   const current = typeof page?.viewportSize === "function" ? page.viewportSize() : null;
   if (current) return;
