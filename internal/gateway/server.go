@@ -899,7 +899,7 @@ func (s *Server) newTunnelHandler(tun *activeTunnel, proxyURL string) http.Handl
 					s.touchDirectSessionLastSeen(tun.clientID, []string{sid})
 				}
 			}
-			return nil
+			return s.enrichProxyErrorResponse(resp, tun.tunnelID)
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			var maxBytesErr *http.MaxBytesError
@@ -1348,4 +1348,180 @@ func randomHex(numBytes int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+const (
+	proxyErrorWindow          = 30 * time.Second
+	maxProxyErrorInspectBytes = 64 * 1024
+)
+
+type readCloserWrap struct {
+	io.Reader
+	io.Closer
+}
+
+// enrichProxyErrorResponse augments Chromium's opaque ERR_TUNNEL_CONNECTION_FAILED / ERR_PROXY_CONNECTION_FAILED
+// tool error with the exact SplitProxy StructuredError (code, message, remediation) recorded for the same tunnel.
+func (s *Server) enrichProxyErrorResponse(resp *http.Response, tunnelID string) error {
+	if s.splitProxy == nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	if resp.Request == nil || resp.Request.Method != http.MethodPost || resp.Request.URL == nil || resp.Request.URL.Path != "/mcp" {
+		return nil
+	}
+	if strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" {
+		return nil
+	}
+	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		return nil
+	}
+	if !s.splitProxy.HasRecentError(tunnelID, proxyErrorWindow) {
+		return nil
+	}
+	if resp.ContentLength > maxProxyErrorInspectBytes {
+		return nil
+	}
+
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyErrorInspectBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(buf) > maxProxyErrorInspectBytes {
+		resp.Body = readCloserWrap{Reader: io.MultiReader(bytes.NewReader(buf), resp.Body), Closer: resp.Body}
+		return nil
+	}
+	_ = resp.Body.Close()
+
+	out := buf
+	if bytes.Contains(buf, []byte("ERR_TUNNEL_CONNECTION_FAILED")) || bytes.Contains(buf, []byte("ERR_PROXY_CONNECTION_FAILED")) {
+		if enriched, ok := s.rewriteProxyErrorJSONRPC(buf, tunnelID); ok {
+			out = enriched
+		}
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(out))
+	resp.ContentLength = int64(len(out))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	resp.Header.Del("Transfer-Encoding")
+	return nil
+}
+
+func (s *Server) rewriteProxyErrorJSONRPC(raw []byte, tunnelID string) ([]byte, bool) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, false
+	}
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(envelope["result"], &result); err != nil || result == nil {
+		return nil, false
+	}
+	var isError bool
+	if err := json.Unmarshal(result["isError"], &isError); err != nil || !isError {
+		return nil, false
+	}
+	var content []map[string]any
+	if err := json.Unmarshal(result["content"], &content); err != nil || len(content) == 0 {
+		return nil, false
+	}
+
+	changed := false
+	for i := range content {
+		text, ok := content[i]["text"].(string)
+		if !ok || (!strings.Contains(text, "ERR_TUNNEL_CONNECTION_FAILED") && !strings.Contains(text, "ERR_PROXY_CONNECTION_FAILED")) {
+			continue
+		}
+		targetHost := extractURLHostFromToolText(text)
+		proxyErr := s.splitProxy.RecentErrorForTarget(tunnelID, targetHost, proxyErrorWindow)
+		if proxyErr == nil {
+			continue
+		}
+		updated, didUpdate := mergeProxyErrorIntoToolText(text, proxyErr)
+		if didUpdate {
+			content[i]["text"] = updated
+			changed = true
+		}
+	}
+	if !changed {
+		return nil, false
+	}
+
+	newContent, err := json.Marshal(content)
+	if err != nil {
+		return nil, false
+	}
+	result["content"] = newContent
+	newResult, err := json.Marshal(result)
+	if err != nil {
+		return nil, false
+	}
+	envelope["result"] = newResult
+	out, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func mergeProxyErrorIntoToolText(text string, proxyErr *protocol.StructuredError) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			if msg, ok := parsed["message"].(string); ok {
+				detail := fmt.Sprintf("[proxy %s: %s]", proxyErr.Code, proxyErr.Message)
+				if !strings.Contains(msg, string(proxyErr.Code)) {
+					parsed["message"] = msg + " " + detail
+				}
+				if strings.TrimSpace(proxyErr.Remediation) != "" {
+					parsed["remediation"] = proxyErr.Remediation
+				}
+				if encoded, mErr := json.Marshal(parsed); mErr == nil {
+					return string(encoded), true
+				}
+			}
+		}
+	}
+	if strings.Contains(text, string(proxyErr.Code)) {
+		return text, false
+	}
+	suffix := fmt.Sprintf("\nProxy detail (%s): %s", proxyErr.Code, proxyErr.Message)
+	if strings.TrimSpace(proxyErr.Remediation) != "" {
+		suffix += " — Remediation: " + proxyErr.Remediation
+	}
+	return text + suffix, true
+}
+
+func extractURLHostFromToolText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && parsed.Message != "" {
+			return extractURLHostFromErrorText(parsed.Message)
+		}
+	}
+	return extractURLHostFromErrorText(text)
+}
+
+func extractURLHostFromErrorText(text string) string {
+	for _, scheme := range []string{"https://", "http://"} {
+		idx := strings.Index(text, scheme)
+		if idx < 0 {
+			continue
+		}
+		rest := text[idx:]
+		scanStart := len(scheme)
+		if strings.HasPrefix(rest[scanStart:], "[") {
+			if closeIdx := strings.IndexByte(rest[scanStart:], ']'); closeIdx > 0 {
+				scanStart += closeIdx + 1
+			}
+		}
+		if end := strings.IndexAny(rest[scanStart:], " \t\r\n\"'<>)}],;\\"); end >= 0 {
+			rest = rest[:scanStart+end]
+		}
+		if u, err := url.Parse(rest); err == nil && u.Hostname() != "" {
+			return proxy.NormalizeHost(u.Hostname())
+		}
+	}
+	return ""
 }

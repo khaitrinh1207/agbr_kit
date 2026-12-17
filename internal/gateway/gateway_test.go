@@ -7,12 +7,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1483,4 +1485,175 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.Write(p)
+}
+
+func TestGatewayEnrichesTunnelConnectionFailedMCPError(t *testing.T) {
+	ksPath := filepath.Join(t.TempDir(), "keys.json")
+	rawKey, _, err := auth.Add(ksPath, "client-proxy-enrich", "proxy-enrich")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := auth.LoadKeystore(ksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "bb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "s")
+	udsLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udsLn.Close()
+
+	var capturedProxyURL string
+	var proxyMu sync.Mutex
+	mockBrowser := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/mcp" {
+				proxyMu.Lock()
+				capturedProxyURL = r.Header.Get(protocol.HeaderProxyURL)
+				proxyMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				toolErr, _ := json.Marshal(protocol.NewError(protocol.ErrorParams{
+					Layer:       protocol.LayerPlaywrightMCP,
+					Code:        protocol.CodeToolExecutionFailed,
+					Message:     "Error: page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://10.20.30.40\nCall log:\n  - navigating to \"https://10.20.30.40\", waiting until \"load\"",
+					Remediation: "",
+				}))
+				respPayload, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      7,
+					"result": map[string]any{
+						"isError": true,
+						"content": []map[string]any{
+							{"type": "text", "text": string(toolErr)},
+						},
+					},
+				})
+				_, _ = w.Write(respPayload)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	}
+	go func() { _ = mockBrowser.Serve(udsLn) }()
+	defer mockBrowser.Close()
+
+	sp := proxy.NewSplitProxy(proxy.SplitProxyConfig{})
+	spSrv := httptest.NewServer(sp)
+	defer spSrv.Close()
+
+	gw, err := gateway.NewServer(gateway.ServerConfig{
+		Keystore:        ks,
+		SplitProxy:      sp,
+		BrowserSockPath: sockPath,
+		ProxyAdvertise:  strings.TrimPrefix(spSrv.URL, "http://"),
+		YamuxLogOutput:  io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	gwAddr := strings.TrimPrefix(gwSrv.URL, "http://")
+	sess1, _, cleanup1 := dialTestTunnel(t, gwAddr, rawKey)
+	defer cleanup1()
+	sess2, _, cleanup2 := dialTestTunnel(t, gwAddr, rawKey)
+	defer cleanup2()
+
+	makeClient := func(s *yamux.Session) *http.Client {
+		return &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+					return s.Open()
+				},
+			},
+		}
+	}
+	c1 := makeClient(sess1)
+	c2 := makeClient(sess2)
+
+	// Prime capturedProxyURL for tunnel 1 via an initial /mcp request.
+	resp0, err := c1.Post("http://"+protocol.GatewayVirtualHost+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp0.Body)
+	_ = resp0.Body.Close()
+
+	proxyMu.Lock()
+	rawProxyURL := capturedProxyURL
+	proxyMu.Unlock()
+	parsedProxy, err := url.Parse(rawProxyURL)
+	if err != nil || parsedProxy.User == nil {
+		t.Fatalf("unexpected proxy URL header %q: %v", rawProxyURL, err)
+	}
+	pwd, _ := parsedProxy.User.Password()
+	proxyAuth := base64.StdEncoding.EncodeToString([]byte(parsedProxy.User.Username() + ":" + pwd))
+
+	// Trigger a real SSRF 403 rejection on SplitProxy for tunnel 1 (private IP 10.20.30.40 not in Mode B).
+	conn, err := net.Dial("tcp", spSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(conn, "CONNECT 10.20.30.40:443 HTTP/1.1\r\nHost: 10.20.30.40:443\r\nProxy-Authorization: Basic %s\r\n\r\n", proxyAuth)
+	connectResp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	_ = connectResp.Body.Close()
+	_ = conn.Close()
+	if connectResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 SSRF block on CONNECT, got %d", connectResp.StatusCode)
+	}
+
+	// Next /mcp response on tunnel 1 containing ERR_TUNNEL_CONNECTION_FAILED must be enriched with the proxy reason & remediation.
+	resp1, err := c1.Post("http://"+protocol.GatewayVirtualHost+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"tools/call"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+
+	var rpc1 struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body1, &rpc1); err != nil || !rpc1.Result.IsError || len(rpc1.Result.Content) == 0 {
+		t.Fatalf("unexpected MCP response on tunnel 1: %s", string(body1))
+	}
+	var se1 protocol.StructuredError
+	if err := json.Unmarshal([]byte(rpc1.Result.Content[0].Text), &se1); err != nil {
+		t.Fatalf("unmarshal tool StructuredError: %v (%s)", err, rpc1.Result.Content[0].Text)
+	}
+	if !strings.Contains(se1.Message, string(protocol.CodeSSRFIPBlocked)) {
+		t.Fatalf("expected enriched message to include proxy code %q, got %q", protocol.CodeSSRFIPBlocked, se1.Message)
+	}
+	if strings.TrimSpace(se1.Remediation) == "" {
+		t.Fatalf("expected non-empty enriched remediation, got %+v", se1)
+	}
+
+	// Tunnel 2 MUST NOT see tunnel 1's proxy error.
+	resp2, err := c2.Post("http://"+protocol.GatewayVirtualHost+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"tools/call"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if strings.Contains(string(body2), string(protocol.CodeSSRFIPBlocked)) {
+		t.Fatalf("tunnel 2 must not receive tunnel 1 proxy error: %s", string(body2))
+	}
 }

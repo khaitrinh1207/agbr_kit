@@ -25,7 +25,11 @@ import (
 	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
 )
 
-const defaultLoopbackPeekTimeout = 5 * time.Second
+const (
+	defaultLoopbackPeekTimeout = 5 * time.Second
+	defaultModeBRetryDelay     = 250 * time.Millisecond
+	maxRecentProxyErrors       = 8
+)
 
 // StreamOpener opens a new server-initiated stream to a connected client (satisfied by *yamux.Session).
 type StreamOpener interface {
@@ -60,8 +64,16 @@ type SplitProxyConfig struct {
 	DirectDenyDomains     []string
 	EgressProxy           *EgressProxy
 	ModeBHandshakeTimeout time.Duration
+	ModeBRetryDelay       time.Duration
 	LoopbackCA            *LoopbackCA
 	LoopbackPeekTimeout   time.Duration
+}
+
+type recentProxyError struct {
+	host string
+	port int
+	err  *protocol.StructuredError
+	at   time.Time
 }
 
 // ProxyMetricsSnapshot summarizes SplitProxy request and block counters for /metrics.
@@ -79,11 +91,15 @@ type ProxyMetricsSnapshot struct {
 type SplitProxy struct {
 	directDialer          *PinnedDialer
 	modeBHandshakeTimeout time.Duration
+	modeBRetryDelay       time.Duration
 	loopbackCA            *LoopbackCA
 	loopbackPeekTimeout   time.Duration
 
 	mu      sync.RWMutex
 	tunnels map[string]*TunnelPolicy
+
+	errMu        sync.Mutex
+	recentErrors map[string][]recentProxyError
 
 	directRequests   atomic.Uint64
 	modeBRequests    atomic.Uint64
@@ -125,12 +141,18 @@ func NewSplitProxy(cfg SplitProxyConfig) *SplitProxy {
 	if peekTimeout <= 0 {
 		peekTimeout = defaultLoopbackPeekTimeout
 	}
+	retryDelay := cfg.ModeBRetryDelay
+	if retryDelay <= 0 {
+		retryDelay = defaultModeBRetryDelay
+	}
 	return &SplitProxy{
 		directDialer:          direct,
 		modeBHandshakeTimeout: handshakeTimeout,
+		modeBRetryDelay:       retryDelay,
 		loopbackCA:            cfg.LoopbackCA,
 		loopbackPeekTimeout:   peekTimeout,
 		tunnels:               make(map[string]*TunnelPolicy),
+		recentErrors:          make(map[string][]recentProxyError),
 	}
 }
 
@@ -258,6 +280,105 @@ func (sp *SplitProxy) UnregisterTunnel(tunnelID string) {
 	sp.mu.Lock()
 	delete(sp.tunnels, tunnelID)
 	sp.mu.Unlock()
+	sp.errMu.Lock()
+	delete(sp.recentErrors, tunnelID)
+	sp.errMu.Unlock()
+}
+
+func (sp *SplitProxy) recordProxyError(tunnelID, host string, port int, err error) {
+	if strings.TrimSpace(tunnelID) == "" || err == nil {
+		return
+	}
+	se := toStructuredProxyError(err)
+	now := time.Now()
+	normHost := NormalizeHost(host)
+
+	// Hold sp.mu.RLock across the existence check + errMu insert so a concurrent
+	// UnregisterTunnel (which removes sp.tunnels[tunnelID] under sp.mu.Lock before
+	// deleting sp.recentErrors[tunnelID]) can never leave a resurrected entry behind.
+	sp.mu.RLock()
+	defer sp.mu.RUnlock()
+	if _, active := sp.tunnels[tunnelID]; !active {
+		return
+	}
+
+	sp.errMu.Lock()
+	defer sp.errMu.Unlock()
+	list := sp.recentErrors[tunnelID]
+	list = append(list, recentProxyError{
+		host: normHost,
+		port: port,
+		err:  se,
+		at:   now,
+	})
+	if len(list) > maxRecentProxyErrors {
+		list = list[len(list)-maxRecentProxyErrors:]
+	}
+	sp.recentErrors[tunnelID] = list
+}
+
+// HasRecentError reports whether tunnelID recorded any proxy dial/policy error within maxAge.
+func (sp *SplitProxy) HasRecentError(tunnelID string, maxAge time.Duration) bool {
+	if strings.TrimSpace(tunnelID) == "" {
+		return false
+	}
+	cutoff := time.Now().Add(-maxAge)
+	sp.errMu.Lock()
+	defer sp.errMu.Unlock()
+	list := sp.recentErrors[tunnelID]
+	for i := len(list) - 1; i >= 0; i-- {
+		if !list[i].at.Before(cutoff) {
+			return true
+		}
+	}
+	return false
+}
+
+// RecentErrorForTarget returns the most recent proxy StructuredError recorded for tunnelID within maxAge,
+// preferring an exact normalized host match and falling back to the tunnel's newest error when host is empty.
+func (sp *SplitProxy) RecentErrorForTarget(tunnelID, host string, maxAge time.Duration) *protocol.StructuredError {
+	if strings.TrimSpace(tunnelID) == "" {
+		return nil
+	}
+	cutoff := time.Now().Add(-maxAge)
+	normHost := NormalizeHost(host)
+
+	sp.errMu.Lock()
+	defer sp.errMu.Unlock()
+	list := sp.recentErrors[tunnelID]
+	var fallback *protocol.StructuredError
+	for i := len(list) - 1; i >= 0; i-- {
+		rec := list[i]
+		if rec.at.Before(cutoff) {
+			continue
+		}
+		if normHost != "" && rec.host == normHost {
+			cp := *rec.err
+			return &cp
+		}
+		if fallback == nil {
+			cp := *rec.err
+			fallback = &cp
+		}
+	}
+	if normHost == "" {
+		return fallback
+	}
+	return nil
+}
+
+func toStructuredProxyError(err error) *protocol.StructuredError {
+	var se *protocol.StructuredError
+	if errors.As(err, &se) {
+		cp := *se
+		return &cp
+	}
+	return protocol.NewError(protocol.ErrorParams{
+		Layer:       protocol.LayerRouting,
+		Code:        protocol.CodeModeBDialFailed,
+		Message:     err.Error(),
+		Remediation: "Verify target reachability and routing allowlist",
+	})
 }
 
 // ServeHTTP handles both HTTP CONNECT and plain HTTP proxy requests on agbr-internal:3128.
@@ -335,6 +456,7 @@ func (sp *SplitProxy) handleConnect(w http.ResponseWriter, r *http.Request, targ
 
 	upstream, err := sp.dialTarget(r.Context(), target)
 	if err != nil {
+		sp.recordProxyError(target.policy.TunnelID, target.host, target.port, err)
 		writeProxyDialError(w, err)
 		return
 	}
@@ -372,7 +494,9 @@ func (sp *SplitProxy) shouldUseLoopbackSplitTLS(target proxyTarget) bool {
 func (sp *SplitProxy) handleLoopbackSplitTLSConnect(w http.ResponseWriter, r *http.Request, target proxyTarget) {
 	// Enforce fail-closed loopback port allowlist BEFORE acknowledging 200 Connection Established.
 	if target.policy.Opener == nil || !containsPort(target.policy.LocalPorts, target.port) {
-		writeProxyDialError(w, loopbackPortBlockedError(target.host, target.port))
+		blockErr := loopbackPortBlockedError(target.host, target.port)
+		sp.recordProxyError(target.policy.TunnelID, target.host, target.port, blockErr)
+		writeProxyDialError(w, blockErr)
 		return
 	}
 
@@ -410,6 +534,7 @@ func (sp *SplitProxy) handleLoopbackSplitTLSConnect(w http.ResponseWriter, r *ht
 	if !isTLS {
 		upstream, _, err := sp.dialModeB(r.Context(), target, modeBDialOptions{})
 		if err != nil {
+			sp.recordProxyError(target.policy.TunnelID, target.host, target.port, err)
 			_ = clientConn.Close()
 			return
 		}
@@ -438,6 +563,7 @@ func (sp *SplitProxy) handleLoopbackSplitTLSConnect(w http.ResponseWriter, r *ht
 				ALPN:       hello.SupportedProtos,
 			})
 			if err != nil {
+				sp.recordProxyError(target.policy.TunnelID, target.host, target.port, err)
 				return nil, err
 			}
 			if !ack.TLS {
@@ -473,6 +599,7 @@ func (sp *SplitProxy) handleLoopbackSplitTLSConnect(w http.ResponseWriter, r *ht
 func (sp *SplitProxy) handleHTTP(w http.ResponseWriter, r *http.Request, target proxyTarget) {
 	upstream, err := sp.dialTarget(r.Context(), target)
 	if err != nil {
+		sp.recordProxyError(target.policy.TunnelID, target.host, target.port, err)
 		writeProxyDialError(w, err)
 		return
 	}
@@ -584,6 +711,23 @@ func (sp *SplitProxy) dialTarget(ctx context.Context, target proxyTarget) (net.C
 	return conn, nil
 }
 
+func isPolicyProxyError(err error) bool {
+	var se *protocol.StructuredError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Code {
+	case protocol.CodeSSRFIPBlocked,
+		protocol.CodeDirectPortDenied,
+		protocol.CodeVPNNotAllowlisted,
+		protocol.CodeVPNPortDenied,
+		protocol.CodeVPNDomainInLocalSubnet:
+		return true
+	default:
+		return false
+	}
+}
+
 func (sp *SplitProxy) dialModeB(ctx context.Context, target proxyTarget, opts modeBDialOptions) (net.Conn, protocol.ModeBDialAck, error) {
 	if target.policy.Opener == nil {
 		return nil, protocol.ModeBDialAck{}, protocol.NewError(protocol.ErrorParams{
@@ -593,6 +737,32 @@ func (sp *SplitProxy) dialModeB(ctx context.Context, target proxyTarget, opts mo
 			Remediation: "Connect via `npx @agbr-kit/mcp` or `agbr mcp` over yamux to use Mode B or localPorts",
 		})
 	}
+	conn, ack, err := sp.dialModeBOnce(ctx, target, opts)
+	if err == nil || isPolicyProxyError(err) || ctx.Err() != nil {
+		return conn, ack, err
+	}
+	// One short bounded retry smooths over momentary post-reconnect VPN/stream warmup hiccups
+	// without delaying policy blocks or hanging past the caller deadline.
+	timer := time.NewTimer(sp.modeBRetryDelay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return nil, protocol.ModeBDialAck{}, err
+	case <-timer.C:
+	}
+	// Re-read the active tunnel policy in case Tunnel Resume rebound the StreamOpener during backoff;
+	// abort immediately if the tunnel was unregistered while waiting.
+	sp.mu.RLock()
+	latest := sp.tunnels[target.policy.TunnelID]
+	sp.mu.RUnlock()
+	if latest == nil || latest.Opener == nil {
+		return nil, protocol.ModeBDialAck{}, err
+	}
+	target.policy = latest
+	return sp.dialModeBOnce(ctx, target, opts)
+}
+
+func (sp *SplitProxy) dialModeBOnce(ctx context.Context, target proxyTarget, opts modeBDialOptions) (net.Conn, protocol.ModeBDialAck, error) {
 	stream, err := target.policy.Opener.Open()
 	if err != nil {
 		return nil, protocol.ModeBDialAck{}, protocol.NewError(protocol.ErrorParams{

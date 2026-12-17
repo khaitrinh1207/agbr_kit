@@ -1289,6 +1289,32 @@ test("CodeModeSession parseTabIndex rejects non-numeric/empty/bool values and re
     const dlRes = await callHandler({ method: "tools/call", params: { name: "browser_execute", arguments: { code: `await browser.waitForDownload({ timeoutMs: 500 });` } } });
     const dlErr = JSON.parse(dlRes.content[0].text);
     assert.match(dlErr.remediation, /saveResponseBody/);
+
+    // Network/proxy error remediations must never be empty.
+    for (const [errText, expectedRe] of [
+      ["page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://internal.example.test/app", /VPN|AGBR_VPN_DOMAINS|AGBR_LOCAL_PORTS/i],
+      ["page.goto: net::ERR_PROXY_CONNECTION_FAILED at https://internal.example.test/app", /VPN|proxy/i],
+      ["page.goto: net::ERR_NAME_NOT_RESOLVED at https://missing.example.test/", /DNS|agbr vpn add/i],
+      ["page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5173/", /listening|AGBR_LOCAL_PORTS/i],
+      ["page.goto: net::ERR_CONNECTION_TIMED_OUT at https://slow.example.test/", /timed out|reachability/i],
+    ]) {
+      throwingContext.pages = () => [
+        {
+          isClosed: () => false,
+          url: () => "about:blank",
+          title: async () => "",
+          goto: async () => {
+            throw new Error(errText);
+          },
+          on: () => {},
+          off: () => {},
+        },
+      ];
+      const netRes = await callHandler({ method: "tools/call", params: { name: "browser_execute", arguments: { code: `await browser.goto("https://example.test/");` } } });
+      const netErr = JSON.parse(netRes.content[0].text);
+      assert.ok(netErr.remediation && netErr.remediation.length > 0, `expected non-empty remediation for ${errText}`);
+      assert.match(netErr.remediation, expectedRe, `unexpected remediation for ${errText}: ${netErr.remediation}`);
+    }
   } finally {
     await executor.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

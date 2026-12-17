@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -976,4 +977,168 @@ func handleTestSOCKS5(c net.Conn) {
 		_ = up.Close()
 	}()
 	_, _ = io.Copy(c, up)
+}
+
+type funcStreamOpener struct {
+	fn func() (net.Conn, error)
+}
+
+func (f funcStreamOpener) Open() (net.Conn, error) {
+	return f.fn()
+}
+
+func TestSplitProxyModeBTransientRetryAndPerTunnelErrorRecording(t *testing.T) {
+	// 1. Transient Mode B failure on attempt 1 succeeds on automatic retry (attempt 2).
+	var attempts atomic.Int32
+	sp := proxy.NewSplitProxy(proxy.SplitProxyConfig{
+		ModeBRetryDelay: 10 * time.Millisecond,
+	})
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	go func() {
+		for {
+			c, accErr := backendLn.Accept()
+			if accErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+			}(c)
+		}
+	}()
+
+	if err := sp.RegisterTunnel(proxy.TunnelPolicy{
+		TunnelID:     "tun-retry",
+		TunnelSecret: "sec-retry",
+		VPNDomains:   []string{"app.internal.test"},
+		Opener: funcStreamOpener{fn: func() (net.Conn, error) {
+			n := attempts.Add(1)
+			c1, c2 := net.Pipe()
+			go func() {
+				req, reqErr := protocol.ReadModeBDialRequest(c2)
+				if reqErr != nil {
+					_ = c2.Close()
+					return
+				}
+				if n == 1 {
+					_ = protocol.WriteModeBDialAck(c2, protocol.ModeBDialAck{
+						OK: false,
+						Error: protocol.NewError(protocol.ErrorParams{
+							Layer:       protocol.LayerRouting,
+							Code:        protocol.CodeModeBDialFailed,
+							Message:     "transient VPN warmup failure for " + req.Host,
+							Remediation: "Verify client VPN",
+						}),
+					})
+					_ = c2.Close()
+					return
+				}
+				up, dialErr := net.Dial("tcp", backendLn.Addr().String())
+				if dialErr != nil {
+					_ = c2.Close()
+					return
+				}
+				_ = protocol.WriteModeBDialAck(c2, protocol.ModeBDialAck{OK: true})
+				go func() {
+					_, _ = io.Copy(up, c2)
+					_ = up.Close()
+				}()
+				_, _ = io.Copy(c2, up)
+				_ = c2.Close()
+			}()
+			return c1, nil
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxySrv := httptest.NewServer(sp)
+	defer proxySrv.Close()
+
+	// Send CONNECT through SplitProxy -> attempt 1 fails transiently, attempt 2 succeeds.
+	rawConn, err := net.Dial("tcp", proxySrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	auth := base64.StdEncoding.EncodeToString([]byte("tun-retry:sec-retry"))
+	_, _ = fmt.Fprintf(rawConn, "CONNECT app.internal.test:443 HTTP/1.1\r\nHost: app.internal.test:443\r\nProxy-Authorization: Basic %s\r\n\r\n", auth)
+	br := bufio.NewReader(rawConn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("CONNECT ReadResponse: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after transient retry, got %d", resp.StatusCode)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected exactly 2 Mode B attempts (1 transient failure + 1 retry), got %d", attempts.Load())
+	}
+
+	// 2. Policy denial (vpn_not_allowlisted) MUST NOT retry, and MUST record the error scoped strictly to its tunnelID.
+	var policyAttempts atomic.Int32
+	if err := sp.RegisterTunnel(proxy.TunnelPolicy{
+		TunnelID:     "tun-deny",
+		TunnelSecret: "sec-deny",
+		VPNDomains:   []string{"blocked.internal.test"},
+		Opener: funcStreamOpener{fn: func() (net.Conn, error) {
+			policyAttempts.Add(1)
+			c1, c2 := net.Pipe()
+			go func() {
+				_, _ = protocol.ReadModeBDialRequest(c2)
+				_ = protocol.WriteModeBDialAck(c2, protocol.ModeBDialAck{
+					OK: false,
+					Error: protocol.NewError(protocol.ErrorParams{
+						Layer:       protocol.LayerRouting,
+						Code:        protocol.CodeVPNNotAllowlisted,
+						Message:     "Target host blocked.internal.test is not in vpnDomains",
+						Remediation: "Run: agbr vpn add blocked.internal.test",
+					}),
+				})
+				_ = c2.Close()
+			}()
+			return c1, nil
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	denyConn, err := net.Dial("tcp", proxySrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer denyConn.Close()
+	denyAuth := base64.StdEncoding.EncodeToString([]byte("tun-deny:sec-deny"))
+	_, _ = fmt.Fprintf(denyConn, "CONNECT blocked.internal.test:443 HTTP/1.1\r\nHost: blocked.internal.test:443\r\nProxy-Authorization: Basic %s\r\n\r\n", denyAuth)
+	denyResp, err := http.ReadResponse(bufio.NewReader(denyConn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("deny CONNECT ReadResponse: %v", err)
+	}
+	_ = denyResp.Body.Close()
+	if denyResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for policy denial, got %d", denyResp.StatusCode)
+	}
+	if policyAttempts.Load() != 1 {
+		t.Fatalf("policy denial must not retry; got %d attempts", policyAttempts.Load())
+	}
+
+	if !sp.HasRecentError("tun-deny", 30*time.Second) {
+		t.Fatal("expected SplitProxy to record recent error for tun-deny")
+	}
+	gotErr := sp.RecentErrorForTarget("tun-deny", "blocked.internal.test", 30*time.Second)
+	if gotErr == nil || gotErr.Code != protocol.CodeVPNNotAllowlisted || !strings.Contains(gotErr.Remediation, "agbr vpn add") {
+		t.Fatalf("unexpected recorded error: %+v", gotErr)
+	}
+	if other := sp.RecentErrorForTarget("tun-retry", "blocked.internal.test", 30*time.Second); other != nil {
+		t.Fatalf("proxy error must not bleed across tunnels, got %+v", other)
+	}
+	sp.UnregisterTunnel("tun-deny")
+	if sp.HasRecentError("tun-deny", 30*time.Second) {
+		t.Fatal("UnregisterTunnel must clear recorded proxy errors")
+	}
 }

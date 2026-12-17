@@ -316,10 +316,10 @@ func (s *Server) handleDirectMCPPost(w http.ResponseWriter, r *http.Request, key
 		onResponse: func(resp *http.Response) error {
 			if resp.StatusCode == http.StatusNotFound {
 				s.dropDirectSession(sid, entry.tunnelID)
-			} else {
-				s.touchDirectSession(sid)
+				return nil
 			}
-			return nil
+			s.touchDirectSession(sid)
+			return s.enrichProxyErrorResponse(resp, entry.tunnelID)
 		},
 	})
 	revProxy.ServeHTTP(w, r)

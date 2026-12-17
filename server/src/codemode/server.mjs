@@ -312,6 +312,18 @@ function remediationForToolError(message) {
   if (/Target page, context or browser has been closed/i.test(msg)) {
     return "Active tab or context closed. Call browser.tabs() to switch tabs or browser.newTab() to open a new page.";
   }
+  if (/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED/i.test(msg)) {
+    return "Proxy tunnel to the target failed. For internal/VPN hosts, verify your workstation VPN is connected and the domain is allowlisted (AGBR_VPN_DOMAINS / agbr vpn add <host>); for localhost, verify AGBR_LOCAL_PORTS and that your local server is running; if this happened right after a tunnel reconnect, retry once or run `agbr doctor`.";
+  }
+  if (/ERR_NAME_NOT_RESOLVED/i.test(msg)) {
+    return "DNS lookup failed for the target host. Check the hostname spelling, or if it is a private/corporate domain, connect your workstation VPN and allowlist it via `agbr vpn add <host>`.";
+  }
+  if (/ERR_CONNECTION_REFUSED/i.test(msg)) {
+    return "Target refused the TCP connection. Verify the target service is listening on the requested port (for local dev servers, also confirm AGBR_LOCAL_PORTS).";
+  }
+  if (/ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT/i.test(msg)) {
+    return "TCP connection to the target timed out. Check target reachability, firewall/VPN status, or retry.";
+  }
   return "";
 }
 
