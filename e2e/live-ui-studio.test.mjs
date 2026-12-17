@@ -2795,3 +2795,44 @@ test("Live View auto layout follows the number of live browsers like a video cal
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("Live View auto-reattaches to replacement session by sessionName across tunnel reconnect and dead hash", async () => {
+  const sOther = makeAutoLayoutSession("sess-other", "other-agent");
+  sOther.sessionName = "other-agent";
+  const sWatched = makeAutoLayoutSession("sess-old-1", "antigravity");
+  sWatched.sessionName = "milestone-qa";
+  const sessions = [sOther, sWatched];
+
+  const browser = await chromium.launch();
+  const jpeg = await makeRealTestImageBytes(browser, 960, 540, "#059669", "jpeg");
+  const { server, port } = await startAutoLayoutServer(sessions, jpeg);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    // 1. Open with #session=sess-old-1&name=milestone-qa and switch to Focus mode on milestone-qa.
+    await page.goto(`http://127.0.0.1:${port}/#session=sess-old-1&name=milestone-qa`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('.session-row[data-session-id="sess-old-1"].focused', { timeout: 6000 });
+    await page.locator("#mode-list-btn").click();
+    await page.waitForSelector('.session-row[data-session-id="sess-old-1"].focused', { timeout: 3000 });
+
+    // 2. Simulate tunnel_closed: sess-old-1 vanishes while other-agent stays live.
+    sessions.splice(1, 1);
+    await page.waitForFunction(() => !document.querySelector('.session-row[data-session-id="sess-old-1"]'), { timeout: 6000 });
+
+    // 3. Reconnect spawns replacement UUID sess-new-2 with the SAME sessionName ("milestone-qa").
+    const sReplacement = makeAutoLayoutSession("sess-new-2", "antigravity");
+    sReplacement.sessionName = "milestone-qa";
+    sessions.push(sReplacement);
+
+    // Live View MUST automatically re-attach focus to sess-new-2 and update location.hash!
+    await page.waitForSelector('.session-row[data-session-id="sess-new-2"].focused', { timeout: 7000 });
+    const updatedHash = await page.evaluate(() => location.hash);
+    assert.match(updatedHash, /session=sess-new-2/, `expected hash updated to replacement session, got ${updatedHash}`);
+
+    // 4. Opening a stale link (#session=dead-uuid&name=milestone-qa) directly must fall back to matching sessionName.
+    await page.goto(`http://127.0.0.1:${port}/#session=dead-uuid&name=milestone-qa`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('.session-row[data-session-id="sess-new-2"].focused', { timeout: 6000 });
+  } finally {
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/khaitrinh1207/agbr_kit/internal/fileutil"
 	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
@@ -18,11 +19,16 @@ import (
 
 // FileSandbox enforces Go 1.24 os.OpenRoot upload jailing and 0600 download staging.
 type FileSandbox struct {
-	uploadDir      string
-	downloadDir    string
-	root           *os.Root
-	uploadDisabled bool
-	disableMessage string
+	mu                  sync.Mutex
+	configuredUploadDir string
+	uploadDir           string
+	downloadDir         string
+	root                *os.Root
+	rootInfo            os.FileInfo
+	unsafeRoot          bool
+	uploadDisabled      bool
+	disableMessage      string
+	closed              bool
 }
 
 // NewFileSandbox creates a FileSandbox rooted at uploadDir (defaulting to cwd) and downloadDir
@@ -41,9 +47,10 @@ func NewFileSandbox(uploadDir, downloadDir string) (*FileSandbox, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve upload dir: %w", err)
 	}
-	absUpload = filepath.Clean(absUpload)
-	if realUpload, evalErr := filepath.EvalSymlinks(absUpload); evalErr == nil {
-		absUpload = filepath.Clean(realUpload)
+	configuredUpload := filepath.Clean(absUpload)
+	resolvedUpload := configuredUpload
+	if realUpload, evalErr := filepath.EvalSymlinks(configuredUpload); evalErr == nil {
+		resolvedUpload = filepath.Clean(realUpload)
 	}
 
 	downloadDir = fileutil.ExpandHomePath(downloadDir)
@@ -60,41 +67,162 @@ func NewFileSandbox(uploadDir, downloadDir string) (*FileSandbox, error) {
 	}
 
 	sb := &FileSandbox{
-		uploadDir:   absUpload,
-		downloadDir: filepath.Clean(absDownload),
+		configuredUploadDir: configuredUpload,
+		uploadDir:           resolvedUpload,
+		downloadDir:         filepath.Clean(absDownload),
 	}
 
-	if unsafe, reason := IsUnsafeUploadRoot(absUpload); unsafe {
+	if unsafe, reason := isUnsafeUploadDirPair(configuredUpload, resolvedUpload); unsafe {
+		sb.unsafeRoot = true
 		sb.uploadDisabled = true
 		sb.disableMessage = reason
 		return sb, nil
 	}
 
-	root, err := os.OpenRoot(absUpload)
-	if err != nil {
+	if err := sb.openFreshRootLocked(resolvedUpload); err != nil {
 		sb.uploadDisabled = true
-		sb.disableMessage = fmt.Sprintf("unable to open upload root %s: %v", absUpload, err)
+		sb.disableMessage = fmt.Sprintf("unable to open upload root %s: %v", resolvedUpload, err)
 		return sb, nil
 	}
-	sb.root = root
 	return sb, nil
+}
+
+func isUnsafeUploadDirPair(configuredDir, resolvedDir string) (bool, string) {
+	if unsafe, reason := IsUnsafeUploadRoot(configuredDir); unsafe {
+		return true, reason
+	}
+	if resolvedDir != "" && resolvedDir != configuredDir {
+		if unsafe, reason := IsUnsafeUploadRoot(resolvedDir); unsafe {
+			return true, reason
+		}
+	}
+	return false, ""
+}
+
+func (s *FileSandbox) openFreshRootLocked(targetDir string) error {
+	nextRoot, err := os.OpenRoot(targetDir)
+	if err != nil {
+		return err
+	}
+	nextInfo, statErr := nextRoot.Stat(".")
+	if statErr != nil {
+		_ = nextRoot.Close()
+		return statErr
+	}
+	if s.root != nil {
+		_ = s.root.Close()
+	}
+	s.root = nextRoot
+	s.rootInfo = nextInfo
+	s.uploadDir = targetDir
+	s.uploadDisabled = false
+	s.disableMessage = ""
+	return nil
+}
+
+// ensureFreshRootLocked verifies the opened os.Root still refers to the live inode at configuredUploadDir,
+// transparently reopening it when the directory is recreated or created after startup while re-enforcing unsafe-root guards.
+func (s *FileSandbox) ensureFreshRootLocked() error {
+	if s.unsafeRoot {
+		return protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerSandbox,
+			Code:        protocol.CodeUploadDisabledUnsafeRoot,
+			Message:     fmt.Sprintf("Uploads are disabled: %s", s.disableMessage),
+			Remediation: "Launch agbr mcp inside a project directory or pass --upload-dir <project-dir>",
+		})
+	}
+	if s.closed {
+		return protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerSandbox,
+			Code:        protocol.CodeUploadDisabledUnsafeRoot,
+			Message:     "Uploads are disabled: file sandbox is closed",
+			Remediation: "Restart agbr mcp to reopen the upload sandbox",
+		})
+	}
+
+	targetDir := s.configuredUploadDir
+	if realDir, err := filepath.EvalSymlinks(s.configuredUploadDir); err == nil {
+		targetDir = filepath.Clean(realDir)
+	}
+	if unsafe, reason := isUnsafeUploadDirPair(s.configuredUploadDir, targetDir); unsafe {
+		if s.root != nil {
+			_ = s.root.Close()
+			s.root = nil
+			s.rootInfo = nil
+		}
+		s.uploadDisabled = true
+		s.disableMessage = reason
+		return protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerSandbox,
+			Code:        protocol.CodeUploadDisabledUnsafeRoot,
+			Message:     fmt.Sprintf("Uploads are disabled: %s", reason),
+			Remediation: "Launch agbr mcp inside a project directory or pass --upload-dir <project-dir>",
+		})
+	}
+
+	curInfo, statErr := os.Stat(targetDir)
+	if statErr != nil {
+		if s.root != nil {
+			_ = s.root.Close()
+			s.root = nil
+			s.rootInfo = nil
+		}
+		s.uploadDisabled = true
+		s.disableMessage = fmt.Sprintf("unable to open upload root %s: %v", targetDir, statErr)
+		return protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerSandbox,
+			Code:        protocol.CodeUploadDisabledUnsafeRoot,
+			Message:     fmt.Sprintf("Uploads are disabled: %s", s.disableMessage),
+			Remediation: "Launch agbr mcp inside a project directory or pass --upload-dir <project-dir>",
+		})
+	}
+
+	if s.root != nil && s.rootInfo != nil && s.uploadDir == targetDir && os.SameFile(s.rootInfo, curInfo) {
+		return nil
+	}
+	if err := s.openFreshRootLocked(targetDir); err != nil {
+		if s.root != nil {
+			_ = s.root.Close()
+			s.root = nil
+			s.rootInfo = nil
+		}
+		s.uploadDisabled = true
+		s.disableMessage = fmt.Sprintf("unable to open upload root %s: %v", targetDir, err)
+		return protocol.NewError(protocol.ErrorParams{
+			Layer:       protocol.LayerSandbox,
+			Code:        protocol.CodeUploadDisabledUnsafeRoot,
+			Message:     fmt.Sprintf("Uploads are disabled: %s", s.disableMessage),
+			Remediation: "Launch agbr mcp inside a project directory or pass --upload-dir <project-dir>",
+		})
+	}
+	return nil
 }
 
 // Close releases the underlying os.Root directory descriptor.
 func (s *FileSandbox) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
 	if s.root != nil {
-		return s.root.Close()
+		err := s.root.Close()
+		s.root = nil
+		s.rootInfo = nil
+		return err
 	}
 	return nil
 }
 
 // UploadDisabled reports whether uploads were disabled due to an unsafe root directory.
 func (s *FileSandbox) UploadDisabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.uploadDisabled
 }
 
 // UploadDir returns the resolved upload jail root directory.
 func (s *FileSandbox) UploadDir() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.uploadDir
 }
 
@@ -128,13 +256,11 @@ func IsUnsafeUploadRoot(dir string) (bool, string) {
 // OpenUploadFile validates path containment, secret denylist, symlink prohibition via os.Root,
 // regular-file type, and 50 MiB ceiling, returning the opened descriptor, basename, and size.
 func (s *FileSandbox) OpenUploadFile(rawPath string) (*os.File, string, int64, error) {
-	if s.uploadDisabled || s.root == nil {
-		return nil, "", 0, protocol.NewError(protocol.ErrorParams{
-			Layer:       protocol.LayerSandbox,
-			Code:        protocol.CodeUploadDisabledUnsafeRoot,
-			Message:     fmt.Sprintf("Uploads are disabled: %s", s.disableMessage),
-			Remediation: "Launch agbr mcp inside a project directory or pass --upload-dir <project-dir>",
-		})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.ensureFreshRootLocked(); err != nil {
+		return nil, "", 0, err
 	}
 
 	relPath, err := resolveRelativeWithinRoot(s.uploadDir, rawPath)

@@ -2066,12 +2066,15 @@
   }
 
   // --- State ---
-  const initialHashSession = (() => {
+  const initialHashParams = (() => {
     try {
       const hp = new URLSearchParams(location.hash.replace(/^#/, ""));
-      return hp.get("session") || "";
+      return {
+        session: hp.get("session") || "",
+        name: (hp.get("name") || "").trim(),
+      };
     } catch {
-      return "";
+      return { session: "", name: "" };
     }
   })();
 
@@ -2085,8 +2088,11 @@
     // every visible session) until the user picks a layout by hand; picking Auto turns it back on.
     autoLayout: true,
     scaleMode: "fit",
-    focusId: initialHashSession || null,
-    preferredHashId: initialHashSession || null,
+    focusId: initialHashParams.session || null,
+    preferredHashId: initialHashParams.session || null,
+    preferredHashName: initialHashParams.name || null,
+    watchedSessionName: initialHashParams.name || null,
+    awaitingReattachName: null,
     pinnedOrder: [],
     hiddenIds: new Set(),
     hdIds: [], // Ordered oldest -> newest for max-2 auto-demotion
@@ -3913,6 +3919,28 @@
       }, { root: gridStageEl, threshold: 0.05 })
     : null;
 
+  function syncSessionHash(session) {
+    if (!session || !session.id) return;
+    if (!location.hash || !/(^#|&)session=/.test(location.hash)) return;
+    try {
+      const nextParams = new URLSearchParams();
+      nextParams.set("session", session.id);
+      const name = String(session.sessionName || "").trim();
+      if (name) nextParams.set("name", name);
+      const nextHash = "#" + nextParams.toString();
+      if (location.hash !== nextHash) {
+        history.replaceState(null, "", location.pathname + location.search + nextHash);
+      }
+    } catch { /* ignore */ }
+  }
+
+  function rememberUserFocusedSession(id) {
+    const s = byId(id);
+    state.watchedSessionName = s ? (String(s.sessionName || "").trim() || null) : null;
+    state.awaitingReattachName = null;
+    if (s) syncSessionHash(s);
+  }
+
   // --- Hide / Show / HD / Focus Actions ---
   function hideSession(id) {
     const s = byId(id);
@@ -3927,6 +3955,7 @@
     if (state.focusId === id) {
       const next = state.pinnedOrder[0] || state.sessions.find((x) => !state.hiddenIds.has(x.id))?.id || null;
       state.focusId = next;
+      rememberUserFocusedSession(next);
     }
     showToast(`Hidden "${displayNameOf(s)}" (0% CPU · stays in sidebar as Hidden)`);
     renderAll();
@@ -3939,7 +3968,10 @@
     if (state.mode === "grid" && !state.pinnedOrder.includes(id)) {
       state.pinnedOrder.push(id);
     }
-    if (!state.focusId) state.focusId = id;
+    if (!state.focusId) {
+      state.focusId = id;
+      rememberUserFocusedSession(id);
+    }
     showToast(`Restored "${displayNameOf(s)}" to live workspace`);
     renderAll();
   }
@@ -3949,6 +3981,7 @@
     state.hiddenIds.delete(id);
     const prevFocus = state.focusId;
     state.focusId = id;
+    rememberUserFocusedSession(id);
     if (promotePinned && state.mode === "grid") {
       state.pinnedOrder = [id, ...state.pinnedOrder.filter((x) => x !== id)];
     }
@@ -5531,6 +5564,7 @@
       state.hiddenIds.delete(sessionId);
       if (state.focusId === sessionId) {
         state.focusId = state.sessions.find((item) => !state.hiddenIds.has(item.id))?.id || null;
+        rememberUserFocusedSession(state.focusId);
       }
       showToast(`Terminated session "${label}"`);
       renderAll();
@@ -6525,6 +6559,11 @@
       if (authBannerDotEl) authBannerDotEl.className = "dot dot-rose";
       retryPollBtn.classList.remove("hidden");
 
+      const prevFocusId = state.focusId;
+      const prevFocusSess = byId(prevFocusId);
+      const prevFocusName = String(prevFocusSess?.sessionName || state.watchedSessionName || "").trim() || null;
+      const prevFocusPinnedIdx = prevFocusId ? state.pinnedOrder.indexOf(prevFocusId) : -1;
+
       const rawSessions = Array.isArray(data.sessions) ? data.sessions : [];
       const nextSessions = rawSessions.filter(isSessionUsingBrowser);
       for (const s of nextSessions) {
@@ -6571,10 +6610,46 @@
       if (state.focusId && !liveIds.has(state.focusId)) {
         closeStream(state.focusId);
         state.focusId = null;
+        if (!state.awaitingReattachName && prevFocusName) {
+          state.awaitingReattachName = prevFocusName;
+        }
       }
       if (state.preferredHashId && liveIds.has(state.preferredHashId)) {
         state.focusId = state.preferredHashId;
         state.preferredHashId = null;
+        state.preferredHashName = null;
+        state.awaitingReattachName = null;
+        syncSessionHash(byId(state.focusId));
+      } else if (state.preferredHashName) {
+        const hashNameMatch = state.sessions.find(
+          (s) => !state.hiddenIds.has(s.id) && String(s.sessionName || "").trim() === state.preferredHashName
+        );
+        if (hashNameMatch) {
+          state.focusId = hashNameMatch.id;
+          state.preferredHashId = null;
+          state.preferredHashName = null;
+          state.awaitingReattachName = null;
+          syncSessionHash(hashNameMatch);
+        }
+      }
+      if (state.awaitingReattachName) {
+        const reattachMatch = state.sessions.find(
+          (s) => !state.hiddenIds.has(s.id) && String(s.sessionName || "").trim() === state.awaitingReattachName
+        );
+        if (reattachMatch) {
+          state.focusId = reattachMatch.id;
+          state.awaitingReattachName = null;
+          state.preferredHashId = null;
+          state.preferredHashName = null;
+          if (state.mode === "grid" && !state.pinnedOrder.includes(reattachMatch.id)) {
+            const idx = prevFocusPinnedIdx >= 0 ? Math.min(prevFocusPinnedIdx, state.pinnedOrder.length) : 0;
+            state.pinnedOrder.splice(idx, 0, reattachMatch.id);
+          }
+          syncSessionHash(reattachMatch);
+          if (prevFocusId && prevFocusId !== reattachMatch.id) {
+            showToast(`Reconnected to "${displayNameOf(reattachMatch)}"`);
+          }
+        }
       }
       if (!state.focusId && state.sessions.length > 0) {
         const firstActive = state.sessions.find((s) => !state.hiddenIds.has(s.id) && (s.hasContext || (s.pages && s.pages.length > 0)));
@@ -6582,6 +6657,13 @@
         const chosen = firstActive || fallback;
         if (chosen) {
           state.focusId = chosen.id;
+        }
+      }
+      if (!state.awaitingReattachName && state.focusId) {
+        const curFocused = byId(state.focusId);
+        if (curFocused) {
+          const curName = String(curFocused.sessionName || "").trim();
+          if (curName) state.watchedSessionName = curName;
         }
       }
       if (state.pinnedOrder.length === 0 && state.sessions.length > 0) {
@@ -7356,6 +7438,27 @@
     applyTheme(state.theme === "dark" ? "light" : "dark");
   });
 
+  let idleRecoveryInFlight = false;
+  async function tryRecoverFromIdleClosed() {
+    if (state.authStatus !== "idle_closed" || document.hidden || idleRecoveryInFlight) return;
+    idleRecoveryInFlight = true;
+    try {
+      const resp = await fetch("/api/live/sessions", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data && data.idleClosed) return;
+      consecutiveFetchErrors = 0;
+      state.authStatus = "ok";
+      authBannerEl.classList.remove("visible", "is-idle");
+      startBackgroundTimers();
+      void pollSessions();
+    } catch {
+      /* server still closed; remain quietly idle_closed without background polling */
+    } finally {
+      idleRecoveryInFlight = false;
+    }
+  }
+
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       for (const st of streams.values()) {
@@ -7367,7 +7470,10 @@
       }
       return;
     }
-    if (state.authStatus === "idle_closed") return;
+    if (state.authStatus === "idle_closed") {
+      void tryRecoverFromIdleClosed();
+      return;
+    }
     for (const st of streams.values()) {
       if (!st.ws && !st.reconnectTimer && byId(st.id)?.hasContext && !state.hiddenIds.has(st.id)) {
         connectStreamWs(st, false);
@@ -7378,6 +7484,12 @@
     }
     void pollSessions();
     void sendHeartbeat();
+  });
+
+  window.addEventListener("focus", () => {
+    if (state.authStatus === "idle_closed" && !document.hidden) {
+      void tryRecoverFromIdleClosed();
+    }
   });
 
   window.addEventListener("online", () => {
@@ -7399,33 +7511,43 @@
     }
   } catch { /* ignore */ }
 
+  function startBackgroundTimers() {
+    if (!pollTimer) {
+      pollTimer = setInterval(() => {
+        if (!document.hidden && state.authStatus !== "idle_closed") void pollSessions();
+      }, POLL_INTERVAL_MS);
+    }
+    if (!hbTimer) {
+      hbTimer = setInterval(() => {
+        if (!document.hidden && state.authStatus !== "idle_closed") void sendHeartbeat();
+      }, HEARTBEAT_INTERVAL_MS);
+    }
+    if (!livenessTimer) {
+      livenessTimer = setInterval(() => {
+        if (document.hidden || state.authStatus === "idle_closed") return;
+        const now = Date.now();
+        for (const st of streams.values()) {
+          if (!st.ready || !st.supportsPing || st.paused || !st.ws || st.ws.readyState !== WebSocket.OPEN) continue;
+          if (st.awaitingPongSince > 0) {
+            if (now - st.awaitingPongSince > WS_PONG_TIMEOUT_MS) {
+              abortStreamSocket(st, 4000, "pong-timeout");
+            }
+          } else if (now - st.lastMsgAt > WS_PING_IDLE_MS) {
+            st.awaitingPongSince = now;
+            try {
+              st.ws.send(JSON.stringify({ type: "ping", ts: now }));
+            } catch {
+              abortStreamSocket(st, 4002, "ping-send-error");
+            }
+          }
+        }
+      }, WS_LIVENESS_INTERVAL_MS);
+    }
+  }
+
   // Kick off polling, visibility-backed batched heartbeat, and WS ping/pong liveness watchdog
   void pollSessions();
-  pollTimer = setInterval(() => {
-    if (!document.hidden && state.authStatus !== "idle_closed") void pollSessions();
-  }, POLL_INTERVAL_MS);
-  hbTimer = setInterval(() => {
-    if (!document.hidden && state.authStatus !== "idle_closed") void sendHeartbeat();
-  }, HEARTBEAT_INTERVAL_MS);
-  livenessTimer = setInterval(() => {
-    if (document.hidden || state.authStatus === "idle_closed") return;
-    const now = Date.now();
-    for (const st of streams.values()) {
-      if (!st.ready || !st.supportsPing || st.paused || !st.ws || st.ws.readyState !== WebSocket.OPEN) continue;
-      if (st.awaitingPongSince > 0) {
-        if (now - st.awaitingPongSince > WS_PONG_TIMEOUT_MS) {
-          abortStreamSocket(st, 4000, "pong-timeout");
-        }
-      } else if (now - st.lastMsgAt > WS_PING_IDLE_MS) {
-        st.awaitingPongSince = now;
-        try {
-          st.ws.send(JSON.stringify({ type: "ping", ts: now }));
-        } catch {
-          abortStreamSocket(st, 4002, "ping-send-error");
-        }
-      }
-    }
-  }, WS_LIVENESS_INTERVAL_MS);
+  startBackgroundTimers();
 })();
 </script>
 </body>

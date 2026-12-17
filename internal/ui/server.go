@@ -39,8 +39,9 @@ var logoMarkPNG []byte
 const (
 	SessionCookieName       = "agbr_ui"
 	DefaultPort             = 9333
-	DefaultNonceTTL         = 5 * time.Minute
+	DefaultNonceTTL         = 30 * time.Minute
 	DefaultIdleTimeout      = 5 * time.Minute
+	cookieMaxAgeSec         = 30 * 24 * 60 * 60
 	EnvPort                 = "AGBR_UI_PORT"
 	EnvNonceTTLSec          = "AGBR_UI_NONCE_TTL_SEC"
 	EnvIdleTimeout          = "AGBR_UI_IDLE_TIMEOUT"
@@ -49,6 +50,7 @@ const (
 	minIdleTimeoutEnv       = 10 * time.Second
 	maxIdleTimeoutEnv       = 24 * time.Hour
 	defaultIdleGracePeriod  = 4 * time.Second
+	idleProbeTimeout        = 2 * time.Second
 	recentViewerPollWindow  = 10 * time.Second
 	maxSessionsInspectBytes = 2 * 1024 * 1024
 )
@@ -67,6 +69,7 @@ type ServerOptions struct {
 	OnIdleStarting    func()
 	OnIdle            func()
 	ControlToken      string
+	SessionCookie     string
 	HealthCheck       func() error
 }
 
@@ -89,6 +92,8 @@ type Server struct {
 	onIdle            func()
 	controlToken      string
 	healthCheck       func() error
+	transport         http.RoundTripper
+	upstreamHost      string
 
 	mu               sync.Mutex
 	pendingWS        int
@@ -190,9 +195,12 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate ui nonce: %w", err)
 	}
-	cookieVal, err := randomToken(32)
-	if err != nil {
-		return nil, fmt.Errorf("generate ui session cookie: %w", err)
+	cookieVal := strings.TrimSpace(opts.SessionCookie)
+	if cookieVal == "" {
+		cookieVal, err = randomToken(32)
+		if err != nil {
+			return nil, fmt.Errorf("generate ui session cookie: %w", err)
+		}
 	}
 	ctrlToken := strings.TrimSpace(opts.ControlToken)
 	if ctrlToken == "" {
@@ -219,6 +227,8 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		onIdle:            opts.OnIdle,
 		controlToken:      ctrlToken,
 		healthCheck:       opts.HealthCheck,
+		transport:         opts.Transport,
+		upstreamHost:      upstream,
 		latestNonce:       nonce,
 		nonces:            map[string]time.Time{nonce: now.Add(nonceTTL)},
 		sessionCookie:     cookieVal,
@@ -320,6 +330,11 @@ func (s *Server) ControlToken() string {
 // agbr_ui cookies or still-unexpired pending nonces issued for concurrent agent sessions.
 // When sessionID is non-empty, appends #session=<id> so live.html auto-selects the calling session.
 func (s *Server) RefreshNonce(sessionID string) (string, error) {
+	return s.RefreshNonceForSession(sessionID, "")
+}
+
+// RefreshNonceForSession mints a single-use ?nonce= URL with optional #session=<id>&name=<name> fragment.
+func (s *Server) RefreshNonceForSession(sessionID, sessionName string) (string, error) {
 	nonce, err := randomToken(32)
 	if err != nil {
 		return "", fmt.Errorf("refresh ui nonce: %w", err)
@@ -342,6 +357,9 @@ func (s *Server) RefreshNonce(sessionID string) (string, error) {
 	target := fmt.Sprintf("http://127.0.0.1:%d/?nonce=%s", s.actualPort, url.QueryEscape(nonce))
 	if trimmed := strings.TrimSpace(sessionID); trimmed != "" {
 		target += "#session=" + url.QueryEscape(trimmed)
+		if trimmedName := strings.TrimSpace(sessionName); trimmedName != "" {
+			target += "&name=" + url.QueryEscape(trimmedName)
+		}
 	}
 	return target, nil
 }
@@ -526,6 +544,25 @@ func (s *Server) runIdleWatcher() {
 				s.mu.Unlock()
 				continue
 			}
+			s.mu.Unlock()
+
+			// Before shutting down, check upstream once so Live View never closes while an agent's
+			// browser session is still active (even if no browser tab has been opened yet).
+			if s.probeUpstreamHasActiveSessions() {
+				s.touchActivity()
+				continue
+			}
+
+			now = time.Now()
+			s.mu.Lock()
+			if s.closed || s.idleClosing {
+				s.mu.Unlock()
+				return
+			}
+			if s.upgradedWS > 0 || s.pendingWS > 0 || now.Sub(s.lastActivity) < s.idleTimeout {
+				s.mu.Unlock()
+				continue
+			}
 			s.idleClosing = true
 			recentlyPolled := !s.lastSessionsPoll.IsZero() && now.Sub(s.lastSessionsPoll) <= recentViewerPollWindow
 			s.mu.Unlock()
@@ -548,6 +585,43 @@ func (s *Server) runIdleWatcher() {
 			return
 		}
 	}
+}
+
+func (s *Server) probeUpstreamHasActiveSessions() bool {
+	if s.transport == nil || s.upstreamHost == "" {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(context.Background(), idleProbeTimeout)
+	defer cancel()
+	go func() {
+		select {
+		case <-s.stopIdleCh:
+			cancel()
+		case <-probeCtx.Done():
+		}
+	}()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://"+s.upstreamHost+"/api/live/sessions", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := s.transport.RoundTrip(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return false
+	}
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, maxSessionsInspectBytes))
+	if err != nil {
+		return false
+	}
+	var snap struct {
+		Sessions []json.RawMessage `json:"sessions"`
+	}
+	return json.Unmarshal(buf, &snap) == nil && len(snap.Sessions) > 0
 }
 
 func (s *Server) writeIdleClosedJSON(w http.ResponseWriter, statusCode int) {
@@ -630,6 +704,17 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Canonicalize localhost:<port> -> 127.0.0.1:<port> so the browser keeps one persistent agbr_ui
+	// cookie regardless of whether the operator opens http://localhost:9333 or http://127.0.0.1:9333.
+	if isLocalhostHost(r.Host) {
+		target := fmt.Sprintf("http://127.0.0.1:%d/", s.actualPort)
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+
 	if nonceParam := r.URL.Query().Get("nonce"); nonceParam != "" {
 		if !s.consumeNonce(nonceParam) {
 			// If this browser already holds a valid session cookie, cleanly strip the stale ?nonce=
@@ -639,7 +724,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, "/", http.StatusFound)
 				return
 			}
-			http.Error(w, "Invalid, expired, or already-used UI nonce. Re-run `agbr ui`.", http.StatusUnauthorized)
+			http.Error(w, "Invalid, expired, or already-used UI nonce. Run `agbr ui` or call `browser_live_view` once to pair this browser.", http.StatusUnauthorized)
 			return
 		}
 		s.touchActivity()
@@ -647,6 +732,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 			Name:     SessionCookieName,
 			Value:    s.sessionCookie,
 			Path:     "/",
+			MaxAge:   cookieMaxAgeSec,
 			HttpOnly: true,
 			SameSite: http.SameSiteStrictMode,
 		})
@@ -655,7 +741,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.hasValidCookie(r) {
-		http.Error(w, "Unauthorized: open the URL printed by `agbr ui`.", http.StatusUnauthorized)
+		http.Error(w, "Unauthorized: pair this browser once by opening a link from `agbr ui` or `browser_live_view`. Afterwards you can open http://127.0.0.1:"+strconv.Itoa(s.actualPort)+" directly.", http.StatusUnauthorized)
 		return
 	}
 	s.touchActivity()
@@ -811,7 +897,18 @@ func (s *Server) handleInternalNonce(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	liveURL, err := s.RefreshNonce(req.SessionID)
+	if req.ProbeOnly {
+		s.touchActivity()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(internalNonceResponse{
+			OK:   true,
+			Port: s.actualPort,
+		})
+		return
+	}
+
+	liveURL, err := s.RefreshNonceForSession(req.SessionID, req.SessionName)
 	if err != nil {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
@@ -852,6 +949,14 @@ func (s *Server) hasValidCookie(r *http.Request) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.sessionCookie)) == 1
+}
+
+func isLocalhostHost(rawHost string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(rawHost))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.Trim(host, "[]"), "localhost")
 }
 
 func (s *Server) isAllowedHost(rawHost string) bool {

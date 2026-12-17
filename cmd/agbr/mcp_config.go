@@ -21,6 +21,7 @@ import (
 
 	"github.com/khaitrinh1207/agbr_kit/internal/client"
 	"github.com/khaitrinh1207/agbr_kit/internal/fileutil"
+	"github.com/khaitrinh1207/agbr_kit/internal/mcpbridge"
 	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
 	"github.com/khaitrinh1207/agbr_kit/internal/ui"
 )
@@ -287,6 +288,16 @@ type liveViewManager struct {
 	dialFn           func(context.Context, client.DialOptions) (*client.Tunnel, error)
 	stderr           io.Writer
 
+	// bgMu guards background auto-start lifecycle independently of mu so Close() can cancel
+	// bgCtx immediately even while StartOrRefresh holds mu across a slow dial or registry lock.
+	bgMu            sync.Mutex
+	closed          bool
+	autoStarting    bool
+	lastAutoAttempt time.Time
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
+	bgWG            sync.WaitGroup
+
 	mu             sync.Mutex
 	uiMgr          *reconnectingTunnelTransport
 	uiSrv          *ui.Server
@@ -317,8 +328,11 @@ func newLiveViewManager(eff *client.EffectiveProfile, sshBin string, sshExtraArg
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &liveViewManager{
 		parentCtx:    context.Background(),
+		bgCtx:        bgCtx,
+		bgCancel:     bgCancel,
 		profile:      stripProfileForUI(eff),
 		sshBin:       sshBin,
 		sshExtraArgs: append([]string(nil), sshExtraArgs...),
@@ -349,7 +363,6 @@ func targetFingerprintForUI(eff *client.EffectiveProfile, sshBin string, sshExtr
 
 func (m *liveViewManager) configure(cfg liveViewConfig) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if cfg.ParentCtx != nil {
 		m.parentCtx = cfg.ParentCtx
 	}
@@ -360,16 +373,73 @@ func (m *liveViewManager) configure(cfg liveViewConfig) {
 	m.uiPort = cfg.UIPort
 	m.nonceTTL = cfg.NonceTTL
 	m.idleTimeout = cfg.IdleTimeout
+	parent := m.parentCtx
+	m.mu.Unlock()
+
+	if cfg.ParentCtx != nil {
+		m.bgMu.Lock()
+		if m.bgCancel != nil {
+			m.bgCancel()
+		}
+		m.bgCtx, m.bgCancel = context.WithCancel(parent)
+		m.bgMu.Unlock()
+	}
+}
+
+// EnsureStartedAsync brings up (or verifies) the local Live View server in the background on
+// browser activity so operators can open http://localhost:9333 directly without calling browser_live_view.
+func (m *liveViewManager) EnsureStartedAsync(_ context.Context) {
+	m.bgMu.Lock()
+	if m.closed || m.autoStarting {
+		m.bgMu.Unlock()
+		return
+	}
+	if !m.lastAutoAttempt.IsZero() && time.Since(m.lastAutoAttempt) < 30*time.Second {
+		m.bgMu.Unlock()
+		return
+	}
+	m.mu.Lock()
+	alreadyUp := m.uiSrv != nil && !m.uiSrv.IsIdleClosing() && (m.uiMgr == nil || m.uiMgr.PermanentError() == nil)
+	m.mu.Unlock()
+	if alreadyUp {
+		m.bgMu.Unlock()
+		return
+	}
+	m.autoStarting = true
+	bgCtx := m.bgCtx
+	m.bgWG.Add(1)
+	m.bgMu.Unlock()
+
+	go func() {
+		defer m.bgWG.Done()
+		_, err := m.startOrRefresh(bgCtx, "", false, true)
+		m.mu.Lock()
+		hasLocalSrv := m.uiSrv != nil && !m.uiSrv.IsIdleClosing()
+		m.mu.Unlock()
+		m.bgMu.Lock()
+		m.autoStarting = false
+		if err != nil || !hasLocalSrv {
+			m.lastAutoAttempt = time.Now()
+		}
+		m.bgMu.Unlock()
+	}()
 }
 
 func (m *liveViewManager) StartOrRefresh(ctx context.Context, sessionID string, openBrowser bool) (string, error) {
+	return m.startOrRefresh(ctx, sessionID, openBrowser, false)
+}
+
+func (m *liveViewManager) startOrRefresh(ctx context.Context, sessionID string, openBrowser, probeOnly bool) (string, error) {
+	sessionName := mcpbridge.LiveViewSessionNameFromContext(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.uiSrv != nil {
 		if m.uiSrv.IsIdleClosing() || (m.uiMgr != nil && m.uiMgr.PermanentError() != nil) {
 			m.closeLocked()
-		} else if liveURL, err := m.uiSrv.RefreshNonce(sessionID); err == nil {
+		} else if probeOnly {
+			return m.uiSrv.BaseURL(), nil
+		} else if liveURL, err := m.uiSrv.RefreshNonceForSession(sessionID, sessionName); err == nil {
 			if openBrowser {
 				if err := ui.OpenBrowser(liveURL); err != nil {
 					fmt.Fprintf(m.stderr, "[agbr mcp] could not open OS browser automatically: %v\n", err)
@@ -424,6 +494,14 @@ func (m *liveViewManager) StartOrRefresh(ctx context.Context, sessionID string, 
 				AutoMonitor:    true,
 				RetryGetOnDrop: true,
 			})
+			var cookieSecret string
+			if reg != nil {
+				if sec, secErr := reg.LoadOrCreateCookieSecret(targetHash); secErr == nil {
+					cookieSecret = sec
+				} else {
+					fmt.Fprintf(m.stderr, "[agbr mcp] warning: could not persist Live View cookie secret: %v\n", secErr)
+				}
+			}
 			var srv *ui.Server
 			srv, err = ui.NewServer(ui.ServerOptions{
 				Transport:         mgr,
@@ -439,6 +517,7 @@ func (m *liveViewManager) StartOrRefresh(ctx context.Context, sessionID string, 
 				IdleGracePeriod:  m.idleGracePeriod,
 				OnIdleStarting:   func() { m.unregisterIfSame(srv) },
 				OnIdle:           func() { m.closeIdleIfSame(srv) },
+				SessionCookie:    cookieSecret,
 				HealthCheck:      mgr.PermanentError,
 			})
 			if err != nil {
@@ -472,7 +551,12 @@ func (m *liveViewManager) StartOrRefresh(ctx context.Context, sessionID string, 
 		if regErr == nil && reg != nil {
 			lockErr := reg.WithLock(ctx, targetHash, func() error {
 				if entry, _ := reg.Read(targetHash); entry != nil {
-					if reusedURL, port, err := ui.RequestSharedNonce(ctx, entry, sessionID); err == nil {
+					if probeOnly {
+						if port, err := ui.ProbeSharedServer(ctx, entry); err == nil {
+							sharedPort = port
+							return nil
+						}
+					} else if reusedURL, port, err := ui.RequestSharedNonceForSession(ctx, entry, sessionID, sessionName); err == nil {
 						sharedURL = reusedURL
 						sharedPort = port
 						return nil
@@ -490,6 +574,13 @@ func (m *liveViewManager) StartOrRefresh(ctx context.Context, sessionID string, 
 			}
 		}
 
+		if probeOnly {
+			if m.uiSrv != nil {
+				return m.uiSrv.BaseURL(), nil
+			}
+			return fmt.Sprintf("http://127.0.0.1:%d", sharedPort), nil
+		}
+
 		if sharedURL != "" {
 			fmt.Fprintf(m.stderr, "[agbr mcp] reusing active Live View console on 127.0.0.1:%d\n", sharedPort)
 			if openBrowser {
@@ -501,7 +592,7 @@ func (m *liveViewManager) StartOrRefresh(ctx context.Context, sessionID string, 
 		}
 	}
 
-	liveURL, err := m.uiSrv.RefreshNonce(sessionID)
+	liveURL, err := m.uiSrv.RefreshNonceForSession(sessionID, sessionName)
 	if err != nil {
 		return "", err
 	}
@@ -514,9 +605,31 @@ func (m *liveViewManager) StartOrRefresh(ctx context.Context, sessionID string, 
 }
 
 func (m *liveViewManager) Close() {
+	// Cancel any in-flight background auto-start BEFORE locking m.mu so Close() never stalls
+	// waiting on a slow SSH/TCP dial or registry lock held inside StartOrRefresh.
+	m.bgMu.Lock()
+	m.closed = true
+	cancel := m.bgCancel
+	m.bgCancel = nil
+	m.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.bgWG.Wait()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.closeLocked()
+	parent := m.parentCtx
+	m.mu.Unlock()
+
+	if parent == nil {
+		parent = context.Background()
+	}
+	m.bgMu.Lock()
+	m.closed = false
+	m.lastAutoAttempt = time.Time{}
+	m.bgCtx, m.bgCancel = context.WithCancel(parent)
+	m.bgMu.Unlock()
 }
 
 func (m *liveViewManager) unregisterIfSame(target *ui.Server) {

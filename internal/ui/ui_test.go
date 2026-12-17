@@ -1152,3 +1152,221 @@ func TestLiveCloseAndUploadRoutesCSRFAndSizeLimit(t *testing.T) {
 		t.Fatalf("expected 2 upstream requests, got %v", seenPaths)
 	}
 }
+
+func TestPersistentCookieSecretSurvivesServerRestartAndCanonicalizesLocalhost(t *testing.T) {
+	if DefaultNonceTTL != 30*time.Minute {
+		t.Fatalf("DefaultNonceTTL = %v, want 30m", DefaultNonceTTL)
+	}
+
+	reg, err := NewRegistry(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetHash := ComputeTargetHash(TargetFingerprint{SSHHost: "vps.example", GatewayPort: 9300, ConnectKey: "agbr_v1_kid_sec"})
+	secret1, err := reg.LoadOrCreateCookieSecret(targetHash)
+	if err != nil || len(secret1) < 32 {
+		t.Fatalf("LoadOrCreateCookieSecret #1: secret=%q err=%v", secret1, err)
+	}
+	secret2, err := reg.LoadOrCreateCookieSecret(targetHash)
+	if err != nil || secret2 != secret1 {
+		t.Fatalf("LoadOrCreateCookieSecret #2 must return identical secret: got %q want %q err=%v", secret2, secret1, err)
+	}
+
+	// Concurrent first-time creation across goroutines must converge to one identical secret.
+	raceHash := ComputeTargetHash(TargetFingerprint{SSHHost: "race.example", GatewayPort: 9300, ConnectKey: "agbr_v1_kid_race"})
+	const workers = 16
+	raceResults := make([]string, workers)
+	var raceWG sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		raceWG.Add(1)
+		go func(idx int) {
+			defer raceWG.Done()
+			sec, secErr := reg.LoadOrCreateCookieSecret(raceHash)
+			if secErr != nil {
+				t.Errorf("concurrent LoadOrCreateCookieSecret[%d]: %v", idx, secErr)
+				return
+			}
+			raceResults[idx] = sec
+		}(i)
+	}
+	raceWG.Wait()
+	for i := 1; i < workers; i++ {
+		if raceResults[i] == "" || raceResults[i] != raceResults[0] {
+			t.Fatalf("concurrent LoadOrCreateCookieSecret diverged: [0]=%q [%d]=%q", raceResults[0], i, raceResults[i])
+		}
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"sessions":[]}`))
+	}))
+	defer upstream.Close()
+
+	srv1, err := NewServer(ServerOptions{
+		Transport:     upstream.Client().Transport,
+		UpstreamHost:  strings.TrimPrefix(upstream.URL, "http://"),
+		Port:          0,
+		SessionCookie: secret1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv1.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	// Pair once via ?nonce= -> sets persistent MaxAge HttpOnly SameSite=Strict cookie.
+	pairResp, err := noRedirect.Get(srv1.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pairResp.Body.Close()
+	if pairResp.StatusCode != http.StatusFound || len(pairResp.Cookies()) != 1 {
+		t.Fatalf("expected 302 + 1 cookie on initial pair, got status=%d cookies=%d", pairResp.StatusCode, len(pairResp.Cookies()))
+	}
+	cookie := pairResp.Cookies()[0]
+	if cookie.MaxAge <= 0 || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected persistent HttpOnly SameSite=Strict cookie, got %+v", cookie)
+	}
+
+	// Shut down srv1 and start a fresh srv2 with the persisted cookie secret.
+	_ = srv1.Close(context.Background())
+
+	srv2, err := NewServer(ServerOptions{
+		Transport:     upstream.Client().Transport,
+		UpstreamHost:  strings.TrimPrefix(upstream.URL, "http://"),
+		Port:          0,
+		SessionCookie: secret2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv2.Close(context.Background()) }()
+
+	// Existing browser cookie works directly on GET / without a new ?nonce=!
+	reqDirect, _ := http.NewRequest(http.MethodGet, srv2.BaseURL()+"/", nil)
+	reqDirect.AddCookie(cookie)
+	directResp, err := noRedirect.Do(reqDirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = directResp.Body.Close()
+	if directResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected persisted cookie to authenticate after restart with 200, got %d", directResp.StatusCode)
+	}
+
+	// Visiting http://localhost:<port>/ redirects cleanly to canonical http://127.0.0.1:<port>/ (and preserves ?nonce=).
+	reqLocalhost, _ := http.NewRequest(http.MethodGet, srv2.BaseURL()+"/", nil)
+	reqLocalhost.Host = fmt.Sprintf("localhost:%d", srv2.Port())
+	lhResp, err := noRedirect.Do(reqLocalhost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lhResp.Body.Close()
+	if lhResp.StatusCode != http.StatusFound || lhResp.Header.Get("Location") != srv2.BaseURL()+"/" {
+		t.Fatalf("expected localhost redirect to %s/, got status=%d Location=%q", srv2.BaseURL(), lhResp.StatusCode, lhResp.Header.Get("Location"))
+	}
+
+	reqLocalhostNonce, _ := http.NewRequest(http.MethodGet, srv2.BaseURL()+"/?nonce=abc123", nil)
+	reqLocalhostNonce.Host = fmt.Sprintf("localhost:%d", srv2.Port())
+	lhNonceResp, err := noRedirect.Do(reqLocalhostNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lhNonceResp.Body.Close()
+	if lhNonceResp.StatusCode != http.StatusFound || lhNonceResp.Header.Get("Location") != srv2.BaseURL()+"/?nonce=abc123" {
+		t.Fatalf("expected localhost ?nonce= redirect preserving query, got status=%d Location=%q", lhNonceResp.StatusCode, lhNonceResp.Header.Get("Location"))
+	}
+
+	// Unauthenticated direct hit on 127.0.0.1 STILL returns 401.
+	unauthResp, err := noRedirect.Get(srv2.BaseURL() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated 127.0.0.1 request, got %d", unauthResp.StatusCode)
+	}
+
+	// ProbeSharedServer must NOT mint or evict pending pairing nonces even after > maxPendingNonces probes.
+	pendingURL, err := srv2.RefreshNonceForSession("s-pending", "checkout")
+	if err != nil || !strings.Contains(pendingURL, "#session=s-pending&name=checkout") {
+		t.Fatalf("RefreshNonceForSession: url=%q err=%v", pendingURL, err)
+	}
+	entry := &RegistryEntry{Port: srv2.Port(), ControlToken: srv2.ControlToken()}
+	for i := 0; i < maxPendingNonces+5; i++ {
+		if port, probeErr := ProbeSharedServer(context.Background(), entry); probeErr != nil || port != srv2.Port() {
+			t.Fatalf("ProbeSharedServer[%d]: port=%d err=%v", i, port, probeErr)
+		}
+	}
+	pendingResp, err := noRedirect.Get(pendingURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pendingResp.Body.Close()
+	if pendingResp.StatusCode != http.StatusFound {
+		t.Fatalf("pending pairing nonce must survive repeated ProbeSharedServer calls, got %d", pendingResp.StatusCode)
+	}
+}
+
+func TestServerIdleProbeKeepsAliveWithActiveSessionsAndNoViewer(t *testing.T) {
+	var mu sync.Mutex
+	active := true
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/live/sessions" {
+			mu.Lock()
+			isAct := active
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if isAct {
+				_, _ = w.Write([]byte(`{"sessions":[{"id":"s-agent"}],"health":{"ok":true}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"sessions":[],"health":{"ok":true}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	idleCh := make(chan struct{}, 1)
+	srv, err := NewServer(ServerOptions{
+		Transport:        upstream.Client().Transport,
+		UpstreamHost:     strings.TrimPrefix(upstream.URL, "http://"),
+		Port:             0,
+		IdleTimeout:      90 * time.Millisecond,
+		IdlePollInterval: 20 * time.Millisecond,
+		IdleGracePeriod:  10 * time.Millisecond,
+		OnIdle:           func() { idleCh <- struct{}{} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	// With NO browser tab ever opened, server must stay alive past IdleTimeout while upstream reports active sessions.
+	select {
+	case <-idleCh:
+		t.Fatal("Live View must NOT idle-close while active agent sessions exist even with no viewer open")
+	case <-time.After(260 * time.Millisecond):
+	}
+
+	// Once active sessions end, server idle-closes cleanly.
+	mu.Lock()
+	active = false
+	mu.Unlock()
+	select {
+	case <-idleCh:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("expected idle shutdown once upstream reports zero active sessions")
+	}
+}

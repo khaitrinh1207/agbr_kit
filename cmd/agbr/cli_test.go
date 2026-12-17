@@ -1257,6 +1257,175 @@ func TestReconnectingTunnelBlackholeRecovery(t *testing.T) {
 	}
 }
 
+func TestLiveViewManagerPersistsCookieAcrossIdleRestartAndAutoStarts(t *testing.T) {
+	ksPath := filepath.Join(t.TempDir(), "keys.json")
+	rawKey, _, err := auth.Add(ksPath, "", "persist-client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := auth.LoadKeystore(ksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "bbpers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	udsPath := filepath.Join(sockDir, "s")
+	udsLn, err := net.Listen("unix", udsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udsLn.Close()
+	mockBrowser := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/internal/health":
+				_, _ = w.Write([]byte(`{"ok":true,"protocolVersion":1,"serverVersion":"1.0.0"}`))
+			case "/api/live/sessions":
+				_, _ = w.Write([]byte(`{"sessions":[],"health":{"ok":true}}`))
+			default:
+				w.WriteHeader(http.StatusNoContent)
+			}
+		}),
+	}
+	go func() { _ = mockBrowser.Serve(udsLn) }()
+	defer mockBrowser.Close()
+
+	gw, err := gateway.NewServer(gateway.ServerConfig{
+		Keystore:        ks,
+		SplitProxy:      proxy.NewSplitProxy(proxy.SplitProxyConfig{}),
+		BrowserSockPath: udsPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	ts := httptest.NewServer(gw)
+	defer ts.Close()
+
+	gwPort := ts.Listener.Addr().(*net.TCPAddr).Port
+	eff := &client.EffectiveProfile{
+		Name: "persist-local",
+		Profile: client.Profile{
+			Transport:  client.TransportLocal,
+			RemotePort: gwPort,
+			ConnectKey: rawKey,
+		},
+	}
+
+	var stderr bytes.Buffer
+	pinnedPort := reserveFreeLoopbackPort(t)
+	lv := newLiveViewManager(eff, "", nil, &stderr)
+	lv.uiPort = pinnedPort
+	lv.registryDir = t.TempDir()
+	lv.idleTimeout = 100 * time.Millisecond
+	lv.idlePollInterval = 20 * time.Millisecond
+	lv.idleGracePeriod = 20 * time.Millisecond
+	defer lv.Close()
+
+	// 1. Background auto-start on browser activity binds pinnedPort without needing browser_live_view first.
+	lv.EnsureStartedAsync(context.Background())
+	deadline := time.Now().Add(3 * time.Second)
+	var liveURL string
+	for time.Now().Before(deadline) {
+		lv.mu.Lock()
+		srv := lv.uiSrv
+		lv.mu.Unlock()
+		if srv != nil {
+			liveURL = srv.URL()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if liveURL == "" {
+		t.Fatalf("expected EnsureStartedAsync to bring up Live View on 127.0.0.1:%d", pinnedPort)
+	}
+
+	// 2. Pair browser once via ?nonce= to obtain persistent agbr_ui cookie.
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	pairResp, err := noRedirect.Get(liveURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pairResp.Body.Close()
+	if pairResp.StatusCode != http.StatusFound || len(pairResp.Cookies()) != 1 {
+		t.Fatalf("pair failed: status=%d cookies=%d", pairResp.StatusCode, len(pairResp.Cookies()))
+	}
+	cookie := pairResp.Cookies()[0]
+
+	// 3. Wait for idle auto-shutdown.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lv.mu.Lock()
+		closed := lv.uiSrv == nil && lv.uiMgr == nil
+		lv.mu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 4. Restart via EnsureStartedAsync -> same cookie authenticates directly at http://127.0.0.1:<pinnedPort>/ without a new nonce!
+	lv.EnsureStartedAsync(context.Background())
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		lv.mu.Lock()
+		srv := lv.uiSrv
+		lv.mu.Unlock()
+		if srv != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	reqDirect, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", pinnedPort), nil)
+	reqDirect.AddCookie(cookie)
+	respDirect, err := noRedirect.Do(reqDirect)
+	if err != nil {
+		t.Fatalf("direct GET after idle restart failed: %v", err)
+	}
+	_ = respDirect.Body.Close()
+	if respDirect.StatusCode != http.StatusOK {
+		t.Fatalf("expected persisted cookie to authenticate after idle restart with 200, got %d", respDirect.StatusCode)
+	}
+
+	// 5. Close() must cancel an in-flight slow EnsureStartedAsync dial immediately without blocking on mu.
+	dialEntered := make(chan struct{}, 1)
+	slowLV := newLiveViewManager(eff, "", nil, &stderr)
+	slowLV.registryDir = t.TempDir()
+	slowLV.dialFn = func(ctx context.Context, _ client.DialOptions) (*client.Tunnel, error) {
+		select {
+		case dialEntered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	slowLV.EnsureStartedAsync(context.Background())
+	select {
+	case <-dialEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow auto-start dial to enter")
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		slowLV.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("liveViewManager.Close() blocked on slow EnsureStartedAsync dial")
+	}
+}
+
 func TestWave4CLICommandsProfileVPNTestKeysMCPConfigAndCompletion(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()

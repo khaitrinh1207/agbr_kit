@@ -668,20 +668,23 @@ func runMCPCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	}
 
 	var liveStarter mcpbridge.LiveViewStarter
+	var onBrowserActivity func(context.Context)
 	if !*noLiveView {
 		liveStarter = liveMgr.StartOrRefresh
+		onBrowserActivity = liveMgr.EnsureStartedAsync
 	}
 
 	bridge, err := mcpbridge.NewBridge(mcpbridge.BridgeOptions{
-		Client:           &http.Client{Transport: tunMgr},
-		QueryString:      queryString,
-		Sandbox:          sandbox,
-		LiveViewStarter:  liveStarter,
-		Reconnector:      tunMgr.ReconnectOnce,
-		MaxNamedContexts: maxContexts,
-		Stdin:            ioCfg.stdin,
-		Stdout:           ioCfg.stdout,
-		Stderr:           ioCfg.stderr,
+		Client:            &http.Client{Transport: tunMgr},
+		QueryString:       queryString,
+		Sandbox:           sandbox,
+		LiveViewStarter:   liveStarter,
+		OnBrowserActivity: onBrowserActivity,
+		Reconnector:       tunMgr.ReconnectOnce,
+		MaxNamedContexts:  maxContexts,
+		Stdin:             ioCfg.stdin,
+		Stdout:            ioCfg.stdout,
+		Stderr:            ioCfg.stderr,
 	})
 	if err != nil {
 		fmt.Fprintf(ioCfg.stderr, "[agbr mcp] bridge init error: %v\n", err)
@@ -758,6 +761,17 @@ func runUICmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	})
 	defer reconn.Close()
 
+	targetHash := ui.ComputeTargetHash(targetFingerprintForUI(uiEff, sshBin, sshExtraArgs))
+	reg, regErr := ui.NewRegistry("")
+	var cookieSecret string
+	if regErr == nil && reg != nil {
+		if sec, secErr := reg.LoadOrCreateCookieSecret(targetHash); secErr == nil {
+			cookieSecret = sec
+		} else {
+			fmt.Fprintf(ioCfg.stderr, "[agbr ui] warning: could not persist Live View cookie secret: %v\n", secErr)
+		}
+	}
+
 	uiSrv, err := ui.NewServer(ui.ServerOptions{
 		Transport:         reconn,
 		UpstreamHost:      protocol.GatewayVirtualHost,
@@ -766,8 +780,9 @@ func runUICmd(ctx context.Context, args []string, ioCfg cliIO) int {
 		OnPortFallback: func(requested, actual int, cause error) {
 			fmt.Fprintf(ioCfg.stderr, "[agbr ui] warning: Live View port 127.0.0.1:%d unavailable (%v); falling back to 127.0.0.1:%d\n", requested, cause, actual)
 		},
-		NonceTTL:    ui.ParseNonceTTL(inlineFlags.envLookup(ui.EnvNonceTTLSec)),
-		HealthCheck: reconn.PermanentError,
+		NonceTTL:      ui.ParseNonceTTL(inlineFlags.envLookup(ui.EnvNonceTTLSec)),
+		SessionCookie: cookieSecret,
+		HealthCheck:   reconn.PermanentError,
 	})
 	if err != nil {
 		fmt.Fprintf(ioCfg.stderr, "[agbr ui] init error: %v\n", err)
@@ -778,8 +793,7 @@ func runUICmd(ctx context.Context, args []string, ioCfg cliIO) int {
 		return exitRuntime
 	}
 
-	targetHash := ui.ComputeTargetHash(targetFingerprintForUI(uiEff, sshBin, sshExtraArgs))
-	if reg, regErr := ui.NewRegistry(""); regErr == nil {
+	if regErr == nil && reg != nil {
 		if err := reg.Write(ui.RegistryEntry{
 			TargetHash:   targetHash,
 			PID:          os.Getpid(),

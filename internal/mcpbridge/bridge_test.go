@@ -1386,3 +1386,176 @@ func TestEncodeUploadFilenameAndSanitizeWindowsDownloads(t *testing.T) {
 		t.Fatalf("expected Windows reserved device name prefixed with _, got %q", got)
 	}
 }
+
+func TestFileSandboxRefreshesRecreatedUploadRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not allow removing a directory while an open handle exists")
+	}
+
+	parent := t.TempDir()
+	uploadDir := filepath.Join(parent, "project-root")
+	if err := os.MkdirAll(filepath.Join(uploadDir, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := NewFileSandbox(uploadDir, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+
+	// 1. Remove and recreate uploadDir (new inode) while FileSandbox remains open.
+	if err := os.RemoveAll(uploadDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(uploadDir, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newFile := filepath.Join(uploadDir, "tmp", "payload.json")
+	if err := os.WriteFile(newFile, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both relative and absolute paths inside the recreated upload root must open cleanly.
+	f, base, size, err := sb.OpenUploadFile("tmp/payload.json")
+	if err != nil {
+		t.Fatalf("expected OpenUploadFile relative path to refresh stale dir fd, got %v", err)
+	}
+	_ = f.Close()
+	if base != "payload.json" || size != int64(len(`{"ok":true}`)) {
+		t.Fatalf("unexpected open result after recreate: base=%q size=%d", base, size)
+	}
+
+	fAbs, _, _, err := sb.OpenUploadFile(newFile)
+	if err != nil {
+		t.Fatalf("expected OpenUploadFile absolute path to succeed after recreate, got %v", err)
+	}
+	_ = fAbs.Close()
+
+	// 2. Secret denylist must still hold after root refresh.
+	if err := os.WriteFile(filepath.Join(uploadDir, ".env"), []byte("SECRET=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var se *protocol.StructuredError
+	if _, _, _, err := sb.OpenUploadFile(".env"); !errors.As(err, &se) || se.Code != protocol.CodeUploadSecretDenied {
+		t.Fatalf("expected upload_secret_denied after refresh, got %v", err)
+	}
+
+	// 3. Replacing uploadDir with a symlink to $HOME must be rejected (unsafe root re-check).
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(uploadDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, uploadDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := sb.OpenUploadFile("any.txt"); !errors.As(err, &se) || se.Code != protocol.CodeUploadDisabledUnsafeRoot {
+		t.Fatalf("expected upload_disabled_unsafe_root when root replaced by symlink to $HOME, got %v", err)
+	}
+
+	// 4. Upload dir that did not exist at startup becomes usable once created.
+	lateDir := filepath.Join(t.TempDir(), "created-later")
+	sbLate, err := NewFileSandbox(lateDir, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sbLate.Close()
+	if err := os.MkdirAll(filepath.Join(lateDir, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lateFile := filepath.Join(lateDir, "tmp", "late.txt")
+	if err := os.WriteFile(lateFile, []byte("late"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fLate, baseLate, sizeLate, err := sbLate.OpenUploadFile("tmp/late.txt")
+	if err != nil {
+		t.Fatalf("expected late-created upload dir to open cleanly, got %v", err)
+	}
+	_ = fLate.Close()
+	if baseLate != "late.txt" || sizeLate != 4 {
+		t.Fatalf("unexpected late open result: base=%q size=%d", baseLate, sizeLate)
+	}
+}
+
+func TestBridgeBrowserActivityCallbackAndLiveViewNameFragment(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/live/rename/sess-act" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(protocol.HeaderMcpSessionID, "sess-act")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"content":[{"type":"text","text":"ok"}]}}`, req["id"])
+	}))
+	defer srv.Close()
+
+	var activityCalls atomic.Int32
+	pr, pw := io.Pipe()
+	outR, outW := io.Pipe()
+
+	bridge, err := NewBridge(BridgeOptions{
+		Client:  srv.Client(),
+		BaseURL: srv.URL,
+		LiveViewStarter: func(_ context.Context, sessionID string, _ bool) (string, error) {
+			return "http://127.0.0.1:9333/?nonce=tok1#session=" + sessionID, nil
+		},
+		OnBrowserActivity: func(_ context.Context) {
+			activityCalls.Add(1)
+		},
+		Stdin:  pr,
+		Stdout: outW,
+		Stderr: io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runDone := make(chan error, 1)
+	go func() { runDone <- bridge.Run(context.Background()) }()
+
+	reader := bufio.NewReader(outR)
+	send := func(line string) string {
+		_, _ = io.WriteString(pw, line+"\n")
+		resp, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		return resp
+	}
+
+	_ = send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	_ = send(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+	_ = send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser_docs","arguments":{}}}`)
+	if activityCalls.Load() != 0 {
+		t.Fatalf("expected 0 OnBrowserActivity calls before browser tools, got %d", activityCalls.Load())
+	}
+
+	_ = send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"browser_execute","arguments":{"code":"1+1","session_name":"checkout-qa"}}}`)
+	if activityCalls.Load() != 1 {
+		t.Fatalf("expected 1 OnBrowserActivity call on browser_execute, got %d", activityCalls.Load())
+	}
+
+	lvResp := send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"browser_live_view","arguments":{"open":false}}}`)
+	var lvParsed struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lvResp), &lvParsed); err != nil || len(lvParsed.Result.Content) == 0 {
+		t.Fatalf("unmarshal live view response: %v (%s)", err, lvResp)
+	}
+	if !strings.Contains(lvParsed.Result.Content[0].Text, "#session=sess-act&name=checkout-qa") {
+		t.Fatalf("expected Live View URL to include #session=sess-act&name=checkout-qa, got %s", lvParsed.Result.Content[0].Text)
+	}
+
+	_ = pw.Close()
+	if err := <-runDone; err != nil {
+		t.Fatalf("Bridge.Run: %v", err)
+	}
+}

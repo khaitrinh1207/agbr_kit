@@ -113,6 +113,77 @@ func (r *Registry) lockPath(targetHash string) string {
 	return filepath.Join(r.dir, sanitizeHash(targetHash)+".lock")
 }
 
+func (r *Registry) cookiePath(targetHash string) string {
+	return filepath.Join(r.dir, sanitizeHash(targetHash)+".cookie")
+}
+
+// LoadOrCreateCookieSecret returns the owner-only (0600) persistent agbr_ui session cookie secret
+// for targetHash so a browser paired once via ?nonce= stays authenticated across restarts.
+// Publication writes to a 0600 temp file first and links it atomically so concurrent callers
+// never observe a 0-byte partially written file.
+func (r *Registry) LoadOrCreateCookieSecret(targetHash string) (string, error) {
+	cp := r.cookiePath(targetHash)
+	readValid := func() (string, bool) {
+		raw, err := os.ReadFile(cp)
+		if err != nil {
+			return "", false
+		}
+		tok := strings.TrimSpace(string(raw))
+		if len(tok) < 32 {
+			return "", false
+		}
+		return tok, true
+	}
+	if tok, ok := readValid(); ok {
+		return tok, nil
+	}
+
+	tok, err := randomToken(32)
+	if err != nil {
+		return "", fmt.Errorf("generate persistent ui cookie secret: %w", err)
+	}
+	tmp, err := os.CreateTemp(r.dir, ".cookie-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp ui cookie secret: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("chmod persistent ui cookie secret: %w", err)
+	}
+	if _, err := tmp.WriteString(tok + "\n"); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("write persistent ui cookie secret: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close persistent ui cookie secret: %w", err)
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		linkErr := os.Link(tmpPath, cp)
+		if linkErr == nil {
+			return tok, nil
+		}
+		if os.IsExist(linkErr) {
+			if existing, ok := readValid(); ok {
+				return existing, nil
+			}
+			// Corrupt existing file: replace atomically via rename.
+			if err := os.Rename(tmpPath, cp); err == nil {
+				return tok, nil
+			}
+			continue
+		}
+		// Fallback for filesystems that disallow hard links (e.g. FAT/exFAT).
+		if err := os.Rename(tmpPath, cp); err == nil {
+			return tok, nil
+		}
+		return "", fmt.Errorf("publish persistent ui cookie secret: %w", linkErr)
+	}
+	return "", errors.New("unable to persist ui cookie secret")
+}
+
 func sanitizeHash(h string) string {
 	var b strings.Builder
 	b.Grow(len(h))
@@ -230,25 +301,47 @@ func (r *Registry) DeleteIfOwned(targetHash string, pid, port int) {
 }
 
 type internalNonceRequest struct {
-	SessionID string `json:"sessionId,omitempty"`
+	SessionID   string `json:"sessionId,omitempty"`
+	SessionName string `json:"sessionName,omitempty"`
+	ProbeOnly   bool   `json:"probeOnly,omitempty"`
 }
 
 type internalNonceResponse struct {
 	OK   bool   `json:"ok"`
-	URL  string `json:"url"`
+	URL  string `json:"url,omitempty"`
 	Port int    `json:"port"`
+}
+
+// ProbeSharedServer verifies an already-running local Live View server is healthy and
+// refreshes its activity timestamp WITHOUT minting or evicting any pending pairing nonces.
+func ProbeSharedServer(ctx context.Context, entry *RegistryEntry) (int, error) {
+	_, port, err := callInternalNonce(ctx, entry, internalNonceRequest{ProbeOnly: true})
+	return port, err
 }
 
 // RequestSharedNonce asks an already-running local Live View server to mint a fresh single-use
 // ?nonce=...#session=... URL on its existing port. Uses a direct non-proxied loopback client.
 func RequestSharedNonce(ctx context.Context, entry *RegistryEntry, sessionID string) (string, int, error) {
+	return RequestSharedNonceForSession(ctx, entry, sessionID, "")
+}
+
+// RequestSharedNonceForSession mints a fresh single-use ?nonce=...#session=<id>&name=<name> URL
+// on an already-running local Live View server.
+func RequestSharedNonceForSession(ctx context.Context, entry *RegistryEntry, sessionID, sessionName string) (string, int, error) {
+	return callInternalNonce(ctx, entry, internalNonceRequest{
+		SessionID:   strings.TrimSpace(sessionID),
+		SessionName: strings.TrimSpace(sessionName),
+	})
+}
+
+func callInternalNonce(ctx context.Context, entry *RegistryEntry, bodyReq internalNonceRequest) (string, int, error) {
 	if entry == nil || entry.Port <= 0 || entry.Port > 65535 || strings.TrimSpace(entry.ControlToken) == "" {
 		return "", 0, errors.New("invalid registry entry")
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, sharedProbeTimeout)
 	defer cancel()
 
-	payload, err := json.Marshal(internalNonceRequest{SessionID: strings.TrimSpace(sessionID)})
+	payload, err := json.Marshal(bodyReq)
 	if err != nil {
 		return "", 0, err
 	}
@@ -286,7 +379,13 @@ func RequestSharedNonce(ctx context.Context, entry *RegistryEntry, sessionID str
 	}
 
 	var parsed internalNonceResponse
-	if err := json.Unmarshal(body, &parsed); err != nil || !parsed.OK || parsed.URL == "" {
+	if err := json.Unmarshal(body, &parsed); err != nil || !parsed.OK {
+		return "", 0, errors.New("malformed shared live-view nonce response")
+	}
+	if bodyReq.ProbeOnly {
+		return "", entry.Port, nil
+	}
+	if parsed.URL == "" {
 		return "", 0, errors.New("malformed shared live-view nonce response")
 	}
 	expectedPrefix := fmt.Sprintf("http://127.0.0.1:%d/?nonce=", entry.Port)

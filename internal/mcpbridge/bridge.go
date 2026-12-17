@@ -51,23 +51,47 @@ var defaultReconnectBackoff = []time.Duration{
 // LiveViewStarter lazily starts or refreshes a local Live View server over an independent tunnel.
 type LiveViewStarter func(ctx context.Context, sessionID string, openBrowser bool) (string, error)
 
+type liveViewSessionNameCtxKey struct{}
+
+// WithLiveViewSessionName attaches the calling context's session_name to ctx so a LiveViewStarter
+// can include &name=<sessionName> in the URL before opening the browser.
+func WithLiveViewSessionName(ctx context.Context, sessionName string) context.Context {
+	trimmed := strings.TrimSpace(sessionName)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, liveViewSessionNameCtxKey{}, trimmed)
+}
+
+// LiveViewSessionNameFromContext retrieves the optional session_name attached by Bridge.
+func LiveViewSessionNameFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(liveViewSessionNameCtxKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 // TunnelReconnector re-dials the underlying gateway tunnel once and returns any dial error.
 type TunnelReconnector func(ctx context.Context) error
 
 // BridgeOptions configures the stdio-to-Streamable-HTTP MCP bridge.
 type BridgeOptions struct {
-	Client           *http.Client
-	BaseURL          string
-	QueryString      string
-	Sandbox          *FileSandbox
-	LiveViewStarter  LiveViewStarter
-	TunnelDone       <-chan struct{}
-	Reconnector      TunnelReconnector
-	ReconnectBackoff []time.Duration
-	MaxNamedContexts int
-	Stdin            io.Reader
-	Stdout           io.Writer
-	Stderr           io.Writer
+	Client            *http.Client
+	BaseURL           string
+	QueryString       string
+	Sandbox           *FileSandbox
+	LiveViewStarter   LiveViewStarter
+	OnBrowserActivity func(ctx context.Context)
+	TunnelDone        <-chan struct{}
+	Reconnector       TunnelReconnector
+	ReconnectBackoff  []time.Duration
+	MaxNamedContexts  int
+	Stdin             io.Reader
+	Stdout            io.Writer
+	Stderr            io.Writer
 }
 
 // Bridge translates newline-delimited JSON-RPC on stdin/stdout to remote POST /mcp over yamux,
@@ -75,12 +99,13 @@ type BridgeOptions struct {
 // per-context multiplexing for parallel subagents/swarms, transparent auto-reconnect with
 // session replay, offline browser_docs caching, and teardown.
 type Bridge struct {
-	client           *http.Client
-	baseURL          string
-	queryString      string
-	sandbox          *FileSandbox
-	liveViewStarter  LiveViewStarter
-	tunnelDone       <-chan struct{}
+	client            *http.Client
+	baseURL           string
+	queryString       string
+	sandbox           *FileSandbox
+	liveViewStarter   LiveViewStarter
+	onBrowserActivity func(ctx context.Context)
+	tunnelDone        <-chan struct{}
 	reconnector      TunnelReconnector
 	reconnectBackoff []time.Duration
 	maxNamedContexts int
@@ -150,12 +175,13 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 		"": defaultSlot,
 	}
 	return &Bridge{
-		client:           opts.Client,
-		baseURL:          baseURL,
-		queryString:      queryString,
-		sandbox:          opts.Sandbox,
-		liveViewStarter:  opts.LiveViewStarter,
-		tunnelDone:       opts.TunnelDone,
+		client:            opts.Client,
+		baseURL:           baseURL,
+		queryString:       queryString,
+		sandbox:           opts.Sandbox,
+		liveViewStarter:   opts.LiveViewStarter,
+		onBrowserActivity: opts.OnBrowserActivity,
+		tunnelDone:        opts.TunnelDone,
 		reconnector:      opts.Reconnector,
 		reconnectBackoff: backoff,
 		maxNamedContexts: maxCtx,
@@ -753,6 +779,9 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 
 	isIdempotent := env.Method == "initialize" || env.Method == "notifications/initialized" || env.Method == "tools/list" || isDocs
 	isBrowserCall := env.Method == "tools/call" && !isDocs && toolName != liveViewToolName && toolName != closeContextToolName
+	if isBrowserCall && b.onBrowserActivity != nil {
+		b.onBrowserActivity(ctx)
+	}
 	wasBrowserTouched := slot.isBrowserTouched()
 	epochBefore := b.currentReconnectEpoch()
 
@@ -2069,13 +2098,17 @@ func (b *Bridge) maybeHandleLiveViewTool(ctx context.Context, id json.RawMessage
 			fmt.Fprintf(b.stderr, "[mcpbridge] warning: rename session %s failed: %v\n", sid, err)
 		}
 	}
-	liveURL, err := b.liveViewStarter(ctx, sid, openBrowser)
+	sessionName := slot.getSessionName()
+	liveURL, err := b.liveViewStarter(WithLiveViewSessionName(ctx, sessionName), sid, openBrowser)
 	if err != nil {
 		b.writeStructuredRPCError(id, err)
 		return true
 	}
+	if sessionName != "" && strings.Contains(liveURL, "#session=") && !strings.Contains(liveURL, "&name=") {
+		liveURL += "&name=" + url.QueryEscape(sessionName)
+	}
 	msgText := fmt.Sprintf(
-		"Live View ready (shared local console, single-use link):\n%s\n\nOpen this URL to inspect the live browser or click Take Control inside the screen frame to interact manually (including Vietnamese/CJK IME).",
+		"Live View ready (shared local console, single-use pairing link — once paired in your browser, you can bookmark/open the base URL directly without a new nonce):\n%s\n\nOpen this URL to inspect the live browser or click Take Control inside the screen frame to interact manually (including Vietnamese/CJK IME).",
 		liveURL,
 	)
 	resp := map[string]any{
