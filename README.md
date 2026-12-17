@@ -189,7 +189,7 @@ All day-2 lifecycle and key commands run **without `sudo`** against `~/.agbr/ser
 agbr status [--json]          # Container state + live /health telemetry
 agbr logs -f                  # Stream agbr-gateway / agbr-browser logs
 agbr stop && agbr start       # Or `agbr restart` to apply .env changes cleanly
-agbr upgrade --version v1.4.0 # Pulls pinned images, verifies /health (auto-rollback on fail)
+agbr upgrade --version v1.4.1 # Pulls pinned images, verifies /health (auto-rollback on fail)
 agbr config get|set|list      # Safely read/update <stateDir>/.env
 agbr backup --output out.tgz  # Create 0600 backup archive (restore via `agbr restore`)
 agbr support-bundle           # Collect redacted diagnostics tarball (zero secrets/hashes)
