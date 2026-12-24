@@ -5,7 +5,7 @@ name: agbr-kit
 description: Remote browser sandbox (agbr-gateway + agbr-browser) for AI coding agents over MCP
 type: application
 version: 0.5.1
-appVersion: "1.4.1"
+appVersion: "1.4.2"
 home: https://github.com/khaitrinh1207/agbr_kit
 maintainers:
   - name: Khai Trinh
