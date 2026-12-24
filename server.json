@@ -15,7 +15,50 @@
       "version": "1.4.2",
       "transport": {
         "type": "stdio"
-      }
+      },
+      "runtimeHint": "npx",
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--ssh",
+          "description": "SSH target of your agbr-kit gateway (user@host), or 'local' for a local Docker gateway. Alternative: set AGBR_URL for an HTTPS/WSS endpoint, or omit both if a default profile exists in ~/.agbr/profiles.json.",
+          "isRequired": false,
+          "valueHint": "user@your-vps"
+        },
+        {
+          "type": "named",
+          "name": "--url",
+          "description": "HTTPS/WSS tunnel endpoint URL of your agbr-kit gateway (alternative to --ssh).",
+          "isRequired": false,
+          "valueHint": "wss://browser.example.com/v1/tunnel-ws"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "AGBR_KEY",
+          "description": "Connect key for your agbr-kit gateway (required unless AGBR_KEY_FILE or a default profile provides one).",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "AGBR_KEY_FILE",
+          "description": "Path to a file containing the connect key, instead of AGBR_KEY.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "AGBR_SSH",
+          "description": "SSH target (user@host or 'local'), same as --ssh.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "AGBR_URL",
+          "description": "HTTPS/WSS tunnel endpoint URL, same as --url.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
     }
   ]
 }
