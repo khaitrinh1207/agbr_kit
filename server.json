@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.khaitrinh1207/agbr-kit",
+  "title": "agbr-kit",
+  "description": "Self-hosted remote browsers for AI agents, with a live console and human takeover.",
+  "repository": {
+    "url": "https://github.com/khaitrinh1207/agbr_kit",
+    "source": "github"
+  },
+  "version": "1.4.2",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@agbr-kit/mcp",
+      "version": "1.4.2",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

@@ -17,6 +17,7 @@ Give **Claude Code**, **Cursor**, **Antigravity**, **Codex**, **VS Code**, **Win
   <a href="https://github.com/khaitrinh1207/agbr_kit/releases"><img src="https://img.shields.io/github/v/release/khaitrinh1207/agbr_kit?color=2563eb" alt="Release"></a>
   <a href="https://www.npmjs.com/package/@agbr-kit/mcp"><img src="https://img.shields.io/npm/v/@agbr-kit/mcp?color=cb3837" alt="npm"></a>
   <a href="https://github.com/khaitrinh1207/agbr_kit/pkgs/container/agbr-kit-gateway"><img src="https://img.shields.io/badge/GHCR-multi--arch-0ea5e9" alt="GHCR"></a>
+  <a href="https://glama.ai/mcp/servers/khaitrinh1207/agbr_kit"><img src="https://glama.ai/mcp/servers/khaitrinh1207/agbr_kit/badges/score.svg" alt="agbr-kit MCP server"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-10b981" alt="License: Apache-2.0"></a>
 </p>
 
@@ -189,7 +190,7 @@ All day-2 lifecycle and key commands run **without `sudo`** against `~/.agbr/ser
 agbr status [--json]          # Container state + live /health telemetry
 agbr logs -f                  # Stream agbr-gateway / agbr-browser logs
 agbr stop && agbr start       # Or `agbr restart` to apply .env changes cleanly
-agbr upgrade --version v1.4.1 # Pulls pinned images, verifies /health (auto-rollback on fail)
+agbr upgrade --version v1.4.2 # Pulls pinned images, verifies /health (auto-rollback on fail)
 agbr config get|set|list      # Safely read/update <stateDir>/.env
 agbr backup --output out.tgz  # Create 0600 backup archive (restore via `agbr restore`)
 agbr support-bundle           # Collect redacted diagnostics tarball (zero secrets/hashes)
