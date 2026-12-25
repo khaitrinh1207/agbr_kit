@@ -92,6 +92,19 @@ Use matching browser/gateway images; missing readiness means not tested. On fail
 inspect browser logs and supported host/container settings before restarting. Never
 disable renderer sandboxing to bypass a blocked check.
 
+The shipped Chromium seccomp profile permits the `chroot` syscall as a standalone
+allow rule. Chromium's namespace sandbox uses it to restrict the renderer's
+filesystem view after entering a user namespace; the capability-gated rule alone
+was insufficient when the container filter was assembled with `cap_drop: [ALL]`.
+The additional syscall rule grants no Linux capability: retain the default-deny
+profile, non-root browser UID, dropped capabilities, `no-new-privileges:true`,
+and internal network isolation. Do not add `CAP_SYS_CHROOT` or weaken the sandbox.
+A disposable Linux test using Playwright 1.66.0 confirmed that the initial
+namespace still rejects `chroot` with EPERM and Chromium reports adequate
+sandboxing with an offline renderer fixture and no sandbox-disabling flags.
+This is profile-level compatibility evidence; integrated renderer E2E and
+deployment/performance gates still need verification.
+
 ### Atomic admission and tool mode scopes
 
 Pending direct session initialization and tunnel upgrades count against per-key
