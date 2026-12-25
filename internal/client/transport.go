@@ -44,6 +44,8 @@ type DialOptions struct {
 	UpgradeTimeout time.Duration
 	ResumeTunnelID string
 	ResumeToken    string
+
+	endpointDial *endpointDialOptions // private injection for loopback fixtures
 }
 
 // Tunnel represents an authenticated, multiplexed yamux connection to agbr-gateway.
@@ -403,29 +405,25 @@ func openRawTransport(ctx context.Context, opts DialOptions) (net.Conn, *exec.Cm
 				Remediation: "Pass a valid https:// or wss:// gateway URL",
 			})
 		}
-		d := &net.Dialer{Timeout: 10 * time.Second}
-		var conn net.Conn
+		var tlsCfg *tls.Config
 		if useTLS {
-			tlsCfg, tlsErr := buildClientTLSConfig(serverName, prof.TLSCAFile, prof.TLSClientCert, prof.TLSClientKey)
-			if tlsErr != nil {
+			tlsCfg, err = buildClientTLSConfig(serverName, prof.TLSCAFile, prof.TLSClientCert, prof.TLSClientKey)
+			if err != nil {
 				return nil, nil, nil, nil, endpointSpec{}, protocol.NewError(protocol.ErrorParams{
 					Layer:       protocol.LayerTransport,
 					Code:        protocol.CodeTunnelClosed,
-					Message:     tlsErr.Error(),
+					Message:     err.Error(),
 					Remediation: "Verify TLS CA / client certificate paths",
 				})
 			}
-			tlsDialer := &tls.Dialer{NetDialer: d, Config: tlsCfg}
-			conn, err = tlsDialer.DialContext(ctx, "tcp", dialAddr)
-		} else {
-			conn, err = d.DialContext(ctx, "tcp", dialAddr)
 		}
+		conn, err := dialHTTPTunnelEndpoint(ctx, spec, dialAddr, tlsCfg, opts.endpointDial)
 		if err != nil {
 			return nil, nil, nil, nil, endpointSpec{}, protocol.NewError(protocol.ErrorParams{
 				Layer:       protocol.LayerTransport,
 				Code:        protocol.CodeTunnelClosed,
-				Message:     fmt.Sprintf("Failed to connect to %s: %v", prof.EndpointURL, err),
-				Remediation: "Verify gateway reachability, DNS, TLS certificate, and GATEWAY_ALLOWED_HOSTS",
+				Message:     fmt.Sprintf("Failed to connect to gateway %s: %v", spec.hostHeader, err),
+				Remediation: "Verify gateway reachability, configured HTTP(S) proxy and NO_PROXY rules, DNS, TLS certificates, and GATEWAY_ALLOWED_HOSTS",
 			})
 		}
 		return conn, nil, nil, nil, spec, nil
