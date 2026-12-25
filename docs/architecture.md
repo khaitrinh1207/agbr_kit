@@ -79,3 +79,26 @@
 4. **Upload Sandbox (`os.OpenRoot`):** Blocks `$HOME`, `/`, and drive roots (`upload_disabled_unsafe_root`), prevents TOCTOU/symlink escapes, and denies secret patterns (`.env*`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.ssh`, `.aws`, `.kube`, `.docker`, `.gnupg`, `.git`, `.npmrc`, `.netrc`, `.agbr`, `*credentials*`).
 5. **Keystore Isolation, Scopes, Expiration & Hot Reload:** `keys.json` (`0600`) mounts read-only inside `agbr-gateway` only (never `agbr-browser`). Keys support optional `expiresAt`, rotation `graceUntil` windows, and fine-grained `scopes` (`allowDirectHttp`, `allowModeB`, `allowLocalPorts`, `allowedModes`, `maxTunnels`, `maxDirectSessions`). Atomic rotation/revocation/expiry reloads within 2 s and immediately disconnects revoked/expired tunnels and HTTP sessions.
 6. **Single-Tenant Trust Boundary:** Deploy one agbr-kit instance per trust boundary; `agbr-internal`, `cap_drop: [ALL]`, non-root `UID 1002`, and `chrome-seccomp.json` provide defense in depth.
+
+### Sandboxed renderer readiness (Linux server)
+
+The browser's private IPC `/internal/live` is cheap liveness, not browser capability.
+`/internal/health` and gateway `/health` use a cached startup safety check and return 503
+while it is pending or blocked. The startup probe explicitly requests the Chromium
+sandbox and checks the browser's own sandbox verdict plus an offline renderer fixture.
+Cold pools temporarily launch one worker; warm pools reuse one. Polls never launch
+browsers. Readiness is startup evidence, not continuous egress or isolation audit.
+Use matching browser/gateway images; missing readiness means not tested. On failure,
+inspect browser logs and supported host/container settings before restarting. Never
+disable renderer sandboxing to bypass a blocked check.
+
+### Atomic admission and tool mode scopes
+
+Pending direct session initialization and tunnel upgrades count against per-key
+active quotas. A dormant resumable tunnel keeps its slot and key identity;
+transferring its slot to an in-progress resume is atomic. Failed attempts release
+their reservations. The gateway overwrites private `X-AGBR-Allowed-Modes` from
+authenticated key scopes. The browser validates the actual effective mode
+before allocating sessions and before tool calls. Keep gateway/browser images
+matched and the private IPC inaccessible to untrusted clients. mTLS guards both
+direct MCP and file transfers when enabled.

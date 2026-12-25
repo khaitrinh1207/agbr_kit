@@ -8,9 +8,12 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { AdmissionController } from "./admission.mjs";
+import { actionJournalConfig, openActionJournal } from "./action-journal.mjs";
 import { ERROR_CODES, LAYERS, StructuredError, sendJson, sendJsonResponse, sendStructuredError } from "./errors.mjs";
 import { FileStagingStore } from "./files.mjs";
 import { McpHost } from "./mcp-host.mjs";
+import { captureHumanWrite } from "./codemode/writer-lease.mjs";
+import { resolveActiveTab, tabIdentity } from "./session-tabs.mjs";
 import { LoopbackTrustStore } from "./nss.mjs";
 import { WorkerPool } from "./pool.mjs";
 import { acceptWebSocket, attachSessionStream } from "./stream.mjs";
@@ -93,8 +96,52 @@ export function createBrowserServer(options = {}) {
       getWorkingSetPct: () => admission.snapshot().memoryWorkingSetPct,
     });
   const mcpHost = options.mcpHost || new McpHost({ admission, pool, files });
+  let journalStartup = null;
+  let actionJournal = null;
+  function initializeJournal() {
+    if (!journalStartup) {
+      journalStartup = Promise.resolve().then(() => openActionJournal(options.actionJournalOptions ?? actionJournalConfig()))
+        .then(store => {
+          actionJournal = store;
+          if (store) mcpHost.actionJournal = store;
+          return store;
+        });
+    }
+    return journalStartup;
+  }
+  async function closeJournal() {
+    if (journalStartup) await journalStartup.catch(() => {});
+    const store = actionJournal;
+    actionJournal = null;
+    if (store && mcpHost.actionJournal === store) mcpHost.actionJournal = null;
+    await store?.close().catch(() => {});
+  }
   let caSyncChain = Promise.resolve();
   let drainedFingerprint = "";
+
+  let browserReadiness = { state: "not_tested" };
+  let startupCheck;
+  function initializeReadiness() {
+    if (startupCheck) return startupCheck;
+    browserReadiness = { state: "checking" };
+    startupCheck = Promise.resolve().then(() => pool.startVerified()).then(
+      () => { browserReadiness = { state: "ready", checkedAt: new Date().toISOString() }; },
+      (err) => {
+        const known = ["sandbox_disabled", "sandbox_not_tested", "sandbox_launch_failed", "sandbox_unverified", "renderer_failed"];
+        const reason = known.includes(err?.reason) ? err.reason : "worker_launch_failed";
+        browserReadiness = { state: "blocked", reason, checkedAt: new Date().toISOString() };
+        console.error("[agbr-browser] renderer preflight blocked:", reason);
+      }
+    );
+    return startupCheck;
+  }
+  function unavailable() {
+    return new StructuredError({
+      layer: LAYERS.BROWSER, code: ERROR_CODES.WORKER_LAUNCH_FAILED, httpStatus: 503,
+      message: "Sandboxed renderer is not ready",
+      remediation: "Inspect server /health browserReadiness and compatible host settings before restart",
+    });
+  }
 
   function buildHealthPayload() {
     const snap = admission.snapshot();
@@ -110,7 +157,8 @@ export function createBrowserServer(options = {}) {
       workers.draining = poolStats.draining;
     }
     const payload = {
-      ok: true,
+      ok: browserReadiness.state === "ready",
+      browserReadiness: { ...browserReadiness },
       protocolVersion: PROTOCOL_VERSION,
       serverVersion: SERVER_VERSION,
       playwrightVersion: PLAYWRIGHT_VERSION,
@@ -194,9 +242,16 @@ export function createBrowserServer(options = {}) {
     }
 
     if (req.method === "GET" && pathname === "/internal/health") {
-      sendJson(res, 200, buildHealthPayload());
+      const health = buildHealthPayload();
+      sendJson(res, health.ok ? 200 : 503, health);
       return;
     }
+
+    if (req.method === "GET" && pathname === "/internal/live") {
+      sendJson(res, 200, { live: true });
+      return;
+    }
+    if (browserReadiness.state !== "ready") throw unavailable();
 
     if (req.method === "POST" && pathname === "/internal/loopback-ca") {
       const body = await readJsonBody(req, { maxBytes: 64 * 1024, emptyValue: {} });
@@ -365,47 +420,44 @@ export function createBrowserServer(options = {}) {
           httpStatus: 409,
         });
       }
+      const currentHumanPage = () => resolveActiveTab(session, session.context, { human: true }).page;
+      const activePg = currentHumanPage();
+      const guard = captureHumanWrite(session, viewerId || session.takeover.viewerId, activePg, currentHumanPage);
+      // Staging is non-mutating for the browser; revalidate claim and tab *after* the upload.
       const entry = await files.stageUploadRequest(req, sessionId);
       let attached = false;
       let via = "staged";
-      const streamChooser = session.activeStream?.consumePendingFileChooser?.() || null;
-      const cmChooser =
-        !streamChooser &&
-        session.codeModeSession?.pendingFileChooser &&
-        !session.codeModeSession.pendingFileChooser.page?.isClosed?.()
-          ? session.codeModeSession.pendingFileChooser
-          : null;
-      if (streamChooser?.chooser) {
-        await streamChooser.chooser.setFiles([entry.remotePath]);
-        attached = true;
-        via = "filechooser";
-      } else if (cmChooser?.chooser) {
-        session.codeModeSession.pendingFileChooser = null;
-        await cmChooser.chooser.setFiles([entry.remotePath]);
-        attached = true;
-        via = "filechooser";
-      } else {
-        const activePg =
-          session.activeStream?.getActivePage?.() ||
-          session.context?.pages?.().filter((p) => !p.isClosed?.())[session.activePageIndex || 0] ||
-          null;
-        if (activePg && typeof activePg.locator === "function") {
+      await guard.run(async assertCurrent => {
+        const streamChooser = session.activeStream?.consumePendingFileChooser?.(activePg) || null;
+        const cmChooser =
+          !streamChooser && session.codeModeSession?.pendingFileChooser?.page === activePg &&
+          !activePg?.isClosed?.() ? session.codeModeSession.pendingFileChooser : null;
+        if (streamChooser?.chooser && streamChooser.page === activePg) {
+          assertCurrent();
+          await streamChooser.chooser.setFiles([entry.remotePath]);
+          attached = true; via = "filechooser";
+        } else if (cmChooser?.chooser) {
+          assertCurrent();
+          session.codeModeSession.pendingFileChooser = null;
+          await cmChooser.chooser.setFiles([entry.remotePath]);
+          attached = true; via = "filechooser";
+        } else if (activePg && typeof activePg.locator === "function") {
           const focused = activePg.locator('input[type="file"]:focus');
           if ((await focused.count().catch(() => 0)) === 1) {
+            assertCurrent();
             await focused.setInputFiles([entry.remotePath], { timeout: 5_000 });
-            attached = true;
-            via = "focused-input";
+            attached = true; via = "focused-input";
           } else {
             const allInputs = activePg.locator('input[type="file"]');
             const totalInputs = await allInputs.count().catch(() => 0);
             if (totalInputs === 1) {
+              assertCurrent();
               await allInputs.first().setInputFiles([entry.remotePath], { timeout: 5_000 });
-              attached = true;
-              via = "file-input";
+              attached = true; via = "file-input";
             }
           }
         }
-      }
+      });
       mcpHost.touchTakeover(session);
       sendJsonResponse(res, {
         statusCode: 201,
@@ -498,6 +550,10 @@ export function createBrowserServer(options = {}) {
   }
 
   function handleLiveStreamUpgrade(req, socket, head) {
+    if (browserReadiness.state !== "ready") {
+      rejectUpgrade(socket, unavailable(), "Service Unavailable");
+      return;
+    }
     if (hasUnsafeRawPath(req.url)) {
       rejectUpgrade(
         socket,
@@ -615,6 +671,8 @@ export function createBrowserServer(options = {}) {
       viewerId,
       initialPageIndex,
       isTakeoverHeld: (vid) => Boolean(session.takeover.active && session.takeover.ready && session.takeover.viewerId === vid),
+      captureWrite: (page) => captureHumanWrite(session, viewerId, page, () => session.activeStream?.getActivePage?.() ?? null),
+      describeTab: (page) => tabIdentity(session, session.context, page),
       onTakeoverControl: (active, vid) => mcpHost.setTakeover(session.id, clientId, { active, viewerId: vid }),
       onInputActivity: () => {
         const now = Date.now();
@@ -629,10 +687,11 @@ export function createBrowserServer(options = {}) {
       getActionHistory: () => session.actionHistory || [],
       onDispose: () => {
         if (session.activeStream === streamHandle) {
+          if (session.takeover.active && session.takeover.viewerId === viewerId) {
+            // releaseTakeover captures the human page synchronously before stream is removed.
+            void mcpHost.releaseTakeover(session, "viewer_disconnected");
+          }
           session.activeStream = null;
-        }
-        if (session.takeover.active && session.takeover.viewerId === viewerId) {
-          void mcpHost.releaseTakeover(session, "viewer_disconnected");
         }
       },
     });
@@ -647,32 +706,39 @@ export function createBrowserServer(options = {}) {
   server.on("upgrade", handleLiveStreamUpgrade);
 
   async function start() {
-    files.sweepOrphans();
     try {
-      const loadRes = trustStore.loadFromFile(loopbackCaPath);
-      if (loadRes?.loaded && loadRes?.fingerprint) {
-        drainedFingerprint = loadRes.fingerprint;
+      await initializeJournal();
+      files.sweepOrphans();
+      try {
+        const loadRes = trustStore.loadFromFile(loopbackCaPath);
+        if (loadRes?.loaded && loadRes?.fingerprint) {
+          drainedFingerprint = loadRes.fingerprint;
+        }
+      } catch (err) {
+        console.error("[agbr-browser] warning: failed loading initial loopback CA PEM:", err);
       }
-    } catch (err) {
-      console.error("[agbr-browser] warning: failed loading initial loopback CA PEM:", err);
+      fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o2770 });
+      try {
+        fs.unlinkSync(socketPath);
+      } catch {
+        /* ignore missing stale socket */
+      }
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, resolve);
+      });
+      fs.chmodSync(socketPath, 0o660);
+      await initializeReadiness();
+      return { socketPath };
+    } catch (error) {
+      await closeJournal();
+      throw error;
     }
-    await pool.start();
-    fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o2770 });
-    try {
-      fs.unlinkSync(socketPath);
-    } catch {
-      /* ignore missing stale socket */
-    }
-    await new Promise((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(socketPath, resolve);
-    });
-    fs.chmodSync(socketPath, 0o660);
-    return { socketPath };
   }
 
   async function close() {
-    await mcpHost.close();
+    try { await mcpHost.close(); }
+    finally { await closeJournal(); }
     admission.close();
     await pool.close();
     server.closeIdleConnections?.();
@@ -698,7 +764,7 @@ export function createBrowserServer(options = {}) {
     }
   }
 
-  return { server, start, close, admission, pool, files, mcpHost, trustStore, buildHealthPayload };
+  return { server, start, close, initializeReadiness, initializeJournal, admission, pool, files, mcpHost, trustStore, buildHealthPayload };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -44,6 +44,8 @@ export const ERROR_CODES = Object.freeze({
   DISK_LIMIT_REACHED: "disk_limit_reached",
   QUEUE_FULL: "queue_full",
   QUEUE_TIMEOUT: "queue_timeout",
+  SESSION_BUSY: "session_busy",
+  TAB_GONE: "tab_gone",
   SESSION_NOT_FOUND: "session_not_found",
   HUMAN_TAKEOVER_ACTIVE: "human_takeover_active",
   RESPONSE_TOO_LARGE: "response_too_large",

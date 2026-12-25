@@ -129,6 +129,8 @@ export function attachSessionStream({
   viewerId,
   initialPageIndex = 0,
   isTakeoverHeld = () => true,
+  captureWrite = null,
+  describeTab = null,
   onTakeoverControl = null,
   onInputActivity = null,
   onDispose = null,
@@ -214,6 +216,7 @@ export function attachSessionStream({
   function describePages() {
     return openPages().map((page, idx) => ({
       index: idx,
+      ...(describeTab ? describeTab(page) : {}),
       url: typeof page.url === "function" ? page.url() : "",
       title: pageTitles.get(page) || "",
     }));
@@ -1095,6 +1098,31 @@ export function attachSessionStream({
     }
   }
 
+  function captureStreamWrite(page = activePage) {
+    // Capture before enqueueing, not when a later dispatch finally begins.
+    const assertLocal = () => {
+      if (disposed || suspended || !isTakeoverHeld(viewerId) ||
+          activePage !== page || page?.isClosed?.()) {
+        const error = new Error("Takeover or tab changed; action did not start");
+        error.code = ERROR_CODES.HUMAN_TAKEOVER_ACTIVE;
+        throw error;
+      }
+    };
+    try {
+      assertLocal();
+      const guard = captureWrite?.(page);
+      return {
+        run: async operation => {
+          assertLocal();
+          if (!guard) return operation(assertLocal);
+          return guard.run(assertCurrent => operation(() => { assertLocal(); assertCurrent(); }));
+        },
+      };
+    } catch (error) {
+      return { run: () => Promise.reject(error) };
+    }
+  }
+
   async function handleSetViewport(msg) {
     const replyId = msg.id ?? null;
     if (!isTakeoverHeld(viewerId)) {
@@ -1117,8 +1145,14 @@ export function attachSessionStream({
     const height = clampInt(msg.height, { min: 240, max: 2160, fallback: 800 });
     try {
       notifyInputActivityThrottled();
-      await activePage.setViewportSize({ width, height });
-      getTakeoverJournal?.()?.recordViewport(width, height);
+      const target = activePage;
+      const guard = captureStreamWrite(target);
+      const journal = getTakeoverJournal?.();
+      await guard.run(async assertCurrent => {
+        assertCurrent();
+        await target.setViewportSize({ width, height });
+        journal?.recordViewport(width, height);
+      });
       if (!disposed && !clientWs.closed) {
         clientWs.sendJson({ type: "viewportChanged", id: replyId, width, height, error: null });
       }
@@ -1343,22 +1377,20 @@ export function attachSessionStream({
     });
   }
 
-  async function attachToPage(requestedIndex) {
+  async function attachToPage(requestedIndex, pinnedPage = undefined) {
     if (disposed || suspended) return;
-    const myGen = ++attachGeneration;
-    pageFramesSent = 0;
-    await detachCurrentCdp();
-    if (disposed || suspended || myGen !== attachGeneration) return;
-
     const pages = openPages();
     for (const p of pages) trackBackgroundPage(p);
     if (pages.length === 0) {
       cleanup("No open pages in session");
       return;
     }
-    const idx = Math.max(0, Math.min(pages.length - 1, Number(requestedIndex) || 0));
-    const targetPage = pages[idx];
-
+    const targetPage = pinnedPage ?? pages[Math.max(0, Math.min(pages.length - 1, Number(requestedIndex) || 0))];
+    const myGen = ++attachGeneration;
+    pageFramesSent = 0;
+    await detachCurrentCdp();
+    if (disposed || suspended || myGen !== attachGeneration) return;
+    if (!openPages().includes(targetPage)) return;
     let session;
     try {
       session = await context.newCDPSession(targetPage);
@@ -1366,12 +1398,13 @@ export function attachSessionStream({
       if (myGen === attachGeneration && !suspended) cleanup("Failed to attach CDPSession");
       return;
     }
-    if (disposed || suspended || myGen !== attachGeneration) {
+    const currentIndex = openPages().indexOf(targetPage);
+    if (disposed || suspended || myGen !== attachGeneration || currentIndex < 0) {
       await session.detach?.().catch(() => {});
       return;
     }
     activePage = targetPage;
-    activePageIndex = idx;
+    activePageIndex = currentIndex;
     cdpSession = session;
     supportsExtendedScreencast = true;
     bindCdpEvents(session);
@@ -1518,7 +1551,7 @@ export function attachSessionStream({
     }
   }
 
-  async function ensureClipboardPermissions(origin) {
+  async function ensureClipboardPermissions(origin, assertCurrent = () => {}) {
     if (!origin || !context || !cdpSession) return false;
     let origins = grantedClipboardOrigins.get(context);
     if (!origins) {
@@ -1532,28 +1565,29 @@ export function attachSessionStream({
       // Grant both sanitized (allowWithoutSanitization: false, checked by navigator.clipboard.writeText)
       // and unsanitized clipboard-write alongside clipboard-read.
       const browserContextId = await resolveBrowserContextId();
+      assertCurrent();
+      const currentCdp = cdpSession;
+      if (!currentCdp) return false;
       const base = browserContextId ? { origin, browserContextId } : { origin };
-      await withTimeout(
-        Promise.all([
-          cdpSession.send("Browser.setPermission", {
+      // Retain the raw context mutation until every permission RPC settles.
+      const results = await Promise.allSettled([
+          currentCdp.send("Browser.setPermission", {
             permission: { name: "clipboard-read", allowWithoutSanitization: true },
             setting: "granted",
             ...base,
           }),
-          cdpSession.send("Browser.setPermission", {
+          currentCdp.send("Browser.setPermission", {
             permission: { name: "clipboard-write", allowWithoutSanitization: false },
             setting: "granted",
             ...base,
           }),
-          cdpSession.send("Browser.setPermission", {
+          currentCdp.send("Browser.setPermission", {
             permission: { name: "clipboard-write", allowWithoutSanitization: true },
             setting: "granted",
             ...base,
           }),
-        ]),
-        CLIPBOARD_TIMEOUT_MS,
-        null
-      );
+        ]);
+      if (results.some(r => r.status === "rejected")) return false;
       origins.add(origin);
       return true;
     } catch {
@@ -1611,10 +1645,11 @@ export function attachSessionStream({
     }
   }
 
-  async function readRemoteClipboard(page, origin) {
+  async function readRemoteClipboard(page, origin, assertCurrent = () => {}) {
     if (!origin || !page || typeof page.evaluate !== "function") return null;
-    await ensureClipboardPermissions(origin);
+    await ensureClipboardPermissions(origin, assertCurrent);
     try {
+      assertCurrent();
       const val = await withTimeout(
         page.evaluate(async () => {
           if (!window.isSecureContext || !navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
@@ -1631,21 +1666,18 @@ export function attachSessionStream({
     }
   }
 
-  async function writeRemoteClipboard(page, origin, text) {
+  async function writeRemoteClipboard(page, origin, text, assertCurrent = () => {}) {
     if (!origin || !page || typeof page.evaluate !== "function") return false;
-    await ensureClipboardPermissions(origin);
+    await ensureClipboardPermissions(origin, assertCurrent);
     try {
-      const ok = await withTimeout(
-        page.evaluate(async (value) => {
+      assertCurrent();
+      const ok = await page.evaluate(async (value) => {
           if (!window.isSecureContext || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
             return false;
           }
           await navigator.clipboard.writeText(value);
           return true;
-        }, text),
-        CLIPBOARD_TIMEOUT_MS,
-        false
-      );
+        }, text);
       return Boolean(ok);
     } catch {
       return false;
@@ -1660,17 +1692,20 @@ export function attachSessionStream({
     const origin = parseHttpOrigin(pageUrl);
     if (!origin || typeof targetPage?.evaluate !== "function") return;
     const seq = clipboardSyncSeq;
+    const guard = captureStreamWrite(targetPage);
     clipboardSyncTimer = setTimeout(() => {
       clipboardSyncTimer = null;
       if (seq !== clipboardSyncSeq || disposed || suspended || activePage !== targetPage || !isTakeoverHeld(viewerId) || clientWs.closed) return;
-      void readRemoteClipboard(targetPage, origin).then((clipText) => {
+      void guard.run(async assertCurrent => {
+        const clipText = await readRemoteClipboard(targetPage, origin, assertCurrent);
+        assertCurrent();
         if (seq !== clipboardSyncSeq || disposed || suspended || activePage !== targetPage || !isTakeoverHeld(viewerId) || clientWs.closed) return;
         if (typeof clipText === "string" && clipText.length > 0 && clipText !== lastRemoteClipboardText) {
           lastRemoteClipboardText = clipText;
           clipboardSeeded = true;
           clientWs.sendJson({ type: "clipboardSync", text: clipText });
         }
-      });
+      }).catch(() => {});
     }, POST_CLICK_CLIPBOARD_SYNC_DELAY_MS);
     clipboardSyncTimer.unref?.();
   }
@@ -1711,7 +1746,8 @@ export function attachSessionStream({
     inputWakePending = true;
     notifyInputActivityThrottled();
     cancelPostClickClipboardSync();
-    enqueueCdpDispatch(async () => {
+    const guard = captureStreamWrite();
+    enqueueCdpDispatch(() => guard.run(async assertCurrent => {
       if (disposed || clientWs.closed) return;
       if (!isTakeoverHeld(viewerId)) {
         if (replyId !== null) {
@@ -1726,17 +1762,20 @@ export function attachSessionStream({
         return;
       }
       await lastCdpInputPromise;
+      assertCurrent();
       cancelPostClickClipboardSync();
       if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
       const targetPage = activePage;
       getTakeoverJournal?.()?.noteInputActivity(targetPage, { method: "Input.insertText" });
       const pageUrl = typeof targetPage?.url === "function" ? targetPage.url() : "";
       const origin = parseHttpOrigin(pageUrl);
-      const wroteClip = await writeRemoteClipboard(targetPage, origin, text);
+      const wroteClip = await writeRemoteClipboard(targetPage, origin, text, assertCurrent);
       if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
+      assertCurrent();
       if (wroteClip) {
         lastRemoteClipboardText = text;
         clipboardSeeded = true;
+        assertCurrent();
         await sendCdp("Input.dispatchKeyEvent", {
           type: "rawKeyDown",
           key: "v",
@@ -1745,6 +1784,7 @@ export function attachSessionStream({
           modifiers: 2,
           commands: ["Paste"],
         });
+        assertCurrent();
         await sendCdp("Input.dispatchKeyEvent", {
           type: "keyUp",
           key: "v",
@@ -1756,9 +1796,9 @@ export function attachSessionStream({
         let handled = false;
         if (targetPage && typeof targetPage.evaluate === "function") {
           try {
+            assertCurrent();
             handled = Boolean(
-              await withTimeout(
-                targetPage.evaluate((value) => {
+              await targetPage.evaluate((value) => {
                   let doc = document;
                   let el = doc.activeElement;
                   while (el) {
@@ -1787,23 +1827,26 @@ export function attachSessionStream({
                   dt.setData("text/plain", value);
                   const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
                   return !target.dispatchEvent(ev);
-                }, text),
-                800,
-                false
-              )
+                }, text)
             );
           } catch {
             handled = false;
           }
         }
         if (!handled && !disposed && isTakeoverHeld(viewerId)) {
+          assertCurrent();
           await sendCdp("Input.insertText", { text });
         }
       }
       if (!disposed && !clientWs.closed && replyId !== null) {
         clientWs.sendJson({ type: "clipboardResult", id: replyId, op: "paste", ok: true, error: null });
       }
-    });
+    }).catch(err => {
+      if (replyId !== null && !disposed && !clientWs.closed) {
+        clientWs.sendJson({ type: "clipboardResult", id: replyId, op: "paste", ok: false,
+          error: { code: err.code || ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: err.message } });
+      }
+    }));
   }
 
   function handleClipboardCopy(msg) {
@@ -1822,7 +1865,8 @@ export function attachSessionStream({
     inputWakePending = true;
     notifyInputActivityThrottled();
     cancelPostClickClipboardSync();
-    enqueueCdpDispatch(async () => {
+    const guard = captureStreamWrite();
+    enqueueCdpDispatch(() => guard.run(async assertCurrent => {
       if (disposed || clientWs.closed) return;
       if (!isTakeoverHeld(viewerId)) {
         clientWs.sendJson({
@@ -1835,6 +1879,7 @@ export function attachSessionStream({
         return;
       }
       await lastCdpInputPromise;
+      assertCurrent();
       cancelPostClickClipboardSync();
       if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
       const targetPage = activePage;
@@ -1842,11 +1887,12 @@ export function attachSessionStream({
       if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
       const pageUrl = typeof targetPage?.url === "function" ? targetPage.url() : "";
       const origin = parseHttpOrigin(pageUrl);
-      const beforeClip = origin ? await readRemoteClipboard(targetPage, origin) : null;
+      const beforeClip = origin ? await readRemoteClipboard(targetPage, origin, assertCurrent) : null;
       if (disposed || clientWs.closed || !isTakeoverHeld(viewerId)) return;
       const key = cut ? "x" : "c";
       const code = cut ? "KeyX" : "KeyC";
       const vk = cut ? 88 : 67;
+      assertCurrent();
       await sendCdp("Input.dispatchKeyEvent", {
         type: "rawKeyDown",
         key,
@@ -1855,6 +1901,7 @@ export function attachSessionStream({
         modifiers: 2,
         commands: [cut ? "Cut" : "Copy"],
       });
+      assertCurrent();
       await sendCdp("Input.dispatchKeyEvent", {
         type: "keyUp",
         key,
@@ -1869,7 +1916,7 @@ export function attachSessionStream({
           modifiers: 2,
         });
       }
-      const afterClip = origin ? await readRemoteClipboard(targetPage, origin) : null;
+      const afterClip = origin ? await readRemoteClipboard(targetPage, origin, assertCurrent) : null;
       const clipChanged = typeof afterClip === "string" && afterClip !== beforeClip;
       let text = "";
       if (clipChanged) {
@@ -1890,7 +1937,11 @@ export function attachSessionStream({
           error: null,
         });
       }
-    });
+    }).catch(err => {
+      if (!disposed && !clientWs.closed) clientWs.sendJson({ type: "clipboardData",
+        id: replyId, op: cut ? "cut" : "copy", text: "",
+        error: { code: err.code || ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: err.message } });
+    }));
   }
 
   function enqueueCdpDispatch(fn) {
@@ -1955,7 +2006,7 @@ export function attachSessionStream({
           const pages = openPages();
           const idx = Math.max(0, Math.min(pages.length - 1, Number(msg.pageIndex) || 0));
           const targetPg = pages[idx];
-          journal?.recordTabEvent("switched", typeof targetPg?.url === "function" ? targetPg.url() : "", idx);
+          journal?.recordTabEvent("switched", typeof targetPg?.url === "function" ? targetPg.url() : "", idx, targetPg);
         }
         void attachToPage(msg.pageIndex);
       }
@@ -2000,8 +2051,12 @@ export function attachSessionStream({
         }
         try {
           notifyInputActivityThrottled();
+          const guard = captureStreamWrite();
+          await guard.run(async assertCurrent => {
           const curVp = typeof activePage?.viewportSize === "function" ? activePage.viewportSize() : null;
-          const next = await context.newPage();
+          const targetContext = context;
+          assertCurrent();
+          const next = await targetContext.newPage();
           if (next.isClosed?.()) {
             clientWs.sendJson({
               type: "pageCreated",
@@ -2010,15 +2065,19 @@ export function attachSessionStream({
             });
             return;
           }
+          assertCurrent();
           await next.setViewportSize?.(curVp || { width: 1280, height: 800 }).catch(() => {});
           trackBackgroundPage(next);
           if (typeof msg.url === "string" && /^https?:\/\//i.test(msg.url.trim())) {
+            assertCurrent();
             await next.goto(msg.url.trim(), { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
           }
           const updated = openPages();
-          const idx = Math.max(0, updated.indexOf(next));
-          getTakeoverJournal?.()?.recordTabEvent("opened", typeof next.url === "function" ? next.url() : "", idx);
-          await attachToPage(idx);
+          const idx = updated.indexOf(next);
+          assertCurrent();
+          if (idx < 0) throw new Error("New tab closed before it could be selected");
+          getTakeoverJournal?.()?.recordTabEvent("opened", typeof next.url === "function" ? next.url() : "", idx, next);
+          await attachToPage(idx, next);
           if (!disposed && !clientWs.closed) {
             clientWs.sendJson({
               type: "pageCreated",
@@ -2028,6 +2087,7 @@ export function attachSessionStream({
               error: null,
             });
           }
+          });
         } catch (err) {
           if (!disposed && !clientWs.closed) {
             clientWs.sendJson({
@@ -2069,8 +2129,14 @@ export function attachSessionStream({
           notifyInputActivityThrottled();
           const target = pages[idx];
           const closedUrl = typeof target.url === "function" ? target.url() : "";
-          getTakeoverJournal?.()?.recordTabEvent("closed", closedUrl, idx);
-          await target.close();
+          const guard = captureStreamWrite();
+          const journal = getTakeoverJournal?.();
+          await guard.run(async assertCurrent => {
+            assertCurrent();
+            if (!openPages().includes(target)) throw new Error("Selected tab no longer exists");
+            await target.close();
+            journal?.recordTabEvent("closed", closedUrl, idx, target);
+          });
           if (!disposed && !clientWs.closed) {
             clientWs.sendJson({
               type: "pageClosed",
@@ -2259,77 +2325,59 @@ export function attachSessionStream({
         !isReadOnly &&
         (isLeftPress || isToolbarNav || (isKeyDown && (params.key === "Tab" || params.key === "Enter")));
 
+      const requestedPage = activePage;
+      const guard = isReadOnly ? null : captureStreamWrite(requestedPage);
       enqueueCdpDispatch(() => {
         if (disposed) return;
-        const rejectQueuedTakeover = () => {
-          if (msg.id !== null && msg.id !== undefined) {
+        const rejectQueuedTakeover = err => {
+          if (!disposed && msg.id !== null && msg.id !== undefined) {
             clientWs.sendJson({
-              type: "cdpResult",
-              id: msg.id,
-              result: null,
-              error: { code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE, message: "Take control before dispatching input" },
+              type: "cdpResult", id: msg.id, result: null,
+              error: { code: err?.code || ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
+                message: err?.message || "Takeover or tab changed before dispatch" },
             });
           }
         };
-        if (!isReadOnly && !isTakeoverHeld(viewerId)) {
-          rejectQueuedTakeover();
-          return;
-        }
-        const dispatchNow = () => {
-          const journal = !isReadOnly ? getTakeoverJournal?.() : null;
-          if (journal) {
-            if (isLeftPress) {
-              journal.recordClickAt(activePage, params.x, params.y);
-            } else if (msg.method === "Input.insertText" || isKeyDown) {
-              journal.noteInputActivity(activePage, { method: msg.method, key: params.key, modifiers: params.modifiers });
-            } else if (isToolbarNav) {
-              journal.recordToolbarNavigation(msg.method, params.url || "");
-            }
-          }
+        if (isReadOnly) {
+          if (activePage !== requestedPage) { rejectQueuedTakeover(); return; }
           void sendCdp(msg.method, params, msg.id ?? null);
-          if (isLeftRelease || isActivateKeyUp) {
-            schedulePostClickClipboardSync();
-          }
-        };
-        const journal = !isReadOnly ? getTakeoverJournal?.() : null;
-        const needsSeed = Boolean(isLeftPress && !clipboardSeeded && activePage);
-        const needsFlush = Boolean(
-          journal &&
-          isFocusChangingInput &&
-          journal.activeInputDirty &&
-          typeof journal.flushActiveInputBounded === "function"
-        );
-        if (!needsSeed && !needsFlush) {
-          dispatchNow();
           return;
         }
-        return (async () => {
-          // Seed clipboard baseline strictly BEFORE the very first left-click dispatches so an immediate
-          // click on an in-page "Copy" button never races with the baseline read.
+        const journal = getTakeoverJournal?.();
+        const needsSeed = Boolean(isLeftPress && !clipboardSeeded && requestedPage);
+        const needsFlush = Boolean(journal && isFocusChangingInput && journal.activeInputDirty &&
+          typeof journal.flushActiveInputBounded === "function");
+        const raw = guard.run(async assertCurrent => {
+          assertCurrent();
           if (needsSeed) {
             clipboardSeeded = true;
-            const pageUrl = typeof activePage?.url === "function" ? activePage.url() : "";
+            const pageUrl = typeof requestedPage?.url === "function" ? requestedPage.url() : "";
             const origin = parseHttpOrigin(pageUrl);
             if (origin) {
-              const val = await readRemoteClipboard(activePage, origin);
-              if (typeof val === "string" && !lastRemoteClipboardText) {
-                lastRemoteClipboardText = val;
-              }
+              const val = await readRemoteClipboard(requestedPage, origin, assertCurrent);
+              if (typeof val === "string" && !lastRemoteClipboardText) lastRemoteClipboardText = val;
             }
-            if (disposed || !isTakeoverHeld(viewerId)) {
-              if (!disposed) rejectQueuedTakeover();
-              return;
-            }
+            assertCurrent();
           }
           if (needsFlush) {
-            await journal.flushActiveInputBounded(activePage, PRE_CLICK_FLUSH_MS);
-            if (disposed || (!isReadOnly && !isTakeoverHeld(viewerId))) {
-              if (!disposed) rejectQueuedTakeover();
-              return;
-            }
+            await journal.flushActiveInputBounded(requestedPage, PRE_CLICK_FLUSH_MS);
+            assertCurrent();
           }
-          dispatchNow();
-        })();
+          if (journal) {
+            if (isLeftPress) journal.recordClickAt(requestedPage, params.x, params.y);
+            else if (msg.method === "Input.insertText" || isKeyDown) {
+              journal.noteInputActivity(requestedPage, { method: msg.method, key: params.key, modifiers: params.modifiers });
+            } else if (isToolbarNav) journal.recordToolbarNavigation(msg.method, params.url || "");
+          }
+          assertCurrent();
+          const pending = sendCdp(msg.method, params, msg.id ?? null);
+          if (isLeftRelease || isActivateKeyUp) schedulePostClickClipboardSync();
+          // HTTP/WS control may change before this settles. The writer lease remains held.
+          await pending;
+        }).catch(rejectQueuedTakeover);
+        if (needsSeed || needsFlush) return raw;
+        // Normal CDP commands are sent synchronously in order; overlapping raw
+        // sends share the same human epoch's writer lease until all have settled.
       });
     }
   });
@@ -2373,34 +2421,33 @@ export function attachSessionStream({
         });
       }
     },
-    consumePendingFileChooser() {
+    consumePendingFileChooser(expectedPage = undefined) {
       if (!pendingFileChooser || pendingFileChooser.page?.isClosed?.()) {
         pendingFileChooser = null;
         return null;
       }
+      if (expectedPage !== undefined && pendingFileChooser.page !== expectedPage) return null;
       const out = pendingFileChooser;
       pendingFileChooser = null;
       return out;
     },
     // Moves the screencast to the tab the agent made active (newTab/switchTab/closeTab/waitForPopup),
     // unless a human holds Takeover, who then owns tab selection.
-    followPage(requestedIndex) {
+    followPage(requestedIndex, pinnedPage = undefined) {
       if (disposed || suspended || isTakeoverHeld(viewerId)) return Promise.resolve();
-      const target = openPages()[Number(requestedIndex)];
+      const target = pinnedPage ?? openPages()[Number(requestedIndex)];
       // Compare with an in-flight follow first: activePage only changes once the CDP attach resolves.
       if (!target || target === (followTarget || activePage)) return Promise.resolve();
       followTarget = target;
-      return attachToPage(requestedIndex).finally(() => {
+      return attachToPage(requestedIndex, target).finally(() => {
         if (followTarget === target) followTarget = null;
       });
     },
     getActivePage() {
-      if (activePage && !activePage.isClosed?.()) return activePage;
-      const pages = openPages();
-      return pages[Math.min(activePageIndex, Math.max(0, pages.length - 1))] || null;
+      return activePage && !activePage.isClosed?.() && openPages().includes(activePage) ? activePage : null;
     },
     get activePageIndex() {
-      return activePageIndex;
+      return openPages().indexOf(activePage);
     },
     get viewerId() {
       return viewerId;

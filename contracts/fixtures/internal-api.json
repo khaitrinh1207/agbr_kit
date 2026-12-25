@@ -5,6 +5,7 @@
     "X-AGBR-Tunnel-Id",
     "X-AGBR-Proxy-Url",
     "X-AGBR-Has-Local-Ports",
+    "X-AGBR-Allowed-Modes",
     "Mcp-Session-Id",
     "X-AGBR-Downloads",
     "X-AGBR-Filename",

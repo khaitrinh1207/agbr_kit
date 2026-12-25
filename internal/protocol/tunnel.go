@@ -33,6 +33,7 @@ const (
 	HeaderCorrelationID   = "X-AGBR-Correlation-Id"
 	HeaderProxyURL        = "X-AGBR-Proxy-Url"
 	HeaderHasLocalPorts   = "X-AGBR-Has-Local-Ports"
+	HeaderAllowedModes    = "X-AGBR-Allowed-Modes"
 	HeaderMcpSessionID    = "Mcp-Session-Id"
 	HeaderDownloads       = "X-AGBR-Downloads"
 	HeaderFilename        = "X-AGBR-Filename"
@@ -54,6 +55,7 @@ var TrustedHeaders = []string{
 	HeaderTunnelID,
 	HeaderProxyURL,
 	HeaderHasLocalPorts,
+	HeaderAllowedModes,
 	HeaderMcpSessionID,
 	HeaderDownloads,
 	HeaderFilename,
@@ -244,15 +246,39 @@ type HealthThresholds struct {
 	MaxSessions        *int `json:"maxSessions,omitempty"`
 }
 
-// HealthCodeMode reports QuickJS worker pool metrics for Code Mode.
+// HealthDiagnosticTiming reports opt-in fixed-bucket aggregate durations.
+type HealthDiagnosticTiming struct {
+	Count         uint64    `json:"count"`
+	SumMs         float64   `json:"sumMs"`
+	MaxMs         float64   `json:"maxMs"`
+	BucketUpperMs []float64 `json:"bucketUpperMs"`
+	BucketCounts  []uint64  `json:"bucketCounts"`
+}
+
+// HealthCodeMode reports QuickJS worker pool metrics.
 type HealthCodeMode struct {
-	Total  int `json:"total"`
-	Idle   int `json:"idle"`
-	Queued int `json:"queued"`
+	Total           int                               `json:"total"`
+	Idle            int                               `json:"idle"`
+	Queued          int                               `json:"queued"`
+	DiagnosticEpoch string                            `json:"diagnosticEpoch,omitempty"`
+	ReadyContexts   *int                              `json:"readyContexts,omitempty"`
+	Timings         map[string]HealthDiagnosticTiming `json:"timings,omitempty"`
+}
+
+// BrowserReadiness reports cached sandboxed renderer startup evidence. Missing means not tested.
+type BrowserReadiness struct {
+	State     string `json:"state"`
+	Reason    string `json:"reason,omitempty"`
+	CheckedAt string `json:"checkedAt,omitempty"`
+}
+
+func (h *HealthResponse) RendererReady() bool {
+	return h != nil && h.OK && h.BrowserReadiness != nil && h.BrowserReadiness.State == "ready"
 }
 
 // HealthResponse is returned by GET /health and GET /internal/health.
 type HealthResponse struct {
+	BrowserReadiness    *BrowserReadiness `json:"browserReadiness,omitempty"`
 	OK                  bool              `json:"ok"`
 	ProtocolVersion     int               `json:"protocolVersion"`
 	ServerVersion       string            `json:"serverVersion"`
@@ -307,27 +333,27 @@ type LiveLastAction struct {
 
 // LiveSessionSummary describes a session returned by GET /api/live/sessions.
 type LiveSessionSummary struct {
-	ID                string            `json:"id"`
-	SessionName       string            `json:"sessionName,omitempty"`
-	AgentName         string            `json:"agentName,omitempty"`
-	AgentVersion      string            `json:"agentVersion,omitempty"`
-	ToolMode          string            `json:"toolMode,omitempty"`
-	Status            string            `json:"status,omitempty"`
-	Running           bool              `json:"running,omitempty"`
-	LastAction        *LiveLastAction   `json:"lastAction,omitempty"`
-	CreatedAt         string            `json:"createdAt"`
-	LastActiveAt      string            `json:"lastActiveAt"`
-	ExpiresAt         string            `json:"expiresAt,omitempty"`
-	ViewerPinned      bool              `json:"viewerPinned,omitempty"`
+	ID                 string            `json:"id"`
+	SessionName        string            `json:"sessionName,omitempty"`
+	AgentName          string            `json:"agentName,omitempty"`
+	AgentVersion       string            `json:"agentVersion,omitempty"`
+	ToolMode           string            `json:"toolMode,omitempty"`
+	Status             string            `json:"status,omitempty"`
+	Running            bool              `json:"running,omitempty"`
+	LastAction         *LiveLastAction   `json:"lastAction,omitempty"`
+	CreatedAt          string            `json:"createdAt"`
+	LastActiveAt       string            `json:"lastActiveAt"`
+	ExpiresAt          string            `json:"expiresAt,omitempty"`
+	ViewerPinned       bool              `json:"viewerPinned,omitempty"`
 	ViewerPinnedUntil  string            `json:"viewerPinnedUntil,omitempty"`
 	TakeoverActive     bool              `json:"takeoverActive"`
 	TakeoverWaitActive bool              `json:"takeoverWaitActive,omitempty"`
 	HasContext         bool              `json:"hasContext,omitempty"`
-	StreamActive      bool              `json:"streamActive,omitempty"`
-	HDActive          bool              `json:"hdActive,omitempty"`
-	Viewport          *LiveViewport     `json:"viewport,omitempty"`
-	Pages             []LivePageSummary `json:"pages"`
-	ActivePageIndex   int               `json:"activePageIndex"`
+	StreamActive       bool              `json:"streamActive,omitempty"`
+	HDActive           bool              `json:"hdActive,omitempty"`
+	Viewport           *LiveViewport     `json:"viewport,omitempty"`
+	Pages              []LivePageSummary `json:"pages"`
+	ActivePageIndex    int               `json:"activePageIndex"`
 }
 
 // LiveSessionsResponse is returned by GET /api/live/sessions.

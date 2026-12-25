@@ -69,8 +69,8 @@ func (s *Server) applyDirectCORS(w http.ResponseWriter, r *http.Request) {
 	h.Set("Access-Control-Allow-Origin", origin)
 	h.Add("Vary", "Origin")
 	h.Set("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS")
-	h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id, X-AGBR-Filename")
-	h.Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-AGBR-Downloads")
+	h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-AGBR-Filename")
+	h.Set("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version, X-AGBR-Downloads")
 }
 
 func (s *Server) authenticateBearer(r *http.Request) (auth.KeyRecord, int, *protocol.StructuredError) {
@@ -261,9 +261,10 @@ func (s *Server) handleDirectFiles(w http.ResponseWriter, r *http.Request, sessi
 	}
 
 	revProxy := s.newDirectMCPProxy(directProxySpec{
-		clientID: entry.clientID,
-		tunnelID: entry.tunnelID,
-		proxyURL: entry.proxyURL,
+		clientID:     entry.clientID,
+		tunnelID:     entry.tunnelID,
+		proxyURL:     entry.proxyURL,
+		allowedModes: allowedModesHeader(keyRec),
 		onResponse: func(resp *http.Response) error {
 			if resp.StatusCode == http.StatusNotFound && isUpload {
 				s.dropDirectSession(sessionID, entry.tunnelID)
@@ -310,9 +311,10 @@ func (s *Server) handleDirectMCPPost(w http.ResponseWriter, r *http.Request, key
 	}
 
 	revProxy := s.newDirectMCPProxy(directProxySpec{
-		clientID: entry.clientID,
-		tunnelID: entry.tunnelID,
-		proxyURL: entry.proxyURL,
+		clientID:     entry.clientID,
+		tunnelID:     entry.tunnelID,
+		proxyURL:     entry.proxyURL,
+		allowedModes: allowedModesHeader(keyRec),
 		onResponse: func(resp *http.Response) error {
 			if resp.StatusCode == http.StatusNotFound {
 				s.dropDirectSession(sid, entry.tunnelID)
@@ -328,27 +330,34 @@ func (s *Server) handleDirectMCPPost(w http.ResponseWriter, r *http.Request, key
 var errDirectInitRevoked = errors.New("direct session revoked during initialize")
 
 func (s *Server) handleDirectMCPInitialize(w http.ResponseWriter, r *http.Request, keyRec auth.KeyRecord) {
-	if maxSess := keyRec.MaxDirectSessionsLimit(); maxSess > 0 {
-		s.mu.RLock()
-		activeForKid := 0
-		for _, sess := range s.directSessions {
-			if sess.kid == keyRec.Kid {
-				activeForKid++
-			}
-		}
-		s.mu.RUnlock()
-		if activeForKid >= maxSess {
-			s.metrics.scopeDenied.Add(1)
-			s.audit.Log(AuditEvent{Event: "direct_session_quota_exceeded", Kid: keyRec.Kid, ClientID: keyRec.ClientID, RemoteAddr: r.RemoteAddr})
-			protocol.WriteHTTPError(w, http.StatusTooManyRequests, protocol.NewError(protocol.ErrorParams{
-				Layer:       protocol.LayerAuth,
-				Code:        protocol.CodeSessionForbidden,
-				Message:     fmt.Sprintf("Key %s reached max concurrent direct sessions limit (%d)", keyRec.Kid, maxSess),
-				Remediation: "Close an existing Direct /mcp session with DELETE /mcp or raise scopes.maxDirectSessions in keys.json",
-			}))
-			return
-		}
+	s.mu.Lock()
+	if s.closed || s.isKidRevokedLocked(keyRec.Kid) {
+		s.mu.Unlock()
+		protocol.WriteHTTPError(w, http.StatusServiceUnavailable, protocol.NewError(protocol.ErrorParams{
+			Layer: protocol.LayerTransport, Code: protocol.CodeTunnelClosed, Message: "Gateway unavailable for session initialization",
+		}))
+		return
 	}
+	if !s.reserveDirectLocked(keyRec) {
+		s.mu.Unlock()
+		s.metrics.scopeDenied.Add(1)
+		s.audit.Log(AuditEvent{Event: "direct_session_quota_exceeded", Kid: keyRec.Kid, ClientID: keyRec.ClientID, RemoteAddr: r.RemoteAddr})
+		protocol.WriteHTTPError(w, http.StatusTooManyRequests, protocol.NewError(protocol.ErrorParams{
+			Layer: protocol.LayerAuth, Code: protocol.CodeSessionForbidden,
+			Message:     fmt.Sprintf("Key %s reached max concurrent direct sessions limit (%d)", keyRec.Kid, keyRec.MaxDirectSessionsLimit()),
+			Remediation: "Close an existing Direct /mcp session with DELETE /mcp or raise scopes.maxDirectSessions in keys.json",
+		}))
+		return
+	}
+	s.mu.Unlock()
+	pending := true
+	defer func() {
+		if pending {
+			s.mu.Lock()
+			s.releaseDirectReservationLocked(keyRec.Kid)
+			s.mu.Unlock()
+		}
+	}()
 	tunnelID, err := newUUIDv4()
 	if err != nil {
 		protocol.WriteHTTPError(w, http.StatusInternalServerError, protocol.NewError(protocol.ErrorParams{
@@ -376,15 +385,33 @@ func (s *Server) handleDirectMCPInitialize(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	var committedSID string
+	delivered := false
+	defer func() {
+		if committedSID == "" || (delivered && r.Context().Err() == nil) {
+			return
+		}
+		s.mu.Lock()
+		entry := s.directSessions[committedSID]
+		if entry != nil && entry.tunnelID == tunnelID {
+			delete(s.directSessions, committedSID)
+		}
+		s.mu.Unlock()
+		s.splitProxy.UnregisterTunnel(tunnelID)
+		s.scheduleTunnelTeardown(tunnelID)
+	}()
 	proxyURL := fmt.Sprintf("http://%s:%s@%s", tunnelID, tunnelSecret, s.proxyAdvertise)
 	revProxy := s.newDirectMCPProxy(directProxySpec{
-		clientID: keyRec.ClientID,
-		tunnelID: tunnelID,
-		proxyURL: proxyURL,
+		clientID:     keyRec.ClientID,
+		tunnelID:     tunnelID,
+		proxyURL:     proxyURL,
+		allowedModes: allowedModesHeader(keyRec),
 		onResponse: func(resp *http.Response) error {
 			newSID := strings.TrimSpace(resp.Header.Get(protocol.HeaderMcpSessionID))
-			if resp.StatusCode >= 400 || newSID == "" {
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 || newSID == "" {
+				resp.Header.Del(protocol.HeaderMcpSessionID)
 				s.splitProxy.UnregisterTunnel(tunnelID)
+				s.scheduleTunnelTeardown(tunnelID)
 				return nil
 			}
 			s.mu.Lock()
@@ -394,6 +421,15 @@ func (s *Server) handleDirectMCPInitialize(w http.ResponseWriter, r *http.Reques
 				s.scheduleTunnelTeardown(tunnelID)
 				return errDirectInitRevoked
 			}
+			if _, exists := s.directSessions[newSID]; exists {
+				s.mu.Unlock()
+				s.splitProxy.UnregisterTunnel(tunnelID)
+				s.scheduleTunnelTeardown(tunnelID)
+				return errors.New("duplicate upstream session id")
+			}
+			s.releaseDirectReservationLocked(keyRec.Kid)
+			pending = false
+			committedSID = newSID
 			s.directSessions[newSID] = &directMCPSession{
 				sessionID: newSID,
 				tunnelID:  tunnelID,
@@ -413,6 +449,7 @@ func (s *Server) handleDirectMCPInitialize(w http.ResponseWriter, r *http.Reques
 		},
 	})
 	revProxy.ServeHTTP(w, r)
+	delivered = true
 }
 
 func (s *Server) handleDirectMCPDelete(w http.ResponseWriter, r *http.Request, keyRec auth.KeyRecord) {
@@ -450,9 +487,10 @@ func (s *Server) handleDirectMCPDelete(w http.ResponseWriter, r *http.Request, k
 	}
 
 	revProxy := s.newDirectMCPProxy(directProxySpec{
-		clientID: entry.clientID,
-		tunnelID: entry.tunnelID,
-		proxyURL: entry.proxyURL,
+		clientID:     entry.clientID,
+		tunnelID:     entry.tunnelID,
+		proxyURL:     entry.proxyURL,
+		allowedModes: allowedModesHeader(keyRec),
 		onResponse: func(_ *http.Response) error {
 			s.dropDirectSession(sid, entry.tunnelID)
 			return nil
@@ -466,11 +504,12 @@ func (s *Server) handleDirectMCPDelete(w http.ResponseWriter, r *http.Request, k
 }
 
 type directProxySpec struct {
-	clientID   string
-	tunnelID   string
-	proxyURL   string
-	onResponse func(*http.Response) error
-	onError    func()
+	allowedModes string
+	clientID     string
+	tunnelID     string
+	proxyURL     string
+	onResponse   func(*http.Response) error
+	onError      func()
 }
 
 func (s *Server) newDirectMCPProxy(spec directProxySpec) *httputil.ReverseProxy {
@@ -487,6 +526,7 @@ func (s *Server) newDirectMCPProxy(spec directProxySpec) *httputil.ReverseProxy 
 			pr.Out.Header.Set(protocol.HeaderClientID, spec.clientID)
 			pr.Out.Header.Set(protocol.HeaderTunnelID, spec.tunnelID)
 			pr.Out.Header.Set(protocol.HeaderProxyURL, spec.proxyURL)
+			pr.Out.Header.Set(protocol.HeaderAllowedModes, spec.allowedModes)
 			pr.Out.Header.Set(protocol.HeaderCorrelationID, corrID)
 		},
 		ModifyResponse: func(resp *http.Response) error {

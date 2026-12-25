@@ -523,12 +523,13 @@ func activeKeyRecords(records []auth.KeyRecord) []auth.KeyRecord {
 	return out
 }
 
-// WaitForHealth polls http://127.0.0.1:<port>/health until HTTP 200 or timeout.
+// WaitForHealth requires verified renderer readiness.
 func WaitForHealth(ctx context.Context, port int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	client := newLoopbackHTTPClient(3 * time.Second)
 	targetURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
 
+	lastState := "not_tested"
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
@@ -536,13 +537,21 @@ func WaitForHealth(ctx context.Context, port int, timeout time.Duration) error {
 		}
 		resp, err := client.Do(req)
 		if err == nil {
+			var health protocol.HealthResponse
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&health)
 			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
+			if decErr == nil && health.BrowserReadiness != nil {
+				lastState = health.BrowserReadiness.State
+				if lastState == "blocked" {
+					return fmt.Errorf("sandboxed renderer preflight blocked (%s); inspect browser logs before retrying", health.BrowserReadiness.Reason)
+				}
+			}
+			if decErr == nil && resp.StatusCode == http.StatusOK && health.RendererReady() {
 				return nil
 			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out after %s waiting for %s to return 200 OK", timeout, targetURL)
+			return fmt.Errorf("timed out after %s waiting for sandboxed renderer readiness at %s (last state: %s)", timeout, targetURL, lastState)
 		}
 		select {
 		case <-ctx.Done():

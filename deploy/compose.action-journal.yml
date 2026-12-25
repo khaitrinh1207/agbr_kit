@@ -1,0 +1,16 @@
+# Explicit opt-in; base Compose does not mount or activate the action journal.
+services:
+  agbr-browser:
+    environment:
+      AGBR_ACTION_JOURNAL: "1"
+      AGBR_ACTION_JOURNAL_DIR: /run/agbr-journal
+      AGBR_ACTION_JOURNAL_TTL_MS: "${AGBR_ACTION_JOURNAL_TTL_MS:-86400000}"
+      AGBR_ACTION_JOURNAL_PER_SESSION: "${AGBR_ACTION_JOURNAL_PER_SESSION:-500}"
+      AGBR_ACTION_JOURNAL_GLOBAL: "${AGBR_ACTION_JOURNAL_GLOBAL:-10000}"
+      AGBR_ACTION_JOURNAL_MAX_MIB: "${AGBR_ACTION_JOURNAL_MAX_MIB:-32}"
+    volumes:
+      - type: bind
+        source: "${AGBR_ACTION_JOURNAL_HOST_DIR:?Set an existing owner-only journal directory}"
+        target: /run/agbr-journal
+        bind:
+          create_host_path: false

@@ -44,7 +44,7 @@ test("Node golden fixtures parity check against contracts/fixtures/*.json", () =
   assert.deepEqual(errorsFixture.layers, Object.values(LAYERS));
   const fixtureCodes = Object.values(errorsFixture.codesByLayer).flat().sort();
   const runtimeCodes = Object.values(ERROR_CODES).sort();
-  assert.deepEqual(runtimeCodes, fixtureCodes, "ERROR_CODES must match all 39 codes in contracts/fixtures/errors.json");
+  assert.deepEqual(runtimeCodes, fixtureCodes, "ERROR_CODES must match all canonical codes in contracts/fixtures/errors.json");
   assert.equal(errorsFixture.examples.length, 7);
 
   const apiFixture = JSON.parse(fs.readFileSync(path.join(FIXTURES_DIR, "internal-api.json"), "utf8"));
@@ -95,7 +95,7 @@ test("createBrowserServer serves UDS 0660 routes (/internal/health, /mcp, /sessi
     readFilesFreeMiB: () => 4096,
   });
   const mockPool = {
-    start: async () => {},
+    startVerified: async () => {},
     stats: () => ({ warm: 1, active: 1, max: 6, draining: 0, total: 1 }),
     acquireContext: async () => ({ context: { pages: () => [] }, release: async () => {} }),
     close: async () => {},
@@ -302,7 +302,7 @@ test("agbr-browser internal loopback-ca and tunnel local-ports routes enforce /i
     },
   };
   const mockPool = {
-    start: async () => {},
+    startVerified: async () => {},
     close: async () => {},
     drainIdleWorkers: async () => {
       drainCalls += 1;
@@ -450,7 +450,7 @@ test("POST /internal/loopback-ca serializes concurrent pushes and retries drain 
     },
   };
   const mockPool = {
-    start: async () => {},
+    startVerified: async () => {},
     close: async () => {},
     stats: () => ({ warm: 1, active: 1, total: 1 }),
     acquireContext: async () => ({ context: { pages: () => [] }, release: async () => {} }),
@@ -535,7 +535,7 @@ test("agbr-browser rejects malformed percent-encoding on WS upgrade and HTTP rou
     socketPath,
     filesBaseDir: filesDir,
     pool: {
-      start: async () => {},
+      startVerified: async () => {},
       close: async () => {},
       acquireContext: async () => { throw new Error("not used"); },
       stats: () => ({ warm: 0, active: 0, total: 0 }),

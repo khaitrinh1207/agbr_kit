@@ -68,6 +68,7 @@ export function buildChromiumLaunchOptions({
   sourceEnv = process.env,
   extraArgs = [],
 } = {}) {
+  if (!noSandbox && extraArgs.some(arg => /^--no-sandbox(?:=|$)/.test(arg))) throw new TypeError("Chromium arguments conflict with sandbox policy");
   const rendererLimit = Math.max(8, targetSessionsPerWorker * 2);
   const args = [
     `--disable-features=${[...CHROMIUM_DISABLED_FEATURES, ...AGBR_DISABLED_FEATURES].join(",")}`,
@@ -82,6 +83,8 @@ export function buildChromiumLaunchOptions({
   return {
     channel: "chromium",
     headless: true,
+    // Playwright otherwise adds --no-sandbox to the effective command line.
+    chromiumSandbox: !noSandbox,
     ignoreDefaultArgs: ["--disable-dev-shm-usage"],
     proxy: {
       server: "http://per-context",
@@ -310,6 +313,39 @@ export class WorkerPool {
     }
   }
 
+  // Startup only. Probe an offline isolated renderer; never launch from a health poll.
+  async startVerified() {
+    if (this.noSandbox) throw Object.assign(new Error("Chromium sandbox disabled"), { reason: "sandbox_disabled" });
+    if (process.platform !== "linux") throw Object.assign(new Error("Linux sandbox probe unavailable"), { reason: "sandbox_not_tested" });
+    try {
+      await this.start();
+      const worker = this.workers[0] || await this.#spawnWorker();
+      if (!worker) throw new Error("Worker pool unavailable");
+      let timer, stage = "sandbox_unverified";
+      try {
+        const probe = async () => {
+          const ctx = await worker.browser.newContext({ offline: true, serviceWorkers: "block", locale: "en-US" });
+          const page = await ctx.newPage();
+          await page.goto("chrome://sandbox/", { waitUntil: "load", timeout: 5000 });
+          if (page.url() !== "chrome://sandbox/" ||
+              (await page.locator("#evaluation").innerText({ timeout: 5000 })).trim() !== "You are adequately sandboxed.") {
+            throw new Error("Chromium did not confirm sandbox status");
+          }
+          stage = "renderer_failed";
+          await page.goto("data:text/html,<title>agbr-readiness</title>", { waitUntil: "load", timeout: 5000 });
+          if (await page.title() !== "agbr-readiness") throw new Error("Renderer fixture failed");
+          await ctx.close();
+        };
+        await Promise.race([probe(), new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Renderer preflight deadline exceeded")), 10000);
+        })]);
+      } catch (error) {
+        throw Object.assign(error, { reason: stage });
+      } finally { clearTimeout(timer); }
+      if (!this.warmWorkers) await this.#closeWorker(worker);
+    } catch (err) { await this.close(); throw err; }
+  }
+
   stats() {
     const active = this.#healthyWorkerCount();
     const draining = this.workers.filter((w) => !w.closed && w.draining).length;
@@ -358,17 +394,17 @@ export class WorkerPool {
           browser = await this.launchBrowser(launchOpts);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          const isSeccomp =
-            /seccomp|operation not permitted|zygote|no usable sandbox|setuid|clone/i.test(msg);
-          throw new StructuredError({
+          // A generic zygote/namespace failure is not proof of seccomp rejection.
+          const isSeccomp = /(?:operation not permitted \(seccomp\)|seccomp (?:denied|rejected)|blocked by seccomp)/i.test(msg);
+          const failure = new StructuredError({
             layer: LAYERS.BROWSER,
             code: isSeccomp ? ERROR_CODES.SECCOMP_REJECTED : ERROR_CODES.WORKER_LAUNCH_FAILED,
             message: `Failed to launch Chromium worker: ${msg}`,
-            remediation: isSeccomp
-              ? "Verify deploy/chrome-seccomp.json is mounted or explicitly set CHROMIUM_NO_SANDBOX=true on restricted Docker hosts"
-              : "Inspect agbr-browser logs and host /dev/shm + RAM capacity",
+            remediation: "Inspect browser logs, supported host namespace/container security settings and resource availability; do not disable sandboxing",
             httpStatus: 503,
           });
+          if (/namespace sandbox|no usable sandbox/i.test(msg)) failure.reason = "sandbox_launch_failed";
+          throw failure;
         }
 
         if (this.closed) {

@@ -164,7 +164,7 @@ func CheckHostWarnings() []string {
 
 	if data, err := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); err == nil {
 		if strings.TrimSpace(string(data)) == "1" {
-			warnings = append(warnings, "kernel.apparmor_restrict_unprivileged_userns=1 detected (e.g. Ubuntu 24.04); if Chromium fails to launch, configure an AppArmor profile for Docker or set CHROMIUM_NO_SANDBOX=true in .env")
+			warnings = append(warnings, "kernel.apparmor_restrict_unprivileged_userns=1 detected (e.g. Ubuntu 24.04); this observation alone does not establish Chromium compatibility; confirm sandboxed renderer readiness on target host")
 		}
 	}
 	return warnings

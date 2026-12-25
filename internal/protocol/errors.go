@@ -82,6 +82,7 @@ const (
 
 	// Playwright MCP layer codes.
 	CodeSessionNotFound     Code = "session_not_found"
+	CodeSessionBusy         Code = "session_busy"
 	CodeHumanTakeoverActive Code = "human_takeover_active"
 	CodeResponseTooLarge    Code = "response_too_large"
 	CodeRunCodeTimeout      Code = "run_code_timeout"
@@ -92,6 +93,7 @@ const (
 	CodeSeccompRejected    Code = "seccomp_rejected"
 	CodeContextClosed      Code = "context_closed"
 	CodeMaxPagesExceeded   Code = "max_pages_exceeded"
+	CodeTabGone            Code = "tab_gone"
 )
 
 // CodesByLayer maps each Layer to its complete set of canonical Codes.
@@ -138,6 +140,7 @@ var CodesByLayer = map[Layer][]Code{
 	},
 	LayerPlaywrightMCP: {
 		CodeSessionNotFound,
+		CodeSessionBusy,
 		CodeHumanTakeoverActive,
 		CodeResponseTooLarge,
 		CodeRunCodeTimeout,
@@ -148,6 +151,7 @@ var CodesByLayer = map[Layer][]Code{
 		CodeSeccompRejected,
 		CodeContextClosed,
 		CodeMaxPagesExceeded,
+		CodeTabGone,
 	},
 }
 

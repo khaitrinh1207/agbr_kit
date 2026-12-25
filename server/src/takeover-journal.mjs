@@ -1,6 +1,8 @@
 // Copyright 2026 Khai Trinh
 // SPDX-License-Identifier: Apache-2.0
 
+import { openSessionPages, resolveActiveTab, tabIdentity } from "./session-tabs.mjs";
+
 const SENSITIVE_FIELD_RE =
   /pass(word|wd|phrase|code)?|pwd|secret|token|otp|2fa|mfa|totp|(?:^|[^a-z])pin(?:$|[^a-z])|pin[_\s-]?(?:code|num(?:ber)?|pad|input)|(?:user|atm|card|bank|wallet|security|login|device|account|ma|mã)[_\s-]?pin|cvv|cvc|card|credit|ssn|tax|(?:api|private|access|ssh|signing|secret|encryption|master)[_\s-]?key|auth|bearer|credential|seed[_\s-]?phrase|recovery[_\s-]?phrase|mnemonic|(?:verification|security|sms|backup|recovery|confirm(?:ation)?)[_\s-]?code|digit[_\s-]?\d|mật\s*khẩu|mat\s*khau|mã[_\s-]*(?:xác[_\s-]*(?:thực|nhận)|bảo[_\s-]*mật|otp|pin)|ma[_\s-]*(?:xac[_\s-]*(?:thuc|nhan)|bao[_\s-]*mat|otp|pin)|số\s*thẻ|so\s*the/i;
 
@@ -188,41 +190,21 @@ async function readPageTitleSafe(page) {
   return sanitizeTitleForSummary(title);
 }
 
-export async function captureSessionPageSnapshot(session) {
+export async function captureSessionPageSnapshot(session, { human = Boolean(session?.takeover?.active), frozenPage = undefined } = {}) {
   const ctx = session?.context;
-  if (!ctx || typeof ctx.pages !== "function") {
-    return {
-      url: "",
-      title: "",
-      tabCount: 0,
-      activeTabIndex: 0,
-      viewport: null,
-      tabs: [],
-    };
-  }
-  const open = ctx.pages().filter((p) => typeof p.isClosed !== "function" || !p.isClosed());
-  const activeIdx = Math.max(
-    0,
-    Math.min(
-      Math.max(0, open.length - 1),
-      session.activeStream ? session.activeStream.activePageIndex : session.activePageIndex || 0
-    )
-  );
-  const tabs = await Promise.all(
-    open.map(async (pg, index) => ({
-      index,
-      url: sanitizeUrlForSummary(typeof pg.url === "function" ? pg.url() : ""),
-      title: await readPageTitleSafe(pg),
-    }))
-  );
-  const activePg = open[activeIdx] || null;
-  const activeTab = tabs[activeIdx] || { url: "", title: "" };
-  const vp = activePg && typeof activePg.viewportSize === "function" ? activePg.viewportSize() : null;
+  const open = openSessionPages(ctx);
+  const active = resolveActiveTab(session, ctx, { human, pages: open, frozenPage });
+  const tabs = await Promise.all(open.map(async (pg, index) => ({
+    index, ...tabIdentity(session, ctx, pg),
+    url: sanitizeUrlForSummary(typeof pg.url === "function" ? pg.url() : ""),
+    title: await readPageTitleSafe(pg),
+  })));
+  const activeTab = tabs[active.index] || { url: "", title: "", tabId: null };
+  const vp = active.page?.viewportSize?.();
   return {
-    url: activeTab.url,
-    title: activeTab.title,
-    tabCount: tabs.length,
-    activeTabIndex: tabs.length > 0 ? activeIdx : 0,
+    url: activeTab.url, title: activeTab.title,
+    tabCount: tabs.length, activeTabIndex: active.index,
+    tabId: activeTab.tabId, contextGeneration: active.contextGeneration,
     viewport: vp && vp.width > 0 && vp.height > 0 ? { width: vp.width, height: vp.height } : null,
     tabs,
   };
@@ -718,6 +700,8 @@ export class TakeoverJournal {
     this.inputs = [];
     this.keys = [];
     this.tabEvents = [];
+    this._seenTabEvents = new WeakMap();
+    this._frozenPage = undefined;
     this.viewportChanged = null;
     this.totalEvents = 0;
 
@@ -733,7 +717,7 @@ export class TakeoverJournal {
     if (this.finalized) return Promise.resolve();
     this._started = true;
     this._startPromise = (async () => {
-      this.before = await captureSessionPageSnapshot(this.session);
+      this.before = await captureSessionPageSnapshot(this.session, { human: true });
       if (this.finalized) return;
       this.lastObservedUrl = this.before.url || "";
       if (this.files && typeof this.files.snapshotDownloadsDir === "function") {
@@ -786,7 +770,7 @@ export class TakeoverJournal {
       const onClose = () => {
         if (this.finalized) return;
         this._pageListeners.delete(pg);
-        this.recordTabEvent("closed", typeof pg.url === "function" ? pg.url() : "");
+        this.recordTabEvent("closed", typeof pg.url === "function" ? pg.url() : "", undefined, pg);
       };
       pg.on("framenavigated", onNav);
       pg.on("domcontentloaded", onDomReady);
@@ -802,7 +786,7 @@ export class TakeoverJournal {
     this._onContextPage = (newPg) => {
       if (this.finalized) return;
       attachPage(newPg);
-      this.recordTabEvent("opened", typeof newPg?.url === "function" ? newPg.url() : "");
+      this.recordTabEvent("opened", typeof newPg?.url === "function" ? newPg.url() : "", openSessionPages(ctx).indexOf(newPg), newPg);
       void this.#seedSensitiveOnPage(newPg);
     };
     ctx.on("page", this._onContextPage);
@@ -866,11 +850,17 @@ export class TakeoverJournal {
     }
   }
 
-  recordTabEvent(kind, rawUrl = "", index = undefined) {
+  recordTabEvent(kind, rawUrl = "", index = undefined, page = null) {
     if (this.finalized) return;
+    if (page && (kind === "opened" || kind === "closed")) {
+      let seen = this._seenTabEvents.get(page);
+      if (!seen) { seen = new Set(); this._seenTabEvents.set(page, seen); }
+      if (seen.has(kind)) return;
+      seen.add(kind);
+    }
     this.totalEvents += 1;
     if (this.tabEvents.length < MAX_TAB_EVENTS) {
-      const entry = { kind };
+      const entry = { kind, ...(page ? tabIdentity(this.session, this._attachedContext || this.session.context, page) : {}) };
       const clean = sanitizeUrlForSummary(rawUrl);
       if (clean) entry.url = clean;
       if (Number.isInteger(index)) entry.index = index;
@@ -1081,6 +1071,16 @@ export class TakeoverJournal {
     return `User ${parts.join(", ")} (${secs}s).`;
   }
 
+  freezePage(page) {
+    // Preserve the human's exact page even after takeover is cleared or the stream disconnects.
+    this._frozenPage = page ?? null;
+  }
+
+  discard() {
+    this.finalized = true;
+    this.#detachListeners();
+  }
+
   async finalize(reason = "released") {
     if (this.finalized) return null;
     if (this.activeInputDirty && this.lastInputPage) {
@@ -1094,7 +1094,7 @@ export class TakeoverJournal {
 
     const releasedAtMs = Date.now();
     const durationMs = Math.max(0, releasedAtMs - this.startedAtMs);
-    const after = await captureSessionPageSnapshot(this.session);
+    const after = await captureSessionPageSnapshot(this.session, { human: true, frozenPage: this._frozenPage });
     if (typeof this.session?.flushDownloads === "function") {
       await withTimeout(this.session.flushDownloads(DOWNLOAD_FLUSH_TIMEOUT_MS), DOWNLOAD_FLUSH_TIMEOUT_MS + 100, null);
     }
@@ -1113,6 +1113,7 @@ export class TakeoverJournal {
           title: this.before.title,
           tabCount: this.before.tabCount,
           activeTabIndex: this.before.activeTabIndex,
+          tabId: this.before.tabId, contextGeneration: this.before.contextGeneration,
         }
       : { url: "", title: "", tabCount: 0, activeTabIndex: 0 };
 

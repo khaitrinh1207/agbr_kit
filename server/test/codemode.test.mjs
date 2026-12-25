@@ -272,20 +272,27 @@ test("Code Mode MCP server exposes 4 compact tools, browser_docs search, 32 KiB 
     readFilesFreeMiB: () => 4096,
   });
   const mockPool = {
-    acquireContext: async () => ({
-      context: {
-        pages: () => [],
-        newPage: async () => ({
-          on: () => {},
-          url: () => "about:blank",
-          title: async () => "Mock",
-          isClosed: () => false,
-          setViewportSize: async () => {},
-        }),
-      },
-      workerIndex: 0,
-      release: async () => {},
-    }),
+    acquireContext: async () => {
+      const pages = [];
+      return {
+        context: {
+          pages: () => pages,
+          newPage: async () => {
+            const pg = {
+              on: () => {},
+              url: () => "about:blank",
+              title: async () => "Mock",
+              isClosed: () => false,
+              setViewportSize: async () => {},
+            };
+            pages.push(pg);
+            return pg;
+          },
+        },
+        workerIndex: 0,
+        release: async () => {},
+      };
+    },
     stats: () => ({ warm: 1, active: 1, total: 1 }),
     close: async () => {},
   };
@@ -1242,8 +1249,7 @@ test("CodeModeSession parseTabIndex rejects non-numeric/empty/bool values and re
     }
 
     // Remediation hints on StructuredError wrapped from QuickJS/Playwright calls.
-    const throwingContext = {
-      pages: () => [
+    const throwingPages = [
         {
           url: () => "https://example.com/",
           title: async () => "Err",
@@ -1259,9 +1265,8 @@ test("CodeModeSession parseTabIndex rejects non-numeric/empty/bool values and re
           on: () => {},
           isClosed: () => false,
         },
-      ],
-      on: () => {},
-    };
+      ];
+    const throwingContext = { pages: () => throwingPages, on: () => {} };
     const srv = createCodeModeServer({
       session: {
         id: "s-rem",
@@ -1298,18 +1303,8 @@ test("CodeModeSession parseTabIndex rejects non-numeric/empty/bool values and re
       ["page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5173/", /listening|AGBR_LOCAL_PORTS/i],
       ["page.goto: net::ERR_CONNECTION_TIMED_OUT at https://slow.example.test/", /timed out|reachability/i],
     ]) {
-      throwingContext.pages = () => [
-        {
-          isClosed: () => false,
-          url: () => "about:blank",
-          title: async () => "",
-          goto: async () => {
-            throw new Error(errText);
-          },
-          on: () => {},
-          off: () => {},
-        },
-      ];
+      // A Page proxy has stable identity across actions; change the fixture behavior, not the tab.
+      throwingPages[0].goto = async () => { throw new Error(errText); };
       const netRes = await callHandler({ method: "tools/call", params: { name: "browser_execute", arguments: { code: `await browser.goto("https://example.test/");` } } });
       const netErr = JSON.parse(netRes.content[0].text);
       assert.ok(netErr.remediation && netErr.remediation.length > 0, `expected non-empty remediation for ${errText}`);

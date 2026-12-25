@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
+import { DiagnosticTiming } from "../diagnostic-timing.mjs";
 import { ERROR_CODES, LAYERS, StructuredError } from "../errors.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -36,8 +37,10 @@ function abortErrorFromSignal(signal, fallbackMessage = "Code execution aborted"
   });
 }
 
+export const EXECUTION_PHASES=Object.freeze(["executorWait","executorWaitFailed","executorRun","executorRunFailed","executorCleanup","executorCleanupFailed"]);
 export class CodeModeExecutor {
   constructor(options = {}) {
+    this.diagnostics=options.diagnostics===true?new DiagnosticTiming(EXECUTION_PHASES):null;
     this.maxWorkers = options.maxWorkers ?? defaultMaxWorkers();
     this.warmWorkers = Math.min(this.maxWorkers, options.warmWorkers ?? 1);
     this.maxRunsPerWorker = options.maxRunsPerWorker ?? DEFAULT_MAX_RUNS_PER_WORKER;
@@ -206,9 +209,16 @@ export class CodeModeExecutor {
       throw abortErrorFromSignal(signal);
     }
 
-    const slot = await this.#acquireWorker(signal);
+    const diag=this.diagnostics, queuedAt=diag?performance.now():0;
+    let slot;
+    try{slot=await this.#acquireWorker(signal);}
+    catch(err){if(diag)diag.record("executorWaitFailed",queuedAt,performance.now());throw err;}
+    const acquiredAt=diag?performance.now():0;
+    if(diag)diag.record("executorWait",queuedAt,acquiredAt);
     if (signal?.aborted) {
+      const finishAt=diag?performance.now():0;
       this.#releaseWorker(slot, { destroy: false });
+      if(diag){diag.record("executorRunFailed",acquiredAt,finishAt);diag.record("executorCleanupFailed",finishAt,performance.now());}
       throw abortErrorFromSignal(signal);
     }
 
@@ -354,16 +364,20 @@ export class CodeModeExecutor {
       const settleOk = (payload) => {
         if (settled) return;
         settled = true;
+        const finishAt=diag?performance.now():0;
         cleanupListeners();
         this.#releaseWorker(slot, { destroy: false });
+        if(diag){diag.record("executorRun",acquiredAt,finishAt);diag.record("executorCleanup",finishAt,performance.now());}
         resolve(payload);
       };
 
       const settleErr = (err, destroyWorker) => {
         if (settled) return;
         settled = true;
+        const finishAt=diag?performance.now():0;
         cleanupListeners();
         this.#releaseWorker(slot, { destroy: destroyWorker });
+        if(diag){diag.record("executorRunFailed",acquiredAt,finishAt);diag.record("executorCleanupFailed",finishAt,performance.now());}
         reject(err);
       };
 
@@ -410,6 +424,7 @@ export class CodeModeExecutor {
       total: this.workers.size,
       idle: this.idleWorkers.length,
       queued: this.waitQueue.length,
+      ...(this.diagnostics?{timings:this.diagnostics.snapshot()}:{}),
     };
   }
 

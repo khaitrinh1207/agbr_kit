@@ -1,16 +1,21 @@
 // Copyright 2026 Khai Trinh
 // SPDX-License-Identifier: Apache-2.0
 
+import { acquireExecuteLease } from "./codemode/writer-lease.mjs";
+import { toolBudget, openWriterFence, observeRawOperation, untilAbort } from "./codemode/execution-lifetime.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import EventEmitter from "node:events";
 import path from "node:path";
 import playwrightMcp from "@playwright/mcp";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CodeModeExecutor } from "./codemode/executor.mjs";
+import { DiagnosticTiming } from "./diagnostic-timing.mjs";
+import { EXECUTION_PHASES, CodeModeExecutor } from "./codemode/executor.mjs";
 import { createCodeModeServer } from "./codemode/server.mjs";
 import { ERROR_CODES, LAYERS, StructuredError, sendJsonResponse } from "./errors.mjs";
 import { TakeoverJournal, captureSessionPageSnapshot } from "./takeover-journal.mjs";
+import { resolveActiveTab, tabIdentity, openSessionPages } from "./session-tabs.mjs";
+import { executeLeaseHeld, waitForExecuteLeaseIdle } from "./codemode/writer-lease.mjs";
 import {
   BROWSER_VIRTUAL_ORIGIN,
   DEFAULT_VIEWPORT,
@@ -41,6 +46,7 @@ const DEFAULT_TAKEOVER_WAIT_MS = 45_000;
 const MIN_TAKEOVER_WAIT_MS = 250;
 const MAX_TAKEOVER_WAIT_MS = 300_000;
 const CLOSE_FINALIZE_WAIT_MS = 300;
+const TAKEOVER_NOT_GRANTED = Symbol("takeover_not_granted");
 const TAKEOVER_REMEDIATION =
   "Human took control of this session. Immediately call browser_wait_for_release to wait until the user releases control and receive a summary of what they did, then resume automatically.";
 
@@ -64,9 +70,20 @@ function normalizeToolMode(raw, fallback = DEFAULT_TOOL_MODE) {
   return fallback;
 }
 
+// Gateway overwrites trusted scope header; resolve actual browser mode once.
+function assertModeAllowed(req, mode) {
+  const allowed = String(req.headers["x-agbr-allowed-modes"] || "").split(",").map(v => v.trim());
+  if (req.headers["x-agbr-allowed-modes"] !== undefined && !allowed.includes(mode)) {
+    throw new StructuredError({ layer: LAYERS.AUTH, code: ERROR_CODES.SESSION_FORBIDDEN, httpStatus: 403,
+      message: `Connect key is not permitted to use MCP mode "${mode}"`, remediation: "Select an allowed MCP mode or update the key scope" });
+  }
+}
+
 class BufferedHttpResponse extends EventEmitter {
-  constructor() {
+  constructor(maxBytes) {
     super();
+    this.maxBytes=maxBytes;
+    this.oversized=false;
     this.statusCode = 200;
     this.headers = new Map();
     this.headersSent = false;
@@ -112,13 +129,15 @@ class BufferedHttpResponse extends EventEmitter {
 
   write(chunk, encoding) {
     if (this.writableEnded) return false;
-    const buf = Buffer.isBuffer(chunk)
-      ? chunk
-      : chunk instanceof Uint8Array
-      ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-      : Buffer.from(String(chunk), encoding || "utf8");
-    this.chunks.push(buf);
-    this.totalBytes += buf.length;
+    if(this.oversized)return true;
+    const bytes=typeof chunk==="string"?Buffer.byteLength(chunk,encoding||"utf8"):chunk.byteLength;
+    if(bytes>this.maxBytes-this.totalBytes){
+      this.oversized=true;this.chunks.length=0;this.totalBytes=0;
+      return true;
+    }
+    const buf=Buffer.isBuffer(chunk)?chunk:chunk instanceof Uint8Array
+      ?Buffer.from(chunk.buffer,chunk.byteOffset,chunk.byteLength):Buffer.from(String(chunk),encoding||"utf8");
+    this.chunks.push(buf);this.totalBytes+=buf.length;
     return true;
   }
 
@@ -150,8 +169,8 @@ class BufferedHttpResponse extends EventEmitter {
 function runCodeTimeoutForCall(body, baseTimeoutMs) {
   if (!body || body.method !== "tools/call") return 0;
   const name = body.params?.name;
-  // Give browser_execute a +15s backstop so internal wall timeout + post-script flushDownloads(10s) settle cleanly.
-  if (name === "browser_execute") return baseTimeoutMs + 15_000;
+  // Independent transport backstop; code and metadata share one budget.
+  if(name==="browser_execute")return toolBudget(body.params.arguments?.timeoutMs,baseTimeoutMs)+250;
   if (name === "browser_run_code_unsafe" || name === "browser_run_code") return baseTimeoutMs;
   return 0;
 }
@@ -204,11 +223,23 @@ function makeJsonRpcError(id, structuredErr) {
   };
 }
 
+// Native JS SDK preserves an application RPC error only on a 2xx response.
+// Both flags must be enabled; default HTTP status codes remain unchanged.
+function sendExecuteError(res,body,session,err,receipt=null){
+  const payload=makeJsonRpcError(body.id,err);
+  const structured=body.params?.name==="browser_execute"&&body.params?.arguments?.actionReceipt===true&&
+    body.params?._meta?.["agbr-kit/structured-errors"]===true;
+  if(receipt)payload.error.data.actionReceipt=receipt.snapshot();
+  if(structured)payload.error.data.httpStatus=err.httpStatus;
+  sendJsonResponse(res,{statusCode:structured?200:err.httpStatus,payload,headers:{"Mcp-Session-Id":session.id}});
+}
+
 export class McpHost {
   constructor({
     admission,
     pool,
     files,
+    actionJournal = null,
     createConnection = defaultCreateConnection,
     createTransport = null,
     toolMode = normalizeToolMode(process.env.MCP_TOOL_MODE, DEFAULT_TOOL_MODE),
@@ -226,9 +257,15 @@ export class McpHost {
     this.admission = admission;
     this.pool = pool;
     this.files = files;
+    this.actionJournal = actionJournal;
     this.createConnection = createConnection;
     this.toolMode = normalizeToolMode(toolMode, DEFAULT_TOOL_MODE);
     this.allowModeOverride = Boolean(allowModeOverride);
+    this.diagnosticTiming=process.env.AGBR_DIAGNOSTIC_TIMING==="1"?new DiagnosticTiming([
+      "admissionWait","admissionWaitFailed","contextAcquire","contextAcquireFailed","contextRelease","contextReleaseFailed"
+    ]):null;
+    this.diagnosticEpoch=this.diagnosticTiming?crypto.randomUUID():null;
+    this.unstartedExecutorTimings=this.diagnosticTiming?new DiagnosticTiming(EXECUTION_PHASES):null;
     this.codeExecutor = codeExecutor;
     this.ownsCodeExecutor = !codeExecutor;
     this.requestSignalStore = new AsyncLocalStorage();
@@ -265,6 +302,8 @@ export class McpHost {
     this.sessions = new Map();
     this.tunnelLocalPorts = new Map();
     this.initializingTunnels = new Map();
+    this.initializingSessions = new Map();
+    this.closed = false;
     this.pageTitleCache = new WeakMap();
     this.ttlTimer = setInterval(() => {
       void this.reapExpiredSessions();
@@ -375,7 +414,11 @@ export class McpHost {
       : session.abortController.signal;
 
     session.contextPromise = (async () => {
-      const releaseSlot = await this.admission.acquireSlot(signal);
+      const diag=this.diagnosticTiming, admissionAt=diag?performance.now():0;
+      let releaseSlot;
+      try{releaseSlot=await this.admission.acquireSlot(signal);}
+      catch(err){if(diag)diag.record("admissionWaitFailed",admissionAt,performance.now());throw err;}
+      if(diag)diag.record("admissionWait",admissionAt,performance.now());
       if (session.closed) {
         releaseSlot();
         throw new StructuredError({
@@ -389,22 +432,27 @@ export class McpHost {
         const allowLoopback = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
         const cfg = session.contextConfig || {};
         const pendingStorageState = cfg.storageState;
-        const acquired = await this.pool.acquireContext({
-          proxyUrl: session.proxyUrl,
-          allowLoopbackNetwork: allowLoopback,
-          timezoneId: session.timezoneId || "",
-          locale: session.locale || "",
-          storageState: pendingStorageState,
-          device: cfg.device || "",
-          viewport: cfg.viewport,
-          userAgent: cfg.userAgent || "",
-          isMobile: cfg.isMobile,
-          hasTouch: cfg.hasTouch,
-          deviceScaleFactor: cfg.deviceScaleFactor,
-          colorScheme: cfg.colorScheme || "",
-          geolocation: cfg.geolocation,
-          permissions: cfg.permissions,
-        });
+        const contextAt=diag?performance.now():0;
+        let acquired;
+        try{
+          acquired = await this.pool.acquireContext({
+            proxyUrl: session.proxyUrl,
+            allowLoopbackNetwork: allowLoopback,
+            timezoneId: session.timezoneId || "",
+            locale: session.locale || "",
+            storageState: pendingStorageState,
+            device: cfg.device || "",
+            viewport: cfg.viewport,
+            userAgent: cfg.userAgent || "",
+            isMobile: cfg.isMobile,
+            hasTouch: cfg.hasTouch,
+            deviceScaleFactor: cfg.deviceScaleFactor,
+            colorScheme: cfg.colorScheme || "",
+            geolocation: cfg.geolocation,
+            permissions: cfg.permissions,
+          });
+        }catch(err){if(diag)diag.record("contextAcquireFailed",contextAt,performance.now());throw err;}
+        if(diag)diag.record("contextAcquire",contextAt,performance.now());
         // Consume one-shot storageState immediately so credentials/cookies are not retained in heap.
         if (session.contextConfig && Object.prototype.hasOwnProperty.call(session.contextConfig, "storageState")) {
           delete session.contextConfig.storageState;
@@ -467,13 +515,29 @@ export class McpHost {
       session.actionHistory.shift();
     }
     session.activeStream?.notifyTimelineEvent?.(item);
+    if (item.kind === "takeover") {
+      try { this.actionJournal?.bind(session.clientId, session.id)?.observe(item.name); } catch { /* best effort */ }
+    }
+  }
+
+  // Internal only; existing authorized live-session lookup is the ownership boundary.
+  // Closed sessions and other principals never gain read access through this method.
+  async readActionJournal(sessionId, clientId, options = {}) {
+    const session = this.getSessionForClient(sessionId, clientId);
+    if (!this.actionJournal) return [];
+    return this.actionJournal.read(session.clientId, session.id, options);
   }
 
   codeModeStats() {
-    if (this.codeExecutor && typeof this.codeExecutor.stats === "function") {
-      return this.codeExecutor.stats();
+    const stats=this.codeExecutor&&typeof this.codeExecutor.stats==="function"?this.codeExecutor.stats():{total:0,idle:0,queued:0};
+    if(this.diagnosticTiming){
+      stats.diagnosticEpoch=this.diagnosticEpoch;
+      const contexts=new Set();
+      for(const session of this.sessions.values())if(!session.closed&&session.context?.pages?.().some(p=>!p.isClosed?.()))contexts.add(session.context);
+      stats.readyContexts=contexts.size;
+      stats.timings={...(stats.timings||this.unstartedExecutorTimings.snapshot()),...this.diagnosticTiming.snapshot()};
     }
-    return { total: 0, idle: 0, queued: 0 };
+    return stats;
   }
 
   async resetSessionContext(
@@ -745,7 +809,7 @@ export class McpHost {
 
   #getCodeExecutor() {
     if (!this.codeExecutor) {
-      this.codeExecutor = new CodeModeExecutor();
+      this.codeExecutor = new CodeModeExecutor({diagnostics:Boolean(this.diagnosticTiming)});
       this.ownsCodeExecutor = true;
     }
     return this.codeExecutor;
@@ -772,6 +836,7 @@ export class McpHost {
       });
     }
 
+    if (this.closed) throw new StructuredError({ layer: LAYERS.BROWSER, code: ERROR_CODES.CONTEXT_CLOSED, message: "MCP host is closed", httpStatus: 503 });
     const initialHasLocalPorts = Boolean(hasLocalPorts);
     if (initialHasLocalPorts) {
       this.tunnelLocalPorts.set(tunnelId, true);
@@ -781,8 +846,7 @@ export class McpHost {
 
     const id = crypto.randomUUID();
     const now = Date.now();
-    this.files.initSessionDir(id);
-    const resolvedMode = normalizeToolMode(toolMode, this.toolMode);
+    const resolvedMode = toolMode;
 
     const session = {
       id,
@@ -838,22 +902,43 @@ export class McpHost {
       mcpServer: null,
     };
 
-    const userConfig = {
-      browser: { isolated: false },
-      outputDir: this.files.downloadsDir(id),
-      filePaths: "absolute",
-      allowUnrestrictedFileAccess: true,
-      ignoreRoots: true,
-      timeouts: {
-        action: 15_000,
-        navigation: 60_000,
-        idle: 0,
-      },
-    };
-
-    const transport = this.createTransport(id);
+    let finishInit;
+    const pending = { session, cancelled: false, done: new Promise(resolve => { finishInit = resolve; }) };
+    this.initializingSessions.set(id, pending);
     this.initializingTunnels.set(tunnelId, (this.initializingTunnels.get(tunnelId) || 0) + 1);
+    let committed = false;
     try {
+      this.files.initSessionDir(id);
+      const userConfig = {
+        browser: { isolated: false },
+        outputDir: this.files.downloadsDir(id),
+        filePaths: "absolute",
+        allowUnrestrictedFileAccess: true,
+        ignoreRoots: true,
+        timeouts: {
+          action: 15_000,
+          navigation: 60_000,
+          idle: 0,
+        },
+      };
+
+      // Capture this exact transport for cancellation hooks in the integrated candidate.
+      const transport = this.createTransport(id);
+      session.transport = transport;
+      const onProtocolCancel=requestId=>{
+        const ctx=this.#getRequestContext();
+        if(!ctx||requestId===undefined)return null;
+        return ()=>{
+          if(ctx.cancelReplyIssued)return;
+          ctx.cancelReplyIssued=true;
+          ctx.protocolCancelled=true;
+          if(session.closed||session.transport!==transport||typeof transport?.send!=="function")return;
+          void Promise.resolve().then(()=>{
+            if(session.closed||session.transport!==transport)return;
+            return transport.send({jsonrpc:"2.0",id:requestId,error:{code:-32000,message:"Request cancelled"}});
+          }).catch(()=>{});
+        };
+      };
       const mcpServer =
         resolvedMode === "code"
           ? createCodeModeServer({
@@ -863,11 +948,17 @@ export class McpHost {
               files: this.files,
               executor: this.#getCodeExecutor(),
               getRequestSignal: () => this.#getRequestSignal(),
+              onProtocolCancel,
+              registerActionReceipt:receipt=>{
+                const ctx=this.#getRequestContext();
+                if(ctx)ctx.receipt=receipt;
+              },
               runCodeTimeoutMs: this.runCodeTimeoutMs,
               defaultTimezoneId: this.defaultTimezoneId,
               defaultLocale: this.defaultLocale,
               reapplyLoopbackPermission: () => this.reapplyLoopbackPermission(session),
               recordAction: (entry) => this.recordAction(session, entry),
+              journalBegin: this.actionJournal?.bind(session.clientId, session.id)?.begin || null,
               waitForTakeoverRelease: (opts) =>
                 this.waitForTakeoverRelease(session.id, session.clientId, {
                   ...opts,
@@ -880,21 +971,52 @@ export class McpHost {
               consumePendingTakeoverSummary: () => this.consumePendingTakeoverSummary(session),
             })
           : await this.createConnection(userConfig, () => this.#ensureContext(session));
+      session.mcpServer = mcpServer;
+      if(resolvedMode==="classic"){
+        // Pinned Playwright MCP returns a Server with its validated handler
+        // already registered; no public getter exists. Preserve validation
+        // and observe raw handler completion even if transport suppresses reply.
+        const handlers=mcpServer._requestHandlers,original=handlers?.get("tools/call");
+        if(typeof original==="function"){
+          handlers.set("tools/call",async(request,extra)=>{
+            const ctx=this.#getRequestContext();
+            if(!ctx?.classicSignal)throw Error("Classic request has no writer lease");
+            const cancel=onProtocolCancel(extra?.requestId??request.id);
+            if(cancel)extra?.signal?.addEventListener("abort",cancel,{once:true});
+            try{
+              if(extra?.signal?.aborted)cancel?.();
+              const signal=extra?.signal?AbortSignal.any([ctx.classicSignal,extra.signal]):ctx.classicSignal;
+              signal.throwIfAborted();
+              return await observeRawOperation(original(request,{...extra,signal}),ctx.classicSignal);
+            }finally{if(cancel)extra?.signal?.removeEventListener("abort",cancel);}
+          });
+          session.classicTracksHandler=true;
+        }else if(this.createConnection===defaultCreateConnection){
+          throw Error("Unsupported Classic MCP adapter: tools/call handler unavailable");
+        }
+      }
+      if (pending.cancelled || this.closed) throw new Error("Session initialization cancelled");
       await mcpServer.connect(transport);
-
+      if (pending.cancelled || this.closed) throw new StructuredError({
+        layer: LAYERS.BROWSER, code: ERROR_CODES.CONTEXT_CLOSED, message: "Session initialization cancelled", httpStatus: 503,
+      });
       if (this.tunnelLocalPorts.has(tunnelId)) {
         session.hasLocalPorts = Boolean(this.tunnelLocalPorts.get(tunnelId));
       }
-      session.transport = transport;
-      session.mcpServer = mcpServer;
       this.sessions.set(id, session);
+      committed = true;
       return session;
     } finally {
-      const remaining = (this.initializingTunnels.get(tunnelId) || 1) - 1;
-      if (remaining <= 0) {
-        this.initializingTunnels.delete(tunnelId);
-      } else {
-        this.initializingTunnels.set(tunnelId, remaining);
+      try { if (!committed) await this.#disposeSession(session); } finally {
+        this.initializingSessions.delete(id);
+        const remaining = (this.initializingTunnels.get(tunnelId) || 1) - 1;
+        if (remaining <= 0) {
+          this.initializingTunnels.delete(tunnelId);
+        } else {
+          this.initializingTunnels.set(tunnelId, remaining);
+        }
+        if (!committed && remaining <= 0 && ![...this.sessions.values()].some(s => s.tunnelId === tunnelId)) this.tunnelLocalPorts.delete(tunnelId);
+        finishInit();
       }
     }
   }
@@ -917,7 +1039,13 @@ export class McpHost {
       }
       const reqUrl = new URL(req.url || "/mcp", BROWSER_VIRTUAL_ORIGIN);
       const rawQueryMode = reqUrl.searchParams.get("mode");
-      const requestedMode = normalizeToolMode(rawQueryMode, this.toolMode);
+      const explicitMode = String(rawQueryMode || "").trim().toLowerCase();
+      if (explicitMode && explicitMode !== "code" && explicitMode !== "classic") {
+        throw new StructuredError({ layer: LAYERS.PLAYWRIGHT_MCP, code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+          message: "Unsupported MCP mode; use code or classic", httpStatus: 400 });
+      }
+      const requestedMode = explicitMode || this.toolMode;
+      assertModeAllowed(req, requestedMode);
       if (rawQueryMode && !this.allowModeOverride && requestedMode !== this.toolMode) {
         throw new StructuredError({
           layer: LAYERS.AUTH,
@@ -955,10 +1083,9 @@ export class McpHost {
         created: true,
       };
     }
-    return {
-      session: this.getSessionForClient(incomingSessionId, clientId),
-      created: false,
-    };
+    const session = this.getSessionForClient(incomingSessionId, clientId);
+    assertModeAllowed(req, session.toolMode);
+    return { session, created: false };
   }
 
   #enforceClassicToolConfinement(session, body) {
@@ -1043,16 +1170,21 @@ export class McpHost {
     }
 
     const { session, created } = await this.#resolveSessionForPost(req, body);
+    if (created && (res.destroyed || res.writableEnded)) { await this.closeSession(session.id); return; }
     const now = Date.now();
     session.lastActiveAt = new Date(now).toISOString();
     session.lastAgentActivityAt = now;
     session.viewerPinStartedAt = 0;
     session.expiresAt = Math.max(session.expiresAt, now + this.sessionTtlMs);
-    const isToolCall = body.method === "tools/call";
-    const toolName = isToolCall ? String(body.params?.name || "") : "";
-    const isReadOnlyDocsCall = isToolCall && toolName === "browser_docs";
-    const isTakeoverWaitCall = isToolCall && toolName === "browser_wait_for_release";
-    const isTakeoverExemptCall = isReadOnlyDocsCall || isTakeoverWaitCall;
+    if(session.toolMode==="classic"&&body.method==="notifications/cancelled"){
+      const call=session.classicActiveCall;
+      if(call&&call.id===body.params?.requestId)call.cancel();
+      // Native SDK gets the notification too.
+    }
+    const isToolCall=body.method==="tools/call";
+    const toolName=isToolCall?String(body.params?.name||""):"";
+    const classic=session.toolMode==="classic"&&isToolCall;
+    const isTakeoverExemptCall=!classic&&isToolCall&&(toolName==="browser_docs"||toolName==="browser_wait_for_release");
 
     // Fast-fail mutating tools/call while Takeover Lock is active (exempt read-only browser_docs & browser_wait_for_release).
     if (isToolCall && !isTakeoverExemptCall && session.takeover.active) {
@@ -1063,156 +1195,215 @@ export class McpHost {
         remediation: TAKEOVER_REMEDIATION,
         httpStatus: 409,
       });
-      sendJsonResponse(res, {
-        statusCode: 409,
-        payload: makeJsonRpcError(body.id, lockErr),
-        headers: { "Mcp-Session-Id": session.id },
-      });
+      sendExecuteError(res,body,session,lockErr);
       return;
     }
 
-    if (isToolCall && !isTakeoverExemptCall && toolName) {
-      const action = formatSafeToolCallAction(toolName, body.params?.arguments, new Date(now).toISOString());
-      session.lastAction = action;
-      session.activeStream?.notifyAgentAction?.(action);
+    // Classic reads may lazy allocate or switch current pages; serialize
+    // tools/call without queuing, not tools/list or notifications.
+    let releaseClassic,closeClassic,ownedClassic,classicClock;
+    if(classic){
+      try{releaseClassic=acquireExecuteLease(session);}
+      catch(err){sendExecuteError(res,body,session,err);return;}
     }
-
-    try {
-      this.#enforceClassicToolConfinement(session, body);
-    } catch (err) {
-      const se =
-        err instanceof StructuredError
-          ? err
-          : new StructuredError({
-              layer: LAYERS.SANDBOX,
-              code: ERROR_CODES.UPLOAD_OUTSIDE_ROOT,
-              message: err instanceof Error ? err.message : String(err),
-              httpStatus: 403,
-            });
-      sendJsonResponse(res, {
-        statusCode: se.httpStatus || 403,
-        payload: makeJsonRpcError(body.id, se),
-        headers: { "Mcp-Session-Id": session.id },
-      });
-      return;
-    }
-
-    // StreamableHTTPServerTransport checks Accept for both json and event-stream even in JSON mode.
-    const accept = String(req.headers.accept || "");
-    if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
-      req.headers.accept = "application/json, text/event-stream";
-    }
-
-    const beforeDownloads = isToolCall && !isTakeoverExemptCall ? await this.files.snapshotDownloadsDir(session.id) : null;
     const takeoverSignalAtStart = isToolCall && !isTakeoverExemptCall ? session.takeoverAbort.signal : null;
     const reqAbort = new AbortController();
     const reqCtx = { signal: reqAbort.signal, ackedTakeoverId: null };
-    const restoreUnackedTakeoverIfNeeded = () => {
-      if (reqCtx.ackedTakeoverId !== null) {
-        this.restoreUnacknowledgedTakeover(session, reqCtx.ackedTakeoverId);
+    if(classic){
+      reqCtx.classicSignal=AbortSignal.any([session.abortController.signal,takeoverSignalAtStart,reqAbort.signal]);
+      reqCtx.signal=reqCtx.classicSignal;
+      closeClassic=openWriterFence(reqCtx.classicSignal,releaseClassic);
+      ownedClassic={id:body.id,cancel:()=>{reqCtx.protocolCancelled=true;reqAbort.abort(new StructuredError({
+        layer:LAYERS.TRANSPORT,code:ERROR_CODES.TOOL_EXECUTION_FAILED,httpStatus:499,message:"Classic request cancelled"
+      }));}};
+      session.classicActiveCall=ownedClassic;
+      const limit=runCodeTimeoutForCall(body,this.runCodeTimeoutMs);
+      if(limit>0){
+        classicClock=setTimeout(()=>reqAbort.abort(new StructuredError({
+          layer:LAYERS.PLAYWRIGHT_MCP,code:ERROR_CODES.RUN_CODE_TIMEOUT,httpStatus:504,
+          message:`${toolName} exceeded timeout (${limit}ms)`,remediation:"Inspect browser state before retrying; work may already have taken effect."
+        })),limit);classicClock.unref?.();
       }
-    };
-    const onResClose = () => {
-      if (!res.writableFinished) {
-        reqAbort.abort(
-          new StructuredError({
-            layer: LAYERS.TRANSPORT,
-            code: ERROR_CODES.TOOL_EXECUTION_FAILED,
-            message: "Client disconnected before MCP response completed",
-            httpStatus: 499,
-          })
-        );
-      }
-    };
-    res.once?.("close", onResClose);
-
-    const bufRes = new BufferedHttpResponse();
-    const runPromise = this.requestSignalStore.run(reqCtx, async () => {
-      await session.transport.handleRequest(req, bufRes, body);
-      await bufRes.donePromise;
-    });
-    const settledCall = isToolCall && !isTakeoverExemptCall ? runPromise.catch(() => {}) : null;
-    if (settledCall) session.inFlightCalls.add(settledCall);
-
-    try {
-      await this.#executeWithOptionalTimeout(body, runPromise);
-    } catch (err) {
-      restoreUnackedTakeoverIfNeeded();
-      if (created) {
-        await this.closeSession(session.id);
-      }
-      throw err;
-    } finally {
-      res.off?.("close", onResClose);
-      if (settledCall) session.inFlightCalls.delete(settledCall);
     }
-
-    if (created && bufRes.statusCode >= 400) {
-      await this.closeSession(session.id);
-      const errBuf = bufRes.bodyBuffer();
-      const errHeaders = {};
-      for (const [k, v] of bufRes.headers.entries()) {
-        if (k.toLowerCase() !== "mcp-session-id") errHeaders[k] = v;
+    try{
+      if (isToolCall && !isTakeoverExemptCall && toolName) {
+        const action = formatSafeToolCallAction(toolName, body.params?.arguments, new Date(now).toISOString());
+        session.lastAction = action;
+        session.activeStream?.notifyAgentAction?.(action);
       }
-      errHeaders["content-length"] = errBuf.length;
-      res.writeHead(bufRes.statusCode, errHeaders);
-      res.end(errBuf);
-      return;
-    }
 
-    if (isToolCall && !isTakeoverExemptCall && takeoverSignalAtStart?.aborted) {
-      // Restore pending humanTakeover summary if this call was aborted before its response could be delivered.
-      restoreUnackedTakeoverIfNeeded();
-      const lockErr =
-        takeoverSignalAtStart.reason instanceof StructuredError
-          ? takeoverSignalAtStart.reason
-          : new StructuredError({
-              layer: LAYERS.PLAYWRIGHT_MCP,
-              code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
-              message: "Interactive takeover interrupted the active tool call",
-              remediation: TAKEOVER_REMEDIATION,
-              httpStatus: 409,
-            });
-      sendJsonResponse(res, {
-        statusCode: 409,
-        payload: makeJsonRpcError(body.id, lockErr),
-        headers: { "Mcp-Session-Id": session.id },
+      try {
+        this.#enforceClassicToolConfinement(session, body);
+      } catch (err) {
+        const se =
+          err instanceof StructuredError
+            ? err
+            : new StructuredError({
+                layer: LAYERS.SANDBOX,
+                code: ERROR_CODES.UPLOAD_OUTSIDE_ROOT,
+                message: err instanceof Error ? err.message : String(err),
+                httpStatus: 403,
+              });
+        sendJsonResponse(res, {
+          statusCode: se.httpStatus || 403,
+          payload: makeJsonRpcError(body.id, se),
+          headers: { "Mcp-Session-Id": session.id },
+        });
+        return;
+      }
+
+      // StreamableHTTPServerTransport checks Accept for both json and event-stream even in JSON mode.
+      const accept = String(req.headers.accept || "");
+      if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
+        req.headers.accept = "application/json, text/event-stream";
+      }
+
+      const restoreUnackedTakeoverIfNeeded = () => {
+        if (reqCtx.ackedTakeoverId !== null) {
+          this.restoreUnacknowledgedTakeover(session, reqCtx.ackedTakeoverId);
+        }
+      };
+      const onResClose = () => {
+        if (!res.writableFinished) {
+          if(created)void this.closeSession(session.id).catch(()=>{});
+          reqAbort.abort(
+            new StructuredError({
+              layer: LAYERS.TRANSPORT,
+              code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+              message: "Client disconnected before MCP response completed",
+              httpStatus: 499,
+            })
+          );
+        }
+      };
+      if(created&&(res.destroyed||req.aborted)){await this.closeSession(session.id);return;}
+      res.once?.("close",onResClose);
+      if(created)res.once?.("finish",()=>res.off?.("close",onResClose));
+
+
+      let beforeDownloads;
+      try{
+        const snapshot=isToolCall&&!isTakeoverExemptCall?this.files.snapshotDownloadsDir(session.id):null;
+        beforeDownloads=classic?await untilAbort(snapshot,reqCtx.classicSignal):await snapshot;
+        if(classic){
+          if(res.destroyed||req.aborted)reqAbort.abort(Error("Classic request disconnected"));
+          reqCtx.classicSignal.throwIfAborted();
+        }
+      }catch(err){
+        if(!created)res.off?.("close",onResClose);
+        if(reqCtx.protocolCancelled&&!res.destroyed){res.writeHead(204);res.end();return;}
+        if(classic&&(res.destroyed||req.aborted))return;
+        if(classic&&takeoverSignalAtStart.aborted){sendExecuteError(res,body,session,takeoverSignalAtStart.reason);return;}
+        throw err;
+      }
+      const bufRes = new BufferedHttpResponse(this.maxResponseBytes);
+      const runPromise = this.requestSignalStore.run(reqCtx, async () => {
+        await session.transport.handleRequest(req, bufRes, body);
+        await bufRes.donePromise;
       });
-      return;
-    }
+      if(classic&&!session.classicTracksHandler)observeRawOperation(runPromise,reqCtx.classicSignal);
+      const settledCall = isToolCall && !isTakeoverExemptCall ? runPromise.catch(() => {}) : null;
+      if (settledCall) session.inFlightCalls.add(settledCall);
 
-    await this.#writeMcpResponse(res, {
-      session,
-      body,
-      bufRes,
-      isToolCall,
-      beforeDownloads,
-      onUndelivered: restoreUnackedTakeoverIfNeeded,
-    });
+      try {
+        if(classic)await untilAbort(runPromise,reqCtx.classicSignal);
+        else await this.#executeWithOptionalTimeout(body,runPromise);
+      } catch (err) {
+        restoreUnackedTakeoverIfNeeded();
+        if (created) {
+          await this.closeSession(session.id);
+        }
+        if(classic){
+          if(reqCtx.protocolCancelled){if(!res.destroyed&&!res.writableEnded){res.writeHead(204);res.end();}return;}
+          if(res.destroyed||req.aborted)return;
+          if(takeoverSignalAtStart.aborted){sendExecuteError(res,body,session,takeoverSignalAtStart.reason);return;}
+        }
+        if(err instanceof StructuredError&&err.code===ERROR_CODES.RUN_CODE_TIMEOUT){
+          reqAbort.abort(err);
+          if(reqCtx.receipt){sendExecuteError(res,body,session,err,reqCtx.receipt);return;}
+        }
+        throw err;
+      } finally {
+        if(!created)res.off?.("close",onResClose);
+        if (settledCall) session.inFlightCalls.delete(settledCall);
+      }
+
+      if(reqCtx.protocolCancelled){
+        restoreUnackedTakeoverIfNeeded();
+        if(!res.destroyed&&!res.writableEnded){res.writeHead(204);res.end();}
+        return;
+      }
+      if(created&&bufRes.oversized){
+        await this.closeSession(session.id);
+        const err=new StructuredError({layer:LAYERS.PLAYWRIGHT_MCP,code:ERROR_CODES.RESPONSE_TOO_LARGE,
+          message:"MCP initialize response exceeds the configured limit",httpStatus:413});
+        sendJsonResponse(res,{statusCode:413,payload:makeJsonRpcError(body.id,err)});return;
+      }
+      if (created && bufRes.statusCode >= 400) {
+        await this.closeSession(session.id);
+        const errBuf = bufRes.bodyBuffer();
+        const errHeaders = {};
+        for (const [k, v] of bufRes.headers.entries()) {
+          if (k.toLowerCase() !== "mcp-session-id") errHeaders[k] = v;
+        }
+        errHeaders["content-length"] = errBuf.length;
+        res.writeHead(bufRes.statusCode, errHeaders);
+        res.end(errBuf);
+        return;
+      }
+
+      if (isToolCall && !isTakeoverExemptCall && takeoverSignalAtStart?.aborted) {
+        // Restore pending humanTakeover summary if this call was aborted before its response could be delivered.
+        restoreUnackedTakeoverIfNeeded();
+        const lockErr =
+          takeoverSignalAtStart.reason instanceof StructuredError
+            ? takeoverSignalAtStart.reason
+            : new StructuredError({
+                layer: LAYERS.PLAYWRIGHT_MCP,
+                code: ERROR_CODES.HUMAN_TAKEOVER_ACTIVE,
+                message: "Interactive takeover interrupted the active tool call",
+                remediation: TAKEOVER_REMEDIATION,
+                httpStatus: 409,
+              });
+        sendExecuteError(res,body,session,lockErr,reqCtx.receipt);
+        return;
+      }
+
+      await this.#writeMcpResponse(res, {
+        session,
+        body,
+        bufRes,
+        isToolCall,
+        beforeDownloads,
+        receipt:reqCtx.receipt,
+        onUndelivered: restoreUnackedTakeoverIfNeeded,
+      });
+    }finally{
+      if(ownedClassic&&session.classicActiveCall===ownedClassic)session.classicActiveCall=null;
+      if(classicClock)clearTimeout(classicClock);
+      if(closeClassic){reqAbort.abort();closeClassic();}
+      else releaseClassic?.();
+    }
   }
 
-  async #writeMcpResponse(res, { session, body, bufRes, isToolCall, beforeDownloads, onUndelivered = null }) {
+  async #writeMcpResponse(res, { session, body, bufRes, isToolCall, beforeDownloads, receipt=null, onUndelivered = null }) {
     if (res.destroyed || res.writableEnded) {
       onUndelivered?.();
       return;
     }
-    const responseBuf = bufRes.bodyBuffer();
-    if (responseBuf.length > this.maxResponseBytes) {
+    if(bufRes.oversized) {
       onUndelivered?.();
       const capErr = new StructuredError({
         layer: LAYERS.PLAYWRIGHT_MCP,
         code: ERROR_CODES.RESPONSE_TOO_LARGE,
-        message: `MCP response (${responseBuf.length} bytes) exceeds limit (${this.maxResponseBytes} bytes)`,
-        remediation: "Reduce snapshot/image payload size and retry",
+        message: `MCP response exceeds limit (${this.maxResponseBytes} bytes)`,
+        remediation: "Inspect current state before retrying: actions may already have taken effect. Request a smaller result in a separate read-only call.",
         httpStatus: 413,
       });
-      sendJsonResponse(res, {
-        statusCode: 413,
-        payload: makeJsonRpcError(body.id, capErr),
-        headers: { "Mcp-Session-Id": session.id },
-      });
+      sendExecuteError(res,body,session,capErr,receipt);
       return;
     }
+    const responseBuf=bufRes.bodyBuffer();
 
     const outHeaders = {};
     for (const [k, v] of bufRes.headers.entries()) {
@@ -1275,6 +1466,10 @@ export class McpHost {
           httpStatus: 409,
         });
       }
+      if (session.takeover.active && session.takeover.ready) {
+        this.#armTakeoverTimer(session, cleanViewer);
+        return { active: true, expiresAt: new Date(session.takeover.expiresAt).toISOString() };
+      }
       // Claim Takeover Lock immediately so new agent calls fast-fail, but keep takeover.ready=false
       // until inFlightCalls have drained and TakeoverJournal has captured its initial snapshot.
       const wasActive = session.takeover.active;
@@ -1304,19 +1499,23 @@ export class McpHost {
           })
         );
       }
-      if (session.inFlightCalls.size > 0) {
-        let drainTimer = null;
-        try {
-          await Promise.race([
-            Promise.allSettled([...session.inFlightCalls]),
-            new Promise((resolve) => {
-              drainTimer = setTimeout(resolve, TAKEOVER_DRAIN_WAIT_MS);
-              drainTimer.unref?.();
-            }),
-          ]);
-        } finally {
-          if (drainTimer) clearTimeout(drainTimer);
-        }
+      // An HTTP response can settle before a raw browser promise does. Do not grant
+      // human control while that writer still holds the underlying operation lease.
+      let drainTimer;
+      let drained;
+      try {
+        drained = await Promise.race([
+          Promise.all([
+            Promise.allSettled([...session.inFlightCalls]).then(() => true),
+            waitForExecuteLeaseIdle(session, TAKEOVER_DRAIN_WAIT_MS),
+          ]).then(parts => parts.every(Boolean)),
+          new Promise(resolve => {
+            drainTimer = setTimeout(resolve, TAKEOVER_DRAIN_WAIT_MS, false);
+            drainTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (drainTimer) clearTimeout(drainTimer);
       }
       if (session.closed) {
         throw new StructuredError({
@@ -1329,6 +1528,16 @@ export class McpHost {
       if (!session.takeover.active || session.takeover.journal !== journal) {
         return { active: false, expiresAt: "" };
       }
+      if (!drained || executeLeaseHeld(session)) {
+        await this.releaseTakeover(session, "writer_busy");
+        throw new StructuredError({
+          layer: LAYERS.PLAYWRIGHT_MCP, code: ERROR_CODES.SESSION_BUSY, httpStatus: 409,
+          message: "Previous browser writer is still settling; takeover was not granted.",
+          remediation: "Retry Take Control after the existing operation settles.",
+        });
+      }
+      if (session.takeover.finalizingPromise) await session.takeover.finalizingPromise.catch(() => {});
+      if (!session.takeover.active || session.takeover.journal !== journal) return { active: false, expiresAt: "" };
       await journal.start();
       if (session.closed) {
         throw new StructuredError({
@@ -1341,6 +1550,7 @@ export class McpHost {
       if (!session.takeover.active || session.takeover.journal !== journal) {
         return { active: false, expiresAt: "" };
       }
+      if (session.takeover.ready) return { active: true, expiresAt: new Date(session.takeover.expiresAt).toISOString() };
       session.takeover.ready = true;
       for (const wake of session.takeover.acquireWaiters) {
         wake(true);
@@ -1396,8 +1606,11 @@ export class McpHost {
       session.takeover.timer = null;
     }
     const wasActive = session.takeover.active;
+    const wasReady = session.takeover.ready;
+    const frozenPage = resolveActiveTab(session, session.context, { human: true }).page;
     const releaseSeq = session.takeover.seq;
     const journal = session.takeover.journal;
+    journal?.freezePage?.(frozenPage);
     const waiters = [...session.takeover.releaseWaiters];
     session.takeover.releaseWaiters.clear();
     session.takeover.active = false;
@@ -1434,6 +1647,14 @@ export class McpHost {
     }
 
     session.activeStream?.notifyTakeover(false, reason);
+    if (!wasReady) {
+      // A declined/interrupted claim isn't a completed human takeover.
+      journal?.discard?.();
+      const denial = { kind: TAKEOVER_NOT_GRANTED,
+        ...(reason === "writer_busy" ? { code: ERROR_CODES.SESSION_BUSY } : {}) };
+      for (const wake of waiters) wake(session.closed ? null : denial);
+      return null;
+    }
 
     const prevFinalizing = session.takeover.finalizingPromise;
     const finalizePromise = (async () => {
@@ -1449,7 +1670,7 @@ export class McpHost {
         }
       }
       if (!record) {
-        const after = await captureSessionPageSnapshot(session);
+        const after = await captureSessionPageSnapshot(session, { human: true, frozenPage });
         const nowIso = new Date().toISOString();
         record = {
           takeoverId: releaseSeq,
@@ -1457,7 +1678,7 @@ export class McpHost {
           startedAt: nowIso,
           releasedAt: nowIso,
           durationMs: 0,
-          before: { url: after.url, title: after.title, tabCount: after.tabCount, activeTabIndex: after.activeTabIndex },
+          before: { url: after.url, title: after.title, tabCount: after.tabCount, activeTabIndex: after.activeTabIndex, tabId: after.tabId, contextGeneration: after.contextGeneration },
           after,
           humanActions: {
             navigations: [],
@@ -1717,8 +1938,11 @@ export class McpHost {
         if (settled || signal?.aborted || session.closed) return false;
         settled = true;
         cleanup();
-        resolve({ kind: record ? "released" : "session_closed", record });
-        return Boolean(record);
+        const denied = record?.kind === TAKEOVER_NOT_GRANTED;
+        resolve(denied
+          ? { kind: "takeover_not_granted", code: record.code }
+          : { kind: record ? "released" : "session_closed", record });
+        return Boolean(record && !denied);
       };
       const onSessionAbort = () => {
         if (settled) return;
@@ -1779,11 +2003,13 @@ export class McpHost {
       }
       if (session.takeover.active) {
         return {
-          status: "still_active",
-          active: true,
+          status: session.takeover.ready ? "still_active" : "takeover_pending",
+          active: Boolean(session.takeover.ready),
           elapsedMs: Date.now() - startedAt,
           remainingIdleMs: Math.max(0, (session.takeover.expiresAt || 0) - Date.now()),
-          message: "Human is still in Takeover mode. Call browser_wait_for_release again to keep waiting without polling browser_execute.",
+          message: session.takeover.ready
+            ? "Human is still in Takeover mode. Call browser_wait_for_release again to keep waiting without polling browser_execute."
+            : "A Takeover claim is pending; human control has not been granted. Keep waiting until it is granted/released or declined.",
         };
       }
       return {
@@ -1792,6 +2018,11 @@ export class McpHost {
         message: "Takeover control is no longer active.",
         currentPage: await captureSessionPageSnapshot(session),
       };
+    }
+    if (outcome.kind === "takeover_not_granted") {
+      return { status: "takeover_not_granted", active: false,
+        ...(outcome.code ? { code: outcome.code } : {}),
+        message: "Takeover claim ended before control was granted; the session remains open." };
     }
     if (outcome.kind === "released" && outcome.record) {
       if (session.closed) {
@@ -1848,11 +2079,13 @@ export class McpHost {
       }
     }
     return {
-      status: "still_active",
-      active: true,
+      status: session.takeover.ready ? "still_active" : "takeover_pending",
+      active: Boolean(session.takeover.ready),
       elapsedMs: Date.now() - startedAt,
       remainingIdleMs: Math.max(0, (session.takeover.expiresAt || 0) - Date.now()),
-      message: "Human is still in Takeover mode. Call browser_wait_for_release again to keep waiting without polling browser_execute.",
+      message: session.takeover.ready
+            ? "Human is still in Takeover mode. Call browser_wait_for_release again to keep waiting without polling browser_execute."
+            : "A Takeover claim is pending; human control has not been granted. Keep waiting until it is granted/released or declined.",
     };
   }
 
@@ -1966,17 +2199,19 @@ export class McpHost {
       matching.map(async (session) => {
         let pages = [];
         let viewport = { ...DEFAULT_VIEWPORT };
+        let active = resolveActiveTab(session, session.context, { human: Boolean(session.takeover.active) });
         if (session.context && typeof session.context.pages === "function") {
-          const open = session.context.pages().filter((p) => typeof p.isClosed !== "function" || !p.isClosed());
+          const open = openSessionPages(session.context);
+          active = resolveActiveTab(session, session.context, { pages: open, human: Boolean(session.takeover.active) });
           pages = await Promise.all(
             open.map(async (pg, i) => ({
               index: i,
+              ...tabIdentity(session, session.context, pg),
               url: typeof pg.url === "function" ? pg.url() : "",
               title: await this.#readPageTitleFast(pg),
             }))
           );
-          const activeIdx = session.activeStream ? session.activeStream.activePageIndex : session.activePageIndex || 0;
-          const activePg = open[Math.min(activeIdx, Math.max(0, open.length - 1))];
+          const activePg = active.page;
           const vp = activePg && typeof activePg.viewportSize === "function" ? activePg.viewportSize() : null;
           if (vp && vp.width > 0 && vp.height > 0) {
             viewport = { width: vp.width, height: vp.height };
@@ -2025,7 +2260,9 @@ export class McpHost {
           hdActive: Boolean(session.activeStream?.isHd?.()),
           viewport,
           pages,
-          activePageIndex: session.activeStream ? session.activeStream.activePageIndex : session.activePageIndex || 0,
+          activePageIndex: active.index,
+          tabId: active.page ? active.tabId : null,
+          contextGeneration: active.contextGeneration,
         };
       })
     );
@@ -2035,8 +2272,12 @@ export class McpHost {
   async closeSession(sessionId) {
     const session = this.sessions.get(sessionId);
     if (!session || session.closed) return;
-    session.closed = true;
     this.sessions.delete(sessionId);
+    await this.#disposeSession(session);
+  }
+
+  async #disposeSession(session) {
+    session.closed = true;
     session.abortController?.abort(
       new StructuredError({
         layer: LAYERS.BROWSER,
@@ -2062,14 +2303,17 @@ export class McpHost {
       /* ignore */
     }
     if (session.releaseContext) {
-      await session.releaseContext().catch(() => {});
+      const diag=this.diagnosticTiming,releaseAt=diag?performance.now():0;
+      try{await session.releaseContext();if(diag)diag.record("contextRelease",releaseAt,performance.now());}
+      catch{if(diag)diag.record("contextReleaseFailed",releaseAt,performance.now());}
       session.releaseContext = null;
     }
     if (session.releaseSlot) {
       session.releaseSlot();
       session.releaseSlot = null;
     }
-    await this.files.removeSessionDir(sessionId).catch(() => {});
+    await session.contextPromise?.catch(() => {});
+    await this.files.removeSessionDir(session.id).catch(() => {});
   }
 
   async setTunnelLocalPorts(tunnelId, hasLocalPorts) {
@@ -2089,11 +2333,13 @@ export class McpHost {
 
   async closeTunnelSessions(tunnelId) {
     this.tunnelLocalPorts.delete(tunnelId);
+    const pending = [...this.initializingSessions.values()].filter(p => p.session.tunnelId === tunnelId);
+    for (const init of pending) { init.cancelled = true; init.session.abortController.abort(); }
     const targets = [];
     for (const session of this.sessions.values()) {
       if (session.tunnelId === tunnelId) targets.push(session.id);
     }
-    await Promise.allSettled(targets.map((id) => this.closeSession(id)));
+    await Promise.allSettled([...targets.map(id => this.closeSession(id)), ...pending.map(p => p.done)]);
   }
 
   // Dual-trigger cgroup/SHM emergency safety net: demotes HD streams first, then evicts only
@@ -2173,10 +2419,13 @@ export class McpHost {
   }
 
   async close() {
+    this.closed = true;
+    const pending = [...this.initializingSessions.values()];
+    for (const init of pending) { init.cancelled = true; init.session.abortController.abort(); }
     clearInterval(this.ttlTimer);
     this.tunnelLocalPorts.clear();
     const ids = [...this.sessions.keys()];
-    await Promise.allSettled(ids.map((id) => this.closeSession(id)));
+    await Promise.allSettled([...ids.map(id => this.closeSession(id)), ...pending.map(p => p.done)]);
     if (this.ownsCodeExecutor && this.codeExecutor) {
       await this.codeExecutor.close();
       this.codeExecutor = null;

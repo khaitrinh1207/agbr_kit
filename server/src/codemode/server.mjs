@@ -7,6 +7,9 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { ERROR_CODES, LAYERS, StructuredError } from "../errors.mjs";
 import { sanitizeSessionName } from "../utils.mjs";
 import { BROWSER_EXECUTE_DESCRIPTION, DOC_TOPICS, searchBrowserDocs } from "./docs.mjs";
+import { acquireExecuteLease } from "./writer-lease.mjs";
+import { openWriterFence, observeRawOperation, untilAbort, toolBudget } from "./execution-lifetime.mjs";
+import { trackActionReceipt } from "./action-receipt.mjs";
 import { CodeModeSession, SDK_METHODS } from "./sdk.mjs";
 
 const require = createRequire(import.meta.url);
@@ -20,6 +23,7 @@ const CODE_MODE_VERSION = (() => {
   }
 })();
 
+const noop = () => {};
 const DEFAULT_RESULT_CAP_BYTES = 32 * 1024;
 const MIN_RESULT_CAP_BYTES = 1024;
 const HARD_RESULT_CAP_BYTES = 256 * 1024;
@@ -35,6 +39,7 @@ const CODE_MODE_TOOLS = Object.freeze([
           type: "string",
           description: "Async JS/TS script body or `async (browser) => { ... }` using the `browser` SDK.",
         },
+        actionReceipt: { type: "boolean", description: "On interruption, return a redacted operation receipt; inspect before retry." },
         timeoutMs: {
           type: "number",
           description: "Optional wall-clock timeout in ms (clamped to server RUN_CODE_TIMEOUT_MS).",
@@ -99,7 +104,7 @@ const CODE_MODE_TOOLS = Object.freeze([
       properties: {
         timeoutMs: {
           type: "number",
-          description: "Optional wait budget in ms (default 45000, max 300000). Returns status='still_active' cleanly if still held.",
+          description: "Optional wait budget in ms (default 45000, max 300000). Returns still_active if held, takeover_pending for a pending claim, or takeover_not_granted if the claim ended before control was granted.",
         },
         waitForAcquire: {
           type: "boolean",
@@ -109,6 +114,14 @@ const CODE_MODE_TOOLS = Object.freeze([
     },
   },
 ]);
+
+function stablePageIdentity(value) {
+  return {
+    ...(typeof value?.tabId === "string" && /^t-[a-zA-Z0-9_-]{16}$/.test(value.tabId) ? { tabId: value.tabId } : value?.tabId === null ? { tabId: null } : {}),
+    ...(Number.isSafeInteger(value?.contextGeneration) ? { contextGeneration: value.contextGeneration } : {}),
+    ...(Number.isSafeInteger(value?.activeTabIndex) ? { activeTabIndex: value.activeTabIndex } : {}),
+  };
+}
 
 function cloneHumanTakeoverForCompaction(ht) {
   if (!ht || typeof ht !== "object") return ht;
@@ -229,8 +242,8 @@ function trimHumanTakeoverToFit(envelope, cap) {
   envelope.humanTakeover = {
     takeoverId: ht.takeoverId,
     reason: String(ht.reason || "").slice(0, 32),
-    before: { url: String(ht.before?.url || "").slice(0, 64), title: String(ht.before?.title || "").slice(0, 40) },
-    after: { url: String(ht.after?.url || "").slice(0, 64), title: String(ht.after?.title || "").slice(0, 40) },
+    before: { url: String(ht.before?.url || "").slice(0, 64), title: String(ht.before?.title || "").slice(0, 40), ...stablePageIdentity(ht.before) },
+    after: { url: String(ht.after?.url || "").slice(0, 64), title: String(ht.after?.title || "").slice(0, 40), ...stablePageIdentity(ht.after) },
     humanActions: {
       summary: String(ha?.summary || "").slice(0, 80),
       downloads:
@@ -259,6 +272,7 @@ export function compactJsonPayload(payload, requestedMaxBytes = DEFAULT_RESULT_C
     logs: trimmedLogs,
     url: String(payload.url || "").slice(0, 512),
     title: String(payload.title || "").slice(0, 256),
+    ...stablePageIdentity(payload),
     downloads: Array.isArray(payload.downloads) ? payload.downloads.slice(-20) : [],
     ...(payload.humanTakeover ? { humanTakeover: cloneHumanTakeoverForCompaction(payload.humanTakeover) } : {}),
   };
@@ -271,6 +285,16 @@ export function compactJsonPayload(payload, requestedMaxBytes = DEFAULT_RESULT_C
   // Trim verbose humanTakeover detail arrays if needed so serialized output stays within cap.
   if (envelope.humanTakeover && Buffer.byteLength(JSON.stringify(envelope), "utf8") > cap) {
     trimHumanTakeoverToFit(envelope, cap);
+  }
+
+  if (Buffer.byteLength(JSON.stringify(envelope), "utf8") > cap) {
+    for (const item of [envelope, envelope.humanTakeover?.before, envelope.humanTakeover?.after]) {
+      if (!item) continue;
+      delete item.activeTabIndex;
+      delete item.contextGeneration;
+      delete item.tabId;
+      if (Buffer.byteLength(JSON.stringify(envelope), "utf8") <= cap) break;
+    }
   }
 
   // Binary search the longest UTF-16 prefix of previewSource whose serialized envelope fits strictly within `cap` UTF-8 bytes.
@@ -366,11 +390,14 @@ export function createCodeModeServer({
   files,
   executor,
   getRequestSignal = () => null,
+  registerActionReceipt = null,
+  onProtocolCancel = null,
   runCodeTimeoutMs = 60_000,
   defaultTimezoneId = "",
   defaultLocale = "",
   reapplyLoopbackPermission = null,
   recordAction = null,
+  journalBegin = null,
   waitForTakeoverRelease = null,
   peekPendingTakeoverSummary = null,
   ackPendingTakeoverSummary = null,
@@ -385,6 +412,7 @@ export function createCodeModeServer({
     defaultLocale,
     reapplyLoopbackPermission,
     recordAction,
+    journalBegin,
   });
   if (session && typeof session === "object") {
     session.flushDownloads = (timeoutMs) => cmSession.flushDownloads(timeoutMs);
@@ -400,7 +428,7 @@ export function createCodeModeServer({
     tools: CODE_MODE_TOOLS,
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra = {}) => {
     const toolName = request.params?.name;
     const args = request.params?.arguments || {};
 
@@ -427,42 +455,38 @@ export function createCodeModeServer({
     }
 
     if (toolName === "browser_file_upload") {
+      const paths = Array.isArray(args.paths) ? args.paths : [];
+      const stageOnly = Boolean(args.stageOnly);
+      const signal = AbortSignal.any([session.abortController?.signal,session.takeoverAbort?.signal,getRequestSignal(),extra.signal].filter(Boolean));
+      let release, settle = null;
+      const cancelled = onProtocolCancel?.(extra.requestId);
+      extra.signal?.addEventListener("abort",cancelled||noop,{once:true});
       try {
-        const paths = Array.isArray(args.paths) ? args.paths : [];
-        if (paths.length === 0) {
-          cmSession.pendingFileChooser = null;
-          return { content: [{ type: "text", text: JSON.stringify({ cleared: true }) }] };
+        if(extra.signal?.aborted)cancelled?.();
+        signal.throwIfAborted();
+        if(!paths.length||!stageOnly)release=acquireExecuteLease(session);
+        if(!paths.length){
+          cmSession.pendingFileChooser=null;
+          return {content:[{type:"text",text:JSON.stringify({cleared:true})}]};
         }
-        const out = await cmSession.attachFiles({
-          pathsOrHandles: paths,
-          target: args.target ?? null,
-          stageOnly: Boolean(args.stageOnly),
-        });
-        return { content: [{ type: "text", text: JSON.stringify(out) }] };
-      } catch (err) {
-        return formatToolError(err);
+        settle=cmSession.attachFiles({pathsOrHandles:paths,target:args.target??null,stageOnly,signal});
+        const out=await untilAbort(settle,signal);
+        return {content:[{type:"text",text:JSON.stringify(out)}]};
+      }catch(err){return formatToolError(err);}
+      finally{
+        extra.signal?.removeEventListener("abort",cancelled||noop);
+        if(release&&settle)settle.then(release,release);
+        else release?.();
       }
     }
 
     if (toolName === "browser_execute") {
-      const rawSessionName =
-        typeof args.session_name === "string"
-          ? args.session_name
-          : typeof args.sessionName === "string"
-          ? args.sessionName
-          : "";
-      if (rawSessionName.trim()) {
-        session.sessionName = sanitizeSessionName(rawSessionName);
-      }
       const code = typeof args.code === "string" ? args.code : "";
-      if (!code.trim()) {
-        return formatToolError(new Error("browser_execute requires a non-empty `code` string"));
-      }
-      const requestedTimeout = Number(args.timeoutMs);
-      const effectiveTimeoutMs =
-        Number.isFinite(requestedTimeout) && requestedTimeout > 0
-          ? Math.min(Math.max(1_000, Math.round(requestedTimeout)), runCodeTimeoutMs)
-          : runCodeTimeoutMs;
+      if (!code.trim()) return formatToolError(new Error("browser_execute requires a non-empty `code` string"));
+      let release;
+      try { release=acquireExecuteLease(session); }
+      catch(err){return formatToolError(err);}
+      const effectiveTimeoutMs=toolBudget(args.timeoutMs,runCodeTimeoutMs);
       const requestedMaxBytes = Number(args.maxBytes);
       const effectiveMaxBytes = Number.isFinite(requestedMaxBytes) ? requestedMaxBytes : DEFAULT_RESULT_CAP_BYTES;
 
@@ -471,48 +495,53 @@ export function createCodeModeServer({
       if (takeoverSignalAtStart) signals.push(takeoverSignalAtStart);
       const reqSignal = getRequestSignal();
       if (reqSignal) signals.push(reqSignal);
-      const combinedSignal = AbortSignal.any(signals);
-
-      const execCtx = {
-        signal: combinedSignal,
-        attachedImages: [],
-        reservedImages: 0,
+      if(extra.signal)signals.push(extra.signal);
+      const execution=new AbortController();
+      signals.push(execution.signal);
+      const signal=AbortSignal.any(signals);
+      const closeWriter=openWriterFence(signal,release);
+      const deadline=performance.now()+effectiveTimeoutMs;
+      const clock=setTimeout(()=>execution.abort(new StructuredError({
+        layer:LAYERS.PLAYWRIGHT_MCP,code:ERROR_CODES.RUN_CODE_TIMEOUT,httpStatus:504,
+        message:`browser_execute exceeded wall-clock timeout (${effectiveTimeoutMs}ms)`,
+        remediation:"Inspect current state before retrying any action.",
+      })),effectiveTimeoutMs);
+      clock.unref?.();
+      const execCtx={signal,deadline,attachedImages:[],reservedImages:0};
+      const dispatchRpc=(method,rpcArgs)=>observeRawOperation(cmSession.dispatch(method,rpcArgs,execCtx),signal);
+      const receipt=args.actionReceipt===true?trackActionReceipt(dispatchRpc,SDK_METHODS,signal):null;
+      const dispatch=(method,rpcArgs)=>{
+        signal.throwIfAborted(); // Never count work which was not dispatched.
+        return receipt?receipt.dispatch(method,rpcArgs):dispatchRpc(method,rpcArgs);
       };
-      const callDownloads = cmSession.beginCallDownloads();
-      const useDeferredAck = typeof peekPendingTakeoverSummary === "function";
-      const pendingHumanTakeover = useDeferredAck
-        ? await peekPendingTakeoverSummary()
-        : typeof consumePendingTakeoverSummary === "function"
-        ? await consumePendingTakeoverSummary()
-        : null;
-      const canDeliverHumanTakeover = () =>
-        Boolean(pendingHumanTakeover) &&
-        !takeoverSignalAtStart?.aborted &&
-        !reqSignal?.aborted &&
-        !session.abortController.signal.aborted;
-
+      const completeCancelledTransport=onProtocolCancel?.(extra.requestId);
+      extra.signal?.addEventListener("abort",completeCancelledTransport||noop,{once:true});
+      let callDownloads,pendingHumanTakeover;
+      const useDeferredAck=typeof peekPendingTakeoverSummary==="function";
+      const canDeliverHumanTakeover=()=>Boolean(pendingHumanTakeover)&&!signal.aborted;
       try {
-        const execOut = await executor.execute({
+        if(extra.signal?.aborted)completeCancelledTransport?.();
+        signal.throwIfAborted();
+        if(receipt)registerActionReceipt?.(receipt);
+        const rawSessionName=typeof args.session_name==="string"?args.session_name:args.sessionName;
+        if(typeof rawSessionName==="string"&&rawSessionName.trim())session.sessionName=sanitizeSessionName(rawSessionName);
+        callDownloads=cmSession.beginCallDownloads();
+        pendingHumanTakeover=await untilAbort(useDeferredAck?peekPendingTakeoverSummary():
+          typeof consumePendingTakeoverSummary==="function"?consumePendingTakeoverSummary():null,signal);
+        signal.throwIfAborted();
+        const execOut = await untilAbort(executor.execute({
           code,
           methods: SDK_METHODS,
           timeoutMs: effectiveTimeoutMs,
-          signal: combinedSignal,
-          dispatchRpc: (method, rpcArgs) => cmSession.dispatch(method, rpcArgs, execCtx),
-        });
+          signal, dispatchRpc:dispatch,
+        }),signal);
 
-        if (combinedSignal.aborted) {
-          throw combinedSignal.reason instanceof StructuredError
-            ? combinedSignal.reason
-            : new StructuredError({
-                layer: LAYERS.PLAYWRIGHT_MCP,
-                code: ERROR_CODES.TOOL_EXECUTION_FAILED,
-                message: "Code execution aborted",
-                httpStatus: 499,
-              });
-        }
-        await cmSession.flushDownloads();
-        const newDownloads = cmSession.endCallDownloads(callDownloads);
-        const pageMeta = await cmSession.currentPageSummary();
+        signal.throwIfAborted();
+        await untilAbort(cmSession.flushDownloads(Math.min(10000,Math.max(1,deadline-performance.now()))),signal);
+        const newDownloads=cmSession.endCallDownloads(callDownloads);
+        // Metadata is optional. Leave time to return a completed script's result.
+        const pageMeta=await untilAbort(cmSession.currentPageSummary(deadline-75),signal);
+        signal.throwIfAborted();
 
         const attachHumanTakeover = canDeliverHumanTakeover();
         if (attachHumanTakeover && useDeferredAck && typeof ackPendingTakeoverSummary === "function") {
@@ -525,6 +554,7 @@ export function createCodeModeServer({
             logs: execOut.logs || [],
             url: pageMeta.url,
             title: pageMeta.title,
+            ...stablePageIdentity({ ...pageMeta, activeTabIndex: pageMeta.index }),
             downloads: newDownloads,
             ...(attachHumanTakeover ? { humanTakeover: pendingHumanTakeover } : {}),
           },
@@ -535,8 +565,13 @@ export function createCodeModeServer({
         };
       } catch (err) {
         cmSession.endCallDownloads(callDownloads);
-        const errResp = formatToolError(err);
-        if (canDeliverHumanTakeover() && errResp?.content?.[0]?.text) {
+        const errResp=receipt?{isError:true,content:[{type:"text",text:JSON.stringify({
+          layer:Object.values(LAYERS).includes(err?.layer)?err.layer:LAYERS.PLAYWRIGHT_MCP,
+          code:Object.values(ERROR_CODES).includes(err?.code)?err.code:ERROR_CODES.TOOL_EXECUTION_FAILED,
+          message:"Execution interrupted; inspect current state before retrying.",
+          actionReceipt:receipt.snapshot(),
+        })}]}:formatToolError(err);
+        if (!receipt && canDeliverHumanTakeover() && errResp?.content?.[0]?.text) {
           if (useDeferredAck && typeof ackPendingTakeoverSummary === "function") {
             ackPendingTakeoverSummary(pendingHumanTakeover.takeoverId);
           }
@@ -549,6 +584,11 @@ export function createCodeModeServer({
           }
         }
         return errResp;
+      }finally{
+        clearTimeout(clock);
+        extra.signal?.removeEventListener("abort",completeCancelledTransport||noop);
+        if(!execution.signal.aborted)execution.abort();
+        closeWriter();
       }
     }
 

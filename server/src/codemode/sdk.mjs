@@ -1,9 +1,11 @@
 // Copyright 2026 Khai Trinh
 // SPDX-License-Identifier: Apache-2.0
 
+import { observeRawOperation } from "./execution-lifetime.mjs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { ERROR_CODES, LAYERS, StructuredError } from "../errors.mjs";
+import { openSessionPages, resolveActiveTab, setActiveTab, stableTabTarget, tabGone, tabIdentity } from "../session-tabs.mjs";
 import {
   DEFAULT_VIEWPORT,
   maskSensitiveText,
@@ -622,6 +624,7 @@ export class CodeModeSession {
     defaultLocale = "",
     reapplyLoopbackPermission = null,
     recordAction = null,
+    journalBegin = null,
   }) {
     this.session = session;
     this.ensureContext = ensureContext;
@@ -631,8 +634,9 @@ export class CodeModeSession {
     this.defaultLocale = defaultLocale || "";
     this.reapplyLoopbackPermission = reapplyLoopbackPermission;
     this.recordAction = recordAction;
+    this.journalBegin = journalBegin;
 
-    this.activePageIndex = 0;
+    this.activePageIndex = session.activePageIndex ?? 0;
     this.contextBound = false;
     this.attachedPages = new WeakSet();
     this.pendingFileChooser = null;
@@ -653,15 +657,13 @@ export class CodeModeSession {
     this.lastElementStates = new WeakMap();
   }
 
-  #setActivePageIndex(idx) {
-    this.activePageIndex = idx;
-    this.session.activePageIndex = idx;
-    // Keep an open Live View on the agent's tab; otherwise the screen stays on the old tab.
+  #setActivePage(context, page, pages = this.#openPages(context)) {
+    const { index } = setActiveTab(this.session, context, page, pages);
+    this.activePageIndex = index;
     const stream = this.session.activeStream;
-    if (stream && typeof stream.followPage === "function") {
-      void Promise.resolve()
-        .then(() => stream.followPage(idx))
-        .catch(() => {});
+    if (page && index >= 0 && stream?.followPage) {
+      // Capture Page identity before the asynchronous CDP attachment.
+      void Promise.resolve().then(() => stream.followPage(index, page)).catch(() => {});
     }
   }
 
@@ -671,7 +673,7 @@ export class CodeModeSession {
     this.dialogActionQueue = [];
     this.activeRoutes = [];
     this.tracingActive = false;
-    this.#setActivePageIndex(0);
+    this.activePageIndex = this.session.activePageIndex = 0;
   }
 
   beginCallDownloads() {
@@ -730,21 +732,17 @@ export class CodeModeSession {
     }
   }
 
-  async #titleWithin(page, ms) {
-    let timer = null;
-    try {
-      return await Promise.race([
-        Promise.resolve()
-          .then(() => page.title())
-          .catch(() => ""),
-        new Promise((resolve) => {
-          timer = setTimeout(() => resolve(""), ms);
-          timer.unref?.();
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
+  async #titleWithin(page,ms,strict=false) {
+    const timeout=()=>new StructuredError({layer:LAYERS.PLAYWRIGHT_MCP,code:ERROR_CODES.RUN_CODE_TIMEOUT,
+      httpStatus:504,message:"Page title was unavailable within the read deadline"});
+    if(ms<=0){if(strict)throw timeout();return "";}
+    let timer;
+    try{
+      const read=Promise.resolve().then(()=>page.title());
+      return await Promise.race([strict?read:read.catch(()=>""),new Promise((resolve,reject)=>{
+        timer=setTimeout(()=>strict?reject(timeout()):resolve(""),ms);timer.unref?.();
+      })]);
+    }finally{clearTimeout(timer);}
   }
 
   async #visiblePopupFrameUrls(frames) {
@@ -777,14 +775,16 @@ export class CodeModeSession {
 
   // A blocking challenge page often never reaches the requested load state; report it as a challenge, not a bare
   // timeout. urlBefore (goto only): a goto that never left the previous page must not report that page's challenge.
-  async #navigateOrChallenge(page, navigation, { signal, stopPageLoad, urlBefore = null }) {
+  async #navigateOrChallenge(page, navigation, { signal, stopPageLoad, urlBefore = null, deadline }) {
     try {
       return await this.#raceAbort(navigation, signal, stopPageLoad);
     } catch (err) {
       if (signal?.aborted || !isLocatorTimeout(err)) throw err;
       if (urlBefore !== null && page.url() === urlBefore) throw err;
-      const title = await this.#titleWithin(page, CHALLENGE_TITLE_TIMEOUT_MS);
-      const challenge = await this.#readChallenge(page, title);
+      const title=await this.#titleWithin(page,Math.min(CHALLENGE_TITLE_TIMEOUT_MS,deadline-performance.now()));
+      this.#assertOperational(signal);
+      const budget=deadline-performance.now();
+      const challenge=budget>0?await withinMs(this.#readChallenge(page,title),budget,null):null;
       if (!challenge?.blocking) throw err;
       return { url: page.url(), title, challenge, timedOut: true };
     }
@@ -823,6 +823,7 @@ export class CodeModeSession {
   }
 
   async #raceAbort(promise, signal, onAbort = null) {
+    observeRawOperation(promise,signal);
     if (!signal) return promise;
     if (signal.aborted) {
       Promise.resolve(promise).catch(() => {});
@@ -1094,8 +1095,7 @@ export class CodeModeSession {
   }
 
   #openPages(context) {
-    if (!context || typeof context.pages !== "function") return [];
-    return context.pages().filter((p) => typeof p.isClosed !== "function" || !p.isClosed());
+    return openSessionPages(context);
   }
 
   #selectLogPages(pages, tabOpt) {
@@ -1112,11 +1112,11 @@ export class CodeModeSession {
     if (tabOpt !== undefined && tabOpt !== null && tabOpt !== "" && tabOpt !== "current") {
       throw new TypeError(`Invalid tab filter "${tabOpt}" (expected "current", "all", or tab index)`);
     }
-    const idx = Math.min(this.activePageIndex, Math.max(0, pages.length - 1));
+    const idx = this.activePageIndex;
     return pages[idx] ? [{ pg: pages[idx], tabIndex: idx }] : [];
   }
 
-  async ensurePage() {
+  async ensurePage({ method = "", tabArg } = {}) {
     const context = await this.ensureContext();
     if (!this.contextBound && typeof context.on === "function") {
       this.contextBound = true;
@@ -1124,27 +1124,39 @@ export class CodeModeSession {
     }
     let pages = this.#openPages(context);
     for (const p of pages) this.#bindPage(p);
-    if (pages.length === 0) {
+    const tabManagement = ["tabs", "switchTab", "closeTab", "newTab"].includes(method);
+    let active = resolveActiveTab(this.session, context, { pages });
+    // Validate a stable handle before a new page could be created.
+    if (method === "switchTab" || method === "closeTab") {
+      stableTabTarget(this.session, context, pages, tabArg);
+    }
+    if (pages.length === 0 && (
+      (!active.stale && !tabManagement) ||
+      (method === "switchTab" && parseTabIndex(tabArg) === 0) ||
+      (method === "newTab" && !active.stale)
+    )) {
       const page = await context.newPage();
       await applyViewportIfMissing(page);
       this.#bindPage(page);
-      pages = [page];
-      this.#setActivePageIndex(0);
+      pages = this.#openPages(context);
+      if (!pages.includes(page)) throw tabGone();
+      this.#setActivePage(context, page, pages);
+      active = resolveActiveTab(this.session, context, { pages });
     }
-    if (this.activePageIndex >= pages.length) {
-      this.#setActivePageIndex(pages.length - 1);
-    }
-    return { context, page: pages[this.activePageIndex], pages };
+    this.activePageIndex = active.index;
+    if (!active.page && !tabManagement) throw tabGone();
+    return { context, page: active.page, pages };
   }
 
-  async attachFiles({ pathsOrHandles, target = null, stageOnly = false }) {
+  async attachFiles({ pathsOrHandles, target = null, stageOnly = false, signal }) {
     const resolvedEntries = pathsOrHandles.map((item) => this.files.resolveStagedUpload(this.session.id, item));
     const handles = resolvedEntries.map((e) => e.handleId);
     if (stageOnly) {
       return { uploadHandles: handles, stagedCount: handles.length };
     }
     const realPaths = resolvedEntries.map((e) => e.remotePath);
-    const { page } = await this.ensurePage();
+    const { page } = await this.ensurePage({ signal });
+    this.#assertOperational(signal);
     if (target) {
       const loc = resolveTargetLocator(page, target);
       await loc.setInputFiles(realPaths, { timeout: DEFAULT_ACTION_TIMEOUT_MS });
@@ -1165,21 +1177,38 @@ export class CodeModeSession {
     });
   }
 
-  async currentPageSummary() {
-    if (!this.session.context) return { url: "", title: "" };
-    const pages = this.#openPages(this.session.context);
-    if (pages.length === 0) return { url: "", title: "" };
-    const page = pages[Math.min(this.activePageIndex, pages.length - 1)];
+  async currentPageSummary(deadline=Infinity) {
+    const active = resolveActiveTab(this.session, this.session.context);
+    const page = active.page;
+    if (!page) return { url: "", title: "", tabId: null, contextGeneration: active.contextGeneration, index: -1 };
     let title = "";
     try {
-      title = await page.title();
+      title=await this.#titleWithin(page,Math.min(CHALLENGE_TITLE_TIMEOUT_MS,deadline-performance.now()));
     } catch {
       title = "";
     }
-    return { url: typeof page.url === "function" ? page.url() : "", title };
+    const latest = resolveActiveTab(this.session, this.session.context);
+    if (latest.page !== page || latest.contextGeneration !== active.contextGeneration || page.isClosed?.()) return { url: "", title: "", tabId: null, contextGeneration: latest.contextGeneration, index: -1 };
+    return { url: typeof page.url === "function" ? page.url() : "", title,
+      index: latest.index, tabId: latest.tabId, contextGeneration: latest.contextGeneration };
   }
 
   async dispatch(method, args, execCtx) {
+    if (!this.journalBegin) return this.#dispatchOperation(method, args, execCtx);
+    this.#assertOperational(execCtx.signal);
+    let finish;
+    try { finish = this.journalBegin(method); } catch { /* best-effort journal */ }
+    try {
+      const result = await this.#dispatchOperation(method, args, execCtx);
+      try { finish?.(execCtx.signal?.aborted ? "unknown" : "returned"); } catch {}
+      return result;
+    } catch (error) {
+      try { finish?.(execCtx.signal?.aborted || error.code === ERROR_CODES.RUN_CODE_TIMEOUT ? "unknown" : "error"); } catch {}
+      throw error;
+    }
+  }
+
+  async #dispatchOperation(method, args, execCtx) {
     this.#assertOperational(execCtx.signal);
     const detail = formatSafeActionDetail(method, args);
     const action = {
@@ -1260,11 +1289,11 @@ export class CodeModeSession {
       });
     }
 
-    const { context, page, pages } = await this.#raceAbort(this.ensurePage(), execCtx.signal);
+    const { context, page, pages } = await this.#raceAbort(this.ensurePage({ method, tabArg: args[0] }), execCtx.signal);
     this.#assertOperational(execCtx.signal);
     const signal = execCtx.signal;
     const stopPageLoad = () => {
-      page.evaluate?.(() => window.stop()).catch(() => {});
+      if(page.evaluate)observeRawOperation(page.evaluate(()=>window.stop()),signal).catch(()=>{});
     };
 
     const observeMode = observeModeOf(method, args);
@@ -1415,7 +1444,7 @@ export class CodeModeSession {
     const fresh = [...before.watch.newPages, ...openPages].find((p) => !before.pages.has(p) && openPages.includes(p));
     if (!fresh) return null;
     await withinMs(fresh.waitForLoadState?.("domcontentloaded", { timeout: OBSERVE_NAV_SETTLE_MS }), OBSERVE_NAV_SETTLE_MS, null);
-    return { index: openPages.indexOf(fresh), url: fresh.url() };
+    return { index: this.#openPages(context).indexOf(fresh), ...tabIdentity(this.session, context, fresh), url: fresh.url() };
   }
 
   async #observeAfter(context, page, before, mode, signal) {
@@ -1484,21 +1513,27 @@ export class CodeModeSession {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
         const urlBefore = page.url();
+        const deadline=Math.min(execCtx.deadline??Infinity,performance.now()+timeout);
         const nav = page.goto(String(args[0]), { waitUntil: opts.waitUntil || "domcontentloaded", timeout });
-        const resp = await this.#navigateOrChallenge(page, nav, { signal, stopPageLoad, urlBefore });
+        const resp = await this.#navigateOrChallenge(page, nav, { signal, stopPageLoad, urlBefore, deadline });
         if (resp?.timedOut) return { ...resp, status: null };
-        const title = await page.title().catch(() => "");
-        const challenge = await this.#readChallenge(page, title, resp);
+        const title=await this.#titleWithin(page,Math.min(CHALLENGE_TITLE_TIMEOUT_MS,deadline-performance.now()));
+        this.#assertOperational(signal);
+        const budget=deadline-performance.now();
+        const challenge=budget>0?await withinMs(this.#readChallenge(page,title,resp),budget,null):null;
         return { url: page.url(), status: resp ? resp.status() : null, title, ...(challenge ? { challenge } : {}) };
       }
       case "reload": {
         const opts = asObj(args[0]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
+        const deadline=Math.min(execCtx.deadline??Infinity,performance.now()+timeout);
         const nav = page.reload({ waitUntil: opts.waitUntil || "domcontentloaded", timeout });
-        const resp = await this.#navigateOrChallenge(page, nav, { signal, stopPageLoad });
+        const resp = await this.#navigateOrChallenge(page, nav, { signal, stopPageLoad, deadline });
         if (resp?.timedOut) return resp;
-        const title = await page.title().catch(() => "");
-        const challenge = await this.#readChallenge(page, title, resp);
+        const title=await this.#titleWithin(page,Math.min(CHALLENGE_TITLE_TIMEOUT_MS,deadline-performance.now()));
+        this.#assertOperational(signal);
+        const budget=deadline-performance.now();
+        const challenge=budget>0?await withinMs(this.#readChallenge(page,title,resp),budget,null):null;
         return { url: page.url(), title, ...(challenge ? { challenge } : {}) };
       }
       case "detectChallenge":
@@ -1540,7 +1575,7 @@ export class CodeModeSession {
       case "url":
         return page.url();
       case "title":
-        return page.title();
+        return this.#titleWithin(page,Math.min(CHALLENGE_TITLE_TIMEOUT_MS,(execCtx.deadline??Infinity)-performance.now()),true);
       case "setViewport": {
         const { width, height } = parseViewportArgs(args);
         await page.setViewportSize({ width, height });
@@ -2198,11 +2233,12 @@ export class CodeModeSession {
         const idx = updatedPages.indexOf(popup);
         const switchTo = opts.switchTo !== false;
         if (switchTo && idx >= 0) {
-          this.#setActivePageIndex(idx);
+          this.#setActivePage(context, popup, updatedPages);
           await popup.bringToFront?.().catch(() => {});
         }
         return {
-          index: idx >= 0 ? idx : this.activePageIndex,
+          index: this.#openPages(context).indexOf(popup),
+          ...tabIdentity(this.session, context, popup),
           url: popup.url(),
           title: await popup.title().catch(() => ""),
           switched: Boolean(switchTo && idx >= 0),
@@ -2281,9 +2317,10 @@ export class CodeModeSession {
         for (let i = 0; i < pages.length; i += 1) {
           out.push({
             index: i,
+            ...tabIdentity(this.session, context, pages[i]),
             url: pages[i].url(),
             title: await pages[i].title().catch(() => ""),
-            active: i === this.activePageIndex,
+            active: pages[i] === page,
           });
         }
         return out;
@@ -2313,32 +2350,39 @@ export class CodeModeSession {
         }
         const updatedPages = this.#openPages(context);
         const idx = updatedPages.indexOf(next);
-        if (idx >= 0) this.#setActivePageIndex(idx);
-        return { index: this.activePageIndex, url: next.url() };
+        if (idx < 0) throw tabGone();
+        this.#setActivePage(context, next, updatedPages);
+        return { index: idx, ...tabIdentity(this.session, context, next), url: next.url() };
       }
       case "switchTab": {
         const rawTab = args[0];
-        const idx = parseTabIndex(rawTab);
+        const stable = stableTabTarget(this.session, context, pages, rawTab);
+        const idx = stable ? pages.indexOf(stable) : parseTabIndex(rawTab);
         if (!Number.isInteger(idx) || idx < 0 || idx >= pages.length) {
           throw new Error(`Tab index ${rawTab && typeof rawTab === "object" ? JSON.stringify(rawTab) : rawTab} out of range (0..${pages.length - 1})`);
         }
-        this.#setActivePageIndex(idx);
-        await pages[idx].bringToFront?.().catch(() => {});
-        return { index: idx, url: pages[idx].url(), title: await pages[idx].title().catch(() => "") };
+        const target = pages[idx];
+        this.#setActivePage(context, target, pages);
+        await target.bringToFront?.().catch(() => {});
+        if (!this.#openPages(context).includes(target)) throw tabGone();
+        return { index: this.#openPages(context).indexOf(target), ...tabIdentity(this.session, context, target), url: target.url(), title: await target.title().catch(() => "") };
       }
       case "closeTab": {
         const rawTab = args[0];
-        const idx = rawTab === undefined || rawTab === null ? this.activePageIndex : parseTabIndex(rawTab);
+        const stable = stableTabTarget(this.session, context, pages, rawTab);
+        const idx = stable ? pages.indexOf(stable) : rawTab === undefined || rawTab === null ? pages.indexOf(page) : parseTabIndex(rawTab);
+        if (rawTab == null && !page) throw tabGone();
         if (!Number.isInteger(idx) || idx < 0 || idx >= pages.length) {
           throw new Error(`Tab index ${rawTab && typeof rawTab === "object" ? JSON.stringify(rawTab) : rawTab} out of range`);
         }
-        await pages[idx].close();
+        const target = pages[idx];
+        await target.close();
         const remaining = this.#openPages(context);
-        let nextActive = this.activePageIndex;
-        if (idx < nextActive) {
-          nextActive -= 1;
-        }
-        this.#setActivePageIndex(Math.max(0, Math.min(nextActive, remaining.length - 1)));
+        // Only a deliberate active-tab close may select its adjacent successor.
+        // Closing a sibling never changes the active Page identity.
+        if (target === page) this.#setActivePage(context, remaining[Math.min(idx, remaining.length - 1)], remaining);
+        else if (page && remaining.includes(page)) this.#setActivePage(context, page, remaining);
+        else this.activePageIndex = this.session.activePageIndex = -1;
         return { remaining: remaining.length };
       }
       case "console": {

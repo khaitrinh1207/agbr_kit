@@ -75,7 +75,6 @@ const neverSettles = () => new Promise(() => {});
 
 test(
   "goto settles within its own timeout when page.title() hangs on a busy main thread (#9)",
-  { todo: "Wave 1: bound page.title() after navigation (sdk.mjs goto/reload)" },
   async () => {
     const { cm, cleanup } = createFakeSession({ title: neverSettles });
     try {
@@ -93,7 +92,6 @@ test(
 
 test(
   "reload settles within its own timeout when page.title() hangs on a busy main thread (#9)",
-  { todo: "Wave 1: bound page.title() after navigation (sdk.mjs goto/reload)" },
   async () => {
     const { cm, cleanup } = createFakeSession({ title: neverSettles });
     try {

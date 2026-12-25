@@ -51,6 +51,7 @@
     ],
     "playwright-mcp": [
       "session_not_found",
+      "session_busy",
       "human_takeover_active",
       "response_too_large",
       "run_code_timeout",
@@ -60,7 +61,8 @@
       "worker_launch_failed",
       "seccomp_rejected",
       "context_closed",
-      "max_pages_exceeded"
+      "max_pages_exceeded",
+      "tab_gone"
     ]
   },
   "examples": [

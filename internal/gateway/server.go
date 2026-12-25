@@ -40,20 +40,20 @@ const (
 
 // ServerConfig configures agbr-gateway's HTTP/yamux server and UDS upstream.
 type ServerConfig struct {
-	Keystore          *auth.Keystore
-	SplitProxy        *proxy.SplitProxy
-	LoopbackCA        *proxy.LoopbackCA
-	BrowserSockPath   string
-	ProxyAdvertise    string // host:port reachable by agbr-browser on agbr-internal (e.g. agbr-gateway:3128)
-	ServerVersion     string
-	YamuxLogOutput    io.Writer
-	AllowedHosts      []string      // Exact Host header allowlist for /mcp and /v1/tunnel (never widens /health).
-	AllowedOrigins    []string      // Exact Origin header allowlist for direct /mcp (default empty = deny all).
-	DirectSessionTTL  time.Duration // Idle reaper TTL for Direct Streamable HTTP /mcp sessions.
-	TunnelResumeGrace time.Duration // Opt-in grace window to preserve browser contexts across short tunnel drops.
+	Keystore           *auth.Keystore
+	SplitProxy         *proxy.SplitProxy
+	LoopbackCA         *proxy.LoopbackCA
+	BrowserSockPath    string
+	ProxyAdvertise     string // host:port reachable by agbr-browser on agbr-internal (e.g. agbr-gateway:3128)
+	ServerVersion      string
+	YamuxLogOutput     io.Writer
+	AllowedHosts       []string      // Exact Host header allowlist for /mcp and /v1/tunnel (never widens /health).
+	AllowedOrigins     []string      // Exact Origin header allowlist for direct /mcp (default empty = deny all).
+	DirectSessionTTL   time.Duration // Idle reaper TTL for Direct Streamable HTTP /mcp sessions.
+	TunnelResumeGrace  time.Duration // Opt-in grace window to preserve browser contexts across short tunnel drops.
 	AuditOutput        io.Writer     // Optional JSON-lines audit log sink (never logs secrets).
 	AuthMaxFailsPerMin int           // Optional per-IP failed auth rate limit per minute (0 = disabled).
-	RequireClientCert  bool          // Require verified mTLS client cert on /v1/tunnel, /v1/tunnel-ws, and /mcp (loopback /health remains accessible).
+	RequireClientCert  bool          // Require verified mTLS client cert on /v1/tunnel, /v1/tunnel-ws, and direct /mcp and file routes (loopback /health remains accessible).
 }
 
 type activeTunnel struct {
@@ -109,6 +109,8 @@ type Server struct {
 	tunnels        map[string]*activeTunnel
 	dormantTunnels map[string]*dormantTunnel
 	directSessions map[string]*directMCPSession
+	pendingDirect  map[string]int
+	pendingTunnels map[string]int
 	cleanupWg      sync.WaitGroup
 }
 
@@ -327,6 +329,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if sid, isUpload, isDownload := isDirectSessionFilesRoute(r.URL.Path); isUpload || isDownload {
+			if !s.checkClientCert(w, r) {
+				return
+			}
 			s.handleDirectFiles(w, r, sid, isUpload, isDownload)
 			return
 		}
@@ -499,7 +504,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusServiceUnavailable {
 		writeUnhealthy(w, s.serverVersion)
 		return
 	}
@@ -513,7 +518,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	health.ServerVersion = s.serverVersion
 
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	if health.BrowserReadiness == nil {
+		health.BrowserReadiness = &protocol.BrowserReadiness{State: "not_tested"}
+	}
+	if resp.StatusCode != http.StatusOK || !health.RendererReady() {
+		health.OK = false
+		w.WriteHeader(http.StatusServiceUnavailable)
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
 	_ = json.NewEncoder(w).Encode(health)
 }
 
@@ -611,7 +624,7 @@ func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isW
 
 	if wantResumeID != "" && wantResumeTok != "" && s.tunnelResumeGrace > 0 {
 		if dt, ok := s.dormantTunnels[wantResumeID]; ok &&
-			dt.tun.clientID == keyRec.ClientID &&
+			dt.tun.clientID == keyRec.ClientID && dt.tun.kid == keyRec.Kid &&
 			subtle.ConstantTimeCompare([]byte(dt.tun.resumeToken), []byte(wantResumeTok)) == 1 {
 			delete(s.dormantTunnels, wantResumeID)
 			if dt.timer != nil {
@@ -621,34 +634,29 @@ func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isW
 		}
 	}
 
-	if resumed == nil {
-		if maxTuns := keyRec.MaxTunnelsLimit(); maxTuns > 0 {
-			activeForKid := 0
-			for _, existing := range s.tunnels {
-				if existing.kid == keyRec.Kid {
-					activeForKid++
-				}
-			}
-			for _, dt := range s.dormantTunnels {
-				if dt.tun.kid == keyRec.Kid {
-					activeForKid++
-				}
-			}
-			if activeForKid >= maxTuns {
-				s.mu.Unlock()
-				s.metrics.scopeDenied.Add(1)
-				s.audit.Log(AuditEvent{Event: "tunnel_quota_exceeded", Kid: keyRec.Kid, ClientID: keyRec.ClientID, RemoteAddr: r.RemoteAddr})
-				protocol.WriteHTTPError(w, http.StatusTooManyRequests, protocol.NewError(protocol.ErrorParams{
-					Layer:       protocol.LayerAuth,
-					Code:        protocol.CodeSessionForbidden,
-					Message:     fmt.Sprintf("Key %s reached max concurrent tunnels limit (%d)", keyRec.Kid, maxTuns),
-					Remediation: "Close an existing agbr client tunnel or raise scopes.maxTunnels in keys.json",
-				}))
-				return
-			}
-		}
+	if resumed == nil && !s.reserveTunnelLocked(keyRec) {
+		s.mu.Unlock()
+		s.metrics.scopeDenied.Add(1)
+		s.audit.Log(AuditEvent{Event: "tunnel_quota_exceeded", Kid: keyRec.Kid, ClientID: keyRec.ClientID, RemoteAddr: r.RemoteAddr})
+		protocol.WriteHTTPError(w, http.StatusTooManyRequests, protocol.NewError(protocol.ErrorParams{
+			Layer: protocol.LayerAuth, Code: protocol.CodeSessionForbidden,
+			Message:     fmt.Sprintf("Key %s reached max concurrent tunnels limit (%d)", keyRec.Kid, keyRec.MaxTunnelsLimit()),
+			Remediation: "Close an existing agbr client tunnel or raise scopes.maxTunnels in keys.json",
+		}))
+		return
+	}
+	if resumed != nil {
+		s.addTunnelReservationLocked(keyRec.Kid)
 	}
 	s.mu.Unlock()
+	pending := true
+	defer func() {
+		if pending {
+			s.mu.Lock()
+			s.releaseTunnelReservationLocked(keyRec.Kid)
+			s.mu.Unlock()
+		}
+	}()
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -797,6 +805,8 @@ func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isW
 		}
 		return
 	}
+	s.releaseTunnelReservationLocked(keyRec.Kid)
+	pending = false
 	s.tunnels[tunnelID] = tun
 	s.cleanupWg.Add(1)
 	s.mu.Unlock()
@@ -882,6 +892,7 @@ func (s *Server) newTunnelHandler(tun *activeTunnel, proxyURL string) http.Handl
 			pr.Out.Header.Set(protocol.HeaderClientID, tun.clientID)
 			pr.Out.Header.Set(protocol.HeaderTunnelID, tun.tunnelID)
 			pr.Out.Header.Set(protocol.HeaderProxyURL, proxyURL)
+			pr.Out.Header.Set(protocol.HeaderAllowedModes, allowedModesHeader(tun.keyRec))
 			pr.Out.Header.Set(protocol.HeaderCorrelationID, corrID)
 			if s.splitProxy.HasLocalPorts(tun.tunnelID) {
 				pr.Out.Header.Set(protocol.HeaderHasLocalPorts, "1")

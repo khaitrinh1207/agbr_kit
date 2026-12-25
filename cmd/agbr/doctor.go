@@ -116,6 +116,14 @@ func runDoctor(ctx context.Context, args []string, ioCfg cliIO) int {
 	}
 
 	health, err := tun.FetchHealth(ctx)
+	report.Health = health
+	if health != nil && !health.RendererReady() {
+		state := "not_tested"
+		if probe := health.BrowserReadiness; probe != nil {
+			state = probe.State + ": " + probe.Reason
+		}
+		err = fmt.Errorf("sandboxed renderer is not ready (%s); connectivity alone does not establish readiness", state)
+	}
 	if err != nil {
 		report.Error = err.Error()
 		if *asJSON {
@@ -124,13 +132,12 @@ func runDoctor(ctx context.Context, args []string, ioCfg cliIO) int {
 		fmt.Fprintf(ioCfg.stderr, "  FAIL: %v\n", err)
 		return exitRuntime
 	}
-	report.Health = health
 	workerCap := health.Workers.Warm
 	if health.Workers.Max > 0 {
 		workerCap = health.Workers.Max
 	}
 	if !*asJSON {
-		fmt.Fprintf(ioCfg.stdout, "  OK: server=%s playwright=%s workers=%d/%d sessions=%d(q:%d) mem=%.1f%% shm=%.1f%% freeDisk=%dMiB\n",
+		fmt.Fprintf(ioCfg.stdout, "  OK: sandboxed renderer preflight passed; server=%s playwright=%s workers=%d/%d sessions=%d(q:%d) mem=%.1f%% shm=%.1f%% freeDisk=%dMiB\n",
 			health.ServerVersion, health.PlaywrightVersion,
 			health.Workers.Active, workerCap,
 			health.Sessions.Active, health.Sessions.Queued,

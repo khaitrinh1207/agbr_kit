@@ -101,7 +101,7 @@ interface BrowserInteract {
   waitForLoadState(state?: "load" | "domcontentloaded" | "networkidle", opts?: { timeout?: number }): Promise<{ ok: true }>;
   waitForURL(pattern: TextPattern, opts?: { timeout?: number; waitUntil?: "commit" | "domcontentloaded" | "load" | "networkidle" }): Promise<{ url: string }>;
   waitForText(text: TextPattern, opts?: { exact?: boolean; timeout?: number }): Promise<{ ok: true }>;
-  waitForPopup(opts?: { timeout?: number; switchTo?: boolean }): Promise<{ index: number; url: string; title: string; switched: boolean }>;
+  waitForPopup(opts?: { timeout?: number; switchTo?: boolean }): Promise<{ index: number; tabId: string; contextGeneration: number; url: string; title: string; switched: boolean }>;
   sleep(ms: number): Promise<{ ok: true; actualMs: number; clamped?: true; warning?: string }>; // clamped <= 10000ms
 }`,
 
@@ -169,11 +169,13 @@ interface BrowserNetwork {
 
   tabs: `// Topic: tabs
 interface BrowserTabs {
-  tabs(): Promise<Array<{ index: number; url: string; title: string; active: boolean }>>;
-  newTab(url?: string): Promise<{ index: number; url: string }>; // enforces MAX_PAGES_PER_SESSION
-  switchTab(index: number | { index: number }): Promise<{ index: number; url: string; title: string }>;
-  closeTab(index?: number | { index: number }): Promise<{ remaining: number }>; // accepts index or object returned by newTab()
-  waitForPopup(opts?: { timeout?: number; switchTo?: boolean }): Promise<{ index: number; url: string; title: string; switched: boolean }>;
+  // Keep tabId (or the whole returned handle); indexes can shift when other tabs close.
+  // A closed or foreign-context handle fails with tab_gone; call tabs() to inspect current tabs.
+  tabs(): Promise<Array<{ index: number; tabId: string; contextGeneration: number; url: string; title: string; active: boolean }>>;
+  newTab(url?: string): Promise<{ index: number; tabId: string; contextGeneration: number; url: string }>; // enforces MAX_PAGES_PER_SESSION
+  switchTab(tab: number | string | { index: number } | { tabId: string; contextGeneration?: number }): Promise<{ index: number; tabId: string; contextGeneration: number; url: string; title: string }>;
+  closeTab(tab?: number | string | { index: number } | { tabId: string; contextGeneration?: number }): Promise<{ remaining: number }>; // accepts index or object returned by newTab()
+  waitForPopup(opts?: { timeout?: number; switchTo?: boolean }): Promise<{ index: number; tabId: string; contextGeneration: number; url: string; title: string; switched: boolean }>;
 }`,
 
   files: `// Topic: files

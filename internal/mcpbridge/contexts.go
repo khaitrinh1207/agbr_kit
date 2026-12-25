@@ -1022,17 +1022,19 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 			return
 		}
 		status, _ := parsed["status"].(string)
-		stillWaiting := status == "still_active" || (args.WaitForAcquire && status == "waiting_for_user")
+		stillWaiting := status == "still_active" || status == "takeover_pending" || (args.WaitForAcquire && status == "waiting_for_user")
 		if stillWaiting && time.Until(deadline) >= minTakeoverWaitChunkMs*time.Millisecond {
 			progressTick++
 			msg := "Waiting for human to release Takeover Control..."
-			if status == "waiting_for_user" {
+			if status == "takeover_pending" {
+				msg = "Waiting for the pending Takeover claim to settle..."
+			} else if status == "waiting_for_user" {
 				msg = "Waiting for human to take and release Takeover Control..."
 			}
 			b.writeProgressNotification(head.Meta.ProgressToken, progressTick, msg)
 			continue
 		}
-		if status == "still_active" || status == "waiting_for_user" {
+		if status == "still_active" || status == "takeover_pending" || status == "waiting_for_user" {
 			parsed["elapsedMs"] = time.Since(waitStart).Milliseconds()
 		}
 
@@ -1162,7 +1164,7 @@ func enrichToolsList(respBytes []byte, includeLiveView bool) []byte {
 				"properties": map[string]any{
 					"timeoutMs": map[string]any{
 						"type":        "number",
-						"description": "Optional wait budget in ms (default 45000, max 300000). Returns status='still_active' cleanly if still held.",
+						"description": "Optional wait budget in ms (default 45000, max 300000). Returns still_active if held, takeover_pending for a pending claim, or takeover_not_granted if the claim ended before control was granted.",
 					},
 					"waitForAcquire": map[string]any{
 						"type":        "boolean",

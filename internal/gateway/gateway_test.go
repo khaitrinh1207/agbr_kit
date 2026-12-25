@@ -123,6 +123,7 @@ func TestGatewayLoopbackHostGuardHealthTunnelProxyHeaderStripAndRevocation(t *te
 				minDisk := 1024
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(protocol.HealthResponse{
+					BrowserReadiness:    &protocol.BrowserReadiness{State: "ready"},
 					OK:                  true,
 					PlaywrightVersion:   "1.66.0",
 					ToolMode:            "code",

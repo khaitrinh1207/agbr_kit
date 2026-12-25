@@ -212,7 +212,7 @@ func StatusWithOptions(ctx context.Context, opts LifecycleOptions, asJSON bool) 
 		return res, fmt.Errorf("decode /health response: %w", err)
 	}
 	res.Health = &health
-	res.Healthy = resp.StatusCode == http.StatusOK && health.OK
+	res.Healthy = resp.StatusCode == http.StatusOK && health.RendererReady()
 	if asJSON {
 		enc, err := json.MarshalIndent(res, "", "  ")
 		if err != nil {
@@ -227,7 +227,10 @@ func StatusWithOptions(ctx context.Context, opts LifecycleOptions, asJSON bool) 
 		fmt.Fprintf(stdout, "\nHealth (%d):\n%s\n", resp.StatusCode, string(enc))
 	}
 	if !res.Healthy {
-		return res, fmt.Errorf("gateway reported unhealthy status %d", resp.StatusCode)
+		if health.BrowserReadiness == nil {
+			return res, fmt.Errorf("gateway returned HTTP %d; renderer readiness not tested", resp.StatusCode)
+		}
+		return res, fmt.Errorf("gateway returned HTTP %d; renderer readiness: %s (%s)", resp.StatusCode, health.BrowserReadiness.State, health.BrowserReadiness.Reason)
 	}
 	return res, nil
 }
