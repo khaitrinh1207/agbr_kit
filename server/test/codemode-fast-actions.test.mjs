@@ -485,10 +485,9 @@ test("a crashed renderer releases its tab without retargeting the next action", 
     const sibling = context.pages()[0];
     const target = await call("newTab", baseUrl);
     const page = context.pages()[target.index];
-    const cdp = await context.newCDPSession(page);
     const crashed = page.waitForEvent("crash", { timeout: 30000 });
-    // Address the renderer directly. The command can reject as the target disappears.
-    void cdp.send("Page.crash").catch(() => {});
+    // Terminate just this renderer without invoking the host's crash dump handler.
+    void page.goto("chrome://kill").catch(() => {});
     await crashed;
     // Measure cleanup from the crash notification, excluding the renderer crash itself.
     if (!page.isClosed()) await once(page, "close", { signal: AbortSignal.timeout(3000) });
