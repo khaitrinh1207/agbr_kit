@@ -232,8 +232,10 @@ jobs:
             -e AGBR_RUN_CHROMIUM_TESTS=1 \
             -v "$PWD/server/test:/app/test:ro" \
             -v "$PWD/contracts:/contracts:ro" \
+            -v "$PWD/bench:/bench:ro" \
+            -v "$PWD/e2e:/e2e:ro" \
             agbr-kit-dev-agbr-browser:latest \
-            node --test '/app/test/*.test.mjs'
+            sh -c 'node --test /app/test/*.test.mjs'
 
           BRIDGE_GW="$(docker network inspect agbr-kit-dev_agbr-egress --format '{{(index .IPAM.Config 0).Gateway}}')"
           export AGBR_BIN="$PWD/bin/agbr"
