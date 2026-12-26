@@ -953,6 +953,10 @@ export class McpHost {
                 const ctx=this.#getRequestContext();
                 if(ctx)ctx.receipt=receipt;
               },
+              registerExports: entries => {
+                const ctx = this.#getRequestContext();
+                if (ctx) ctx.exports = entries;
+              },
               runCodeTimeoutMs: this.runCodeTimeoutMs,
               defaultTimezoneId: this.defaultTimezoneId,
               defaultLocale: this.defaultLocale,
@@ -1283,7 +1287,8 @@ export class McpHost {
 
       let beforeDownloads;
       try{
-        const snapshot=isToolCall&&!isTakeoverExemptCall?this.files.snapshotDownloadsDir(session.id):null;
+        const remoteOnly = !classic && toolName === "browser_execute" && body.params?.arguments?.remoteOnly === true;
+        const snapshot=isToolCall&&!isTakeoverExemptCall&&!remoteOnly?this.files.snapshotDownloadsDir(session.id):null;
         beforeDownloads=classic?await untilAbort(snapshot,reqCtx.classicSignal):await snapshot;
         if(classic){
           if(res.destroyed||req.aborted)reqAbort.abort(Error("Classic request disconnected"));
@@ -1375,6 +1380,7 @@ export class McpHost {
         bufRes,
         isToolCall,
         beforeDownloads,
+        exports: reqCtx.exports,
         receipt:reqCtx.receipt,
         onUndelivered: restoreUnackedTakeoverIfNeeded,
       });
@@ -1386,7 +1392,7 @@ export class McpHost {
     }
   }
 
-  async #writeMcpResponse(res, { session, body, bufRes, isToolCall, beforeDownloads, receipt=null, onUndelivered = null }) {
+  async #writeMcpResponse(res, { session, body, bufRes, isToolCall, beforeDownloads, exports, receipt=null, onUndelivered = null }) {
     if (res.destroyed || res.writableEnded) {
       onUndelivered?.();
       return;
@@ -1413,7 +1419,9 @@ export class McpHost {
       outHeaders["mcp-session-id"] = session.id;
     }
 
-    if (isToolCall && (beforeDownloads || session.pendingTakeoverDownloads)) {
+    if (session.toolMode === "code" && body.params?.name === "browser_execute" && body.params.arguments?.remoteOnly === true) {
+      if (exports?.length) outHeaders["x-agbr-downloads"] = Buffer.from(JSON.stringify(exports)).toString("base64");
+    } else if (isToolCall && (beforeDownloads || session.pendingTakeoverDownloads)) {
       const merged = [];
       const seenRemote = new Set();
       if (Array.isArray(session.pendingTakeoverDownloads)) {

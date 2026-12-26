@@ -141,6 +141,19 @@ For **Direct Streamable HTTP `/mcp`** (with CORS `OPTIONS` preflight and session
 
 ## Code Mode & Parallel Subagents
 
+**Remote previews.** Set `remoteOnly: true` on the `browser_execute` request that creates
+a download. The original stays in the session. Use `browser.previewFile(name)` for a UTF-8
+page or a JPEG thumbnail, and `browser.exportFile(name)` to explicitly transfer a selected
+original through stdio. Omitting the flag preserves automatic downloads.
+For detail, use `browser.previewFile(name, { region: { x: 0, y: 0, width: 400, height: 200 }, maxEdge: 256 })`.
+Sequential image previews in one call share an offline renderer that closes when the call ends.
+Read a PDF page with `browser.previewFile(name, { page: 3 })`, a DOCX window with
+`{ paragraph: 20, count: 3 }`, or XLSX cells with `{ sheet: "Stock", range: "B2:D4" }`.
+The browser image includes Python 3 and Poppler for document previews. Rebuild the
+browser image when upgrading. Source-only Linux installations need `python3` and
+`poppler-utils` in the server environment. Clients need neither package.
+See [preview limits and examples](skills/agbr-kit-mcp/SKILL.md#remote-file-previews).
+
 Use `browser.steps()` inside `browser_execute` to verify a short sequence without another model turn.
 For example, `return browser.steps([["fill", "#item", "Mouse"], ["click", "main button", "#qty", "1"]])`
 checks the field and requires an existing counter to change to 1. On uncertainty, inspect the

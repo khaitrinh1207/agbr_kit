@@ -839,6 +839,27 @@ test("E2E-10: Code Mode E2E (6-tool budget, 1-call workflow, jailed upload handl
       assert.equal(fs.statSync(dlPath).mode & 0o777, 0o600);
       assert.ok(JSON.stringify(flow).includes(dlPath), `expected rewritten local path ${dlPath}`);
 
+      const remote = await client.callTool("browser_execute", {
+        remoteOnly: true,
+        code: `const [file] = await Promise.all([browser.waitForDownload(), browser.click("#dl-link")]);
+          const shot = await browser.screenshot({ format: "png", save: "preview.png", attach: false });
+          return { csv: await browser.previewFile(file.name), image: await browser.previewFile(shot.download.name) };`,
+      });
+      assert.equal(Boolean(remote.error || remote.result?.isError), false);
+      const { csv, image } = JSON.parse(remote.result.content[0].text).result;
+      assert.equal(csv.text, "col1,col2\nhello,world\n");
+      assert.equal(image.width, 512);
+      assert.equal(remote.result.content[1].mimeType, "image/jpeg");
+      assert.deepEqual(fs.readdirSync(dlDir), csvFiles);
+      const exportCode = "return browser.exportFile(" + JSON.stringify(csv.name) + ")";
+      const other = await sibling.callTool("browser_execute", { remoteOnly: true, code: exportCode });
+      assert.equal(other.result?.isError, true);
+      const explicit = await client.callTool("browser_execute", { remoteOnly: true, code: exportCode });
+      const exported = JSON.parse(explicit.result.content[0].text).result;
+      assert.equal(fs.readFileSync(exported.localPath, "utf8"), csv.text);
+      assert.equal(fs.statSync(exported.localPath).mode & 0o777, 0o600);
+      assert.equal(fs.readdirSync(dlDir).length, 2);
+
       // 4. Unstaged host path inside browser.setInputFiles is rejected
       const badFile = await client.callTool("browser_execute", {
         code: `await browser.setInputFiles("#file-input", ["/etc/passwd"]);`,

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -12,6 +14,51 @@ import { ERROR_CODES, LAYERS, StructuredError, sendJson } from "./errors.mjs";
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_SESSION_BYTES = 200 * 1024 * 1024;
 export const DEFAULT_MIN_FREE_MIB = 1024;
+
+const documentScript = fileURLToPath(new URL("./document_preview.py", import.meta.url));
+const documentOptions = { pdf: ["page", "table"], docx: ["paragraph", "count"], xlsx: ["sheet", "range"] };
+let activeDocuments = 0;
+
+async function readDocument(file, kind, options, signal) {
+  signal?.throwIfAborted();
+  if (Object.keys(options).some(key => !documentOptions[kind].includes(key))) throw Error("Invalid document option");
+  const args = JSON.stringify(options);
+  if (args.length > 512) throw Error("Document options too large");
+  if (activeDocuments >= 8) throw Error("Document readers busy. Retry later");
+  activeDocuments++;
+  try {
+    return await new Promise((resolve, reject) => {
+      const child = spawn("python3", ["-I", "-B", documentScript, kind, args], {
+        stdio: [file.fd, "pipe", "ignore"], detached: true, env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
+      });
+      const stop = () => {
+        if (child.pid) {
+          try { process.kill(-child.pid, "SIGKILL"); } catch { /* already exited */ }
+        }
+      };
+      const timer = setTimeout(stop, 6000);
+      signal?.addEventListener("abort", stop, { once: true });
+      let output = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", chunk => {
+        output += chunk;
+        if (output.length > 16385) stop();
+      });
+      let unavailable = false;
+      child.on("error", () => { unavailable = true; });
+      child.on("close", code => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", stop);
+        if (signal?.aborted) return reject(signal.reason);
+        if (unavailable) return reject(Error("Document reader unavailable"));
+        if (code !== 0) return reject(Error("Invalid document, window or preview limit exceeded"));
+        try { resolve(JSON.parse(output)); } catch { reject(Error("Invalid document response")); }
+      });
+    });
+  } finally {
+    activeDocuments--;
+  }
+}
 
 function decodeHeaderFilename(raw) {
   if (typeof raw !== "string") return "";
@@ -50,6 +97,32 @@ function isTransientDownloadName(name) {
     name.endsWith(".tmp") ||
     name.endsWith(".part")
   );
+}
+
+// Bound the decoded pixel count before Chromium sees the file. Reject metadata
+// that pushes the JPEG frame header beyond the fixed preview window.
+function checkPreviewDimensions(chunk, png) {
+  let width, height;
+  if (png && chunk.length >= 24 && chunk.toString("ascii", 12, 16) === "IHDR") {
+    width = chunk.readUInt32BE(16);
+    height = chunk.readUInt32BE(20);
+  } else if (!png) {
+    let pos = 2;
+    while (pos + 4 <= chunk.length && chunk[pos] === 0xff) {
+      const marker = chunk[pos + 1];
+      const length = chunk.readUInt16BE(pos + 2);
+      if (length < 2 || pos + 2 + length > chunk.length || marker === 0xda) break;
+      if ([0xc0, 0xc1, 0xc2].includes(marker) && length >= 8) {
+        height = chunk.readUInt16BE(pos + 5);
+        width = chunk.readUInt16BE(pos + 7);
+        break;
+      }
+      pos += length + 2;
+    }
+  }
+  if (!width || !height || width > 8192 || height > 8192 || width * height > 8_000_000) {
+    throw Error("Unsupported or excessive image dimensions");
+  }
 }
 
 async function hashFileSha256(filePath) {
@@ -394,6 +467,42 @@ export class FileStagingStore {
       }
       await fsp.rm(tmpPath, { force: true }).catch(() => {});
       throw err;
+    }
+  }
+
+  async readPreview(sessionId, name, options = {}, signal) {
+    const { offset = 0 } = options;
+    if (!name || sanitizeFilename(name) !== name) throw Error("Invalid download name");
+    const file = await fsp.open(path.join(this.downloadsDir(sessionId), name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const st = await file.stat();
+      if (!st.isFile() || st.size > this.maxFileBytes) throw Error("Invalid staged download");
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset > st.size) throw Error("Invalid byte offset");
+      const meta = { name, sizeBytes: st.size };
+      const kind = path.extname(name).slice(1).toLowerCase();
+      if (Object.hasOwn(documentOptions, kind)) {
+        return { ...meta, kind, ...await readDocument(file, kind, options, signal) };
+      }
+      const bytes = Buffer.alloc(Math.min(4096, st.size - offset));
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, offset);
+      const chunk = bytes.subarray(0, bytesRead);
+      const png = chunk.subarray(0, 8).toString("hex") === "89504e470d0a1a0a";
+      if (!offset && (png || chunk.subarray(0, 3).toString("hex") === "ffd8ff")) {
+        checkPreviewDimensions(chunk, png);
+        return { ...meta, kind: "image" };
+      }
+      if (chunk.includes(0) || chunk.subarray(0, 5).toString() === "%PDF-") return { ...meta, kind: "binary" };
+      let text;
+      try {
+        const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+        text = decoder.decode(chunk, { stream: offset + bytesRead < st.size });
+      } catch {
+        return { ...meta, kind: "binary" };
+      }
+      const next = offset + Buffer.byteLength(text);
+      return { ...meta, kind: "text", text, nextOffset: next < st.size ? next : null };
+    } finally {
+      await file.close();
     }
   }
 

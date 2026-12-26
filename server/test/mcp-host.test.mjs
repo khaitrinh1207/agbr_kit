@@ -1088,8 +1088,18 @@ test("McpHost Round 2: timezone/locale query validation, browser.resetContext (s
         headers: { "Content-Type": "application/json", "X-AGBR-Client-Id": "c1", "X-AGBR-Tunnel-Id": "t1", "Mcp-Session-Id": sid },
         body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }),
       });
-      return { status: r.status, json: await r.json() };
+      return { status: r.status, json: await r.json(), downloads: r.headers.get("x-agbr-downloads") };
     };
+
+    const staged = await files.commitDownload(sid, "remote.txt", p => fs.writeFileSync(p, "hello"));
+    host.sessions.get(sid).codeModeSession.savedDownloads.push(staged);
+    const remote = await callTool(71, "browser_execute", { remoteOnly: true, code: 'return browser.previewFile("remote.txt")' });
+    assert.equal(remote.downloads, null);
+    assert.equal(JSON.parse(remote.json.result.content[0].text).result.text, "hello");
+    const failed = await callTool(72, "browser_execute", { remoteOnly: true, code: 'await browser.exportFile("remote.txt"); throw Error("stop")' });
+    assert.equal(failed.downloads, null);
+    const exported = await callTool(73, "browser_execute", { remoteOnly: true, code: 'return browser.exportFile("remote.txt")' });
+    assert.equal(JSON.parse(Buffer.from(exported.downloads, "base64"))[0].name, "remote.txt");
 
     // 3. browser.resetContext BEFORE any browser call short-circuits without spawning Chromium!
     const preReset = await callTool(4, "browser_execute", {

@@ -202,6 +202,8 @@ export const SDK_METHODS = Object.freeze([
   "clipboardWrite",
   "handleDialog",
   "downloads",
+  "previewFile",
+  "exportFile",
   "setSessionName",
   "resetContext",
 ]);
@@ -1229,6 +1231,69 @@ export class CodeModeSession {
     }
   }
 
+  async #previewImage(entry, execCtx, { region, maxEdge = 512 }) {
+    if (!Number.isInteger(maxEdge) || maxEdge < 1 || maxEdge > 1024) throw Error("Invalid maxEdge (1-1024)");
+    if (region !== undefined && (!region ||
+      ![region.x, region.y, region.width, region.height].every(Number.isSafeInteger) ||
+      region.x < 0 || region.y < 0 || region.width < 1 || region.height < 1)) throw Error("Invalid image region");
+    if (entry.sizeBytes > 8 * 1024 * 1024) throw Error("Image exceeds the 8 MiB preview limit");
+    if (execCtx.reservedImages >= MAX_ATTACHED_IMAGES) throw Error("Maximum image attachments reached");
+    if (this.previewActive) throw Error("Wait for the active image preview");
+    this.previewActive = true;
+    execCtx.reservedImages++;
+    let isolated;
+    try {
+      const context = await this.ensureContext();
+      this.#assertOperational(execCtx.signal);
+      // Never place the staged file in the website's DOM or run its scripts.
+      const renderer = execCtx.previewRenderer;
+      let page = renderer?.page;
+      if (!page) {
+        isolated = await context.browser().newContext({ offline: true, serviceWorkers: "block" });
+        this.#assertOperational(execCtx.signal);
+        if (renderer) renderer.context = isolated;
+        page = await isolated.newPage();
+        await page.setContent('<input type="file">');
+        if (renderer) renderer.page = page;
+      }
+      await page.locator("input").setInputFiles(entry.remotePath);
+      this.#assertOperational(execCtx.signal);
+      const { width, height, data } = await page.evaluate(async ({ region, maxEdge }) => {
+        const file = document.querySelector("input").files[0];
+        const image = new Image();
+        image.src = URL.createObjectURL(file);
+        try { await image.decode(); } finally { URL.revokeObjectURL(image.src); }
+        const { x, y, width, height } = region ?? { x: 0, y: 0, width: image.naturalWidth, height: image.naturalHeight };
+        if (x + width > image.naturalWidth || y + height > image.naturalHeight) throw Error("Invalid image region");
+        let scale = Math.min(1, maxEdge / Math.max(width, height));
+        const canvas = document.createElement("canvas");
+        for (;;) {
+          canvas.width = Math.max(1, Math.round(width * scale));
+          canvas.height = Math.max(1, Math.round(height * scale));
+          const ctx = canvas.getContext("2d");
+          ctx.fillStyle = "white";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(image, x, y, width, height, 0, 0, canvas.width, canvas.height);
+          const data = canvas.toDataURL("image/jpeg", 0.65).split(",")[1];
+          if (data.length <= 174760) return { width: canvas.width, height: canvas.height, data };
+          scale *= 0.75;
+        }
+      }, { region, maxEdge });
+      this.#assertOperational(execCtx.signal);
+      const bytes = Buffer.byteLength(data, "base64");
+      if (!bytes || bytes > 128 * 1024) throw Error("Thumbnail exceeds the preview budget");
+      const index = execCtx.attachedImages.length;
+      execCtx.attachedImages.push({ type: "image", mimeType: "image/jpeg", data });
+      return { kind: "image", name: entry.name, sizeBytes: entry.sizeBytes, index, width, height, bytes };
+    } catch (err) {
+      execCtx.reservedImages--;
+      throw err;
+    } finally {
+      if (isolated && isolated !== execCtx.previewRenderer?.context) await isolated.close().catch(() => {});
+      this.previewActive = false;
+    }
+  }
+
   async #dispatchOperation(method, args, execCtx) {
     this.#assertOperational(execCtx.signal);
     const detail = formatSafeActionDetail(method, args);
@@ -1242,6 +1307,19 @@ export class CodeModeSession {
     this.session.activeStream?.notifyAgentAction?.(action);
 
     // Short-circuit metadata-only calls BEFORE ensurePage() so they never eagerly spawn Chromium.
+    if (method === "previewFile" || method === "exportFile") {
+      const entry = this.savedDownloads.find(item => item.name === args[0]);
+      if (!entry) throw Error("Unknown session download. Check browser.downloads()");
+      if (method === "exportFile") {
+        if (!execCtx.exports) throw Error("Explicit export requires remoteOnly: true");
+        if (execCtx.exports.size >= 8) throw Error("Maximum eight exports per call");
+        execCtx.exports.set(entry.name, entry);
+        return entry;
+      }
+      const preview = await this.files.readPreview(this.session.id, entry.name, asObj(args[1]), execCtx.signal);
+      this.#assertOperational(execCtx.signal);
+      return preview.kind === "image" ? this.#previewImage(entry, execCtx, asObj(args[1])) : preview;
+    }
     if (method === "setSessionName") {
       const nextName = sanitizeSessionName(args[0]);
       this.session.sessionName = nextName;

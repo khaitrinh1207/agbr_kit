@@ -298,6 +298,77 @@ test("interactive state includes readonly, required, invalid and editable withou
   });
 });
 
+test("remote preview pages UTF-8 without exposing other sessions or loading Chromium", async (t) => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-preview-"));
+  t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
+  const files = new FileStagingStore({ baseDir, readFreeMiB: () => 4096 });
+  const session = { id: "preview-a" };
+  const cm = new CodeModeSession({ session, files, ensureContext: () => assert.fail("unexpected browser") });
+  const call = (name, opts) => cm.dispatch("previewFile", [name, opts], { signal: new AbortController().signal });
+  const data = "x".repeat(4095) + "😀Hà Nội";
+  const entry = await files.commitDownload(session.id, "a.txt", p => fs.writeFileSync(p, data));
+  cm.savedDownloads.push(entry);
+  const first = await call("a.txt");
+  assert.equal(first.nextOffset, 4095);
+  const last = await call("a.txt", { offset: first.nextOffset });
+  assert.equal(first.text + last.text, data);
+  assert.equal(last.nextOffset, null);
+  await assert.rejects(call("a.txt", { offset: -1 }), /offset/i);
+  await assert.rejects(call("../preview-a/downloads/a.txt"), /download/i);
+  await files.commitDownload("preview-b", "other.txt", p => fs.writeFileSync(p, "other"));
+  await assert.rejects(call("other.txt"), /download/i);
+  const binary = await files.commitDownload(session.id, "data.bin", p => fs.writeFileSync(p, Buffer.from([0,1,2])));
+  cm.savedDownloads.push(binary);
+  assert.equal((await call(binary.name)).kind, "binary");
+  for (const [name, hex] of [
+    ["big.png", "89504e470d0a1a0a0000000d494844520000800000008000"],
+    ["big.jpg", "ffd8ffc00011088000800003012200021101031101"],
+    ["invalid.jpg", "ffd8ffe10000"],
+  ]) {
+    const image = await files.commitDownload(session.id, name, p => fs.writeFileSync(p, Buffer.from(hex, "hex")));
+    cm.savedDownloads.push(image);
+    await assert.rejects(call(name), /dimensions/i);
+  }
+});
+
+test("remote preview reads a Chromium PDF text layer", async t => {
+  await withHarness(t, async ({ call }) => {
+    const pdf = await call("pdf", { filename: "text.pdf" });
+    const preview = await call("previewFile", pdf.name, { page: 1 });
+    assert.equal(preview.page, 1);
+    assert.match(preview.text, /Account/);
+    await assert.rejects(call("previewFile", pdf.name, { page: 0 }));
+  });
+});
+
+test("remote preview attaches only a bounded image and leaves the active page untouched", async (t) => {
+  await withHarness(t, async ({ call, context, execCtx }) => {
+    const page = context.pages()[0];
+    execCtx.attachedImages = [];
+    execCtx.reservedImages = 0;
+    const shot = await call("screenshot", { save: "large.png", format: "png", attach: false });
+    const before = context.browser().contexts().length;
+    const preview = await call("previewFile", shot.download.name);
+    assert.equal(preview.kind, "image");
+    assert.deepEqual([preview.width, preview.height], [512, 320]);
+    assert.equal(execCtx.attachedImages.length, 1);
+    assert.equal(execCtx.attachedImages[0].mimeType, "image/jpeg");
+    assert.ok(preview.bytes <= 128 * 1024);
+    assert.equal(context.browser().contexts().length, before);
+    assert.deepEqual(context.pages(), [page]);
+    const photo = await call("screenshot", { save: "photo.jpg", format: "jpeg", attach: false });
+    assert.equal((await call("previewFile", photo.download.name)).index, 1);
+    await assert.rejects(call("previewFile", shot.download.name, { region: { x: 1279, y: 0, width: 2, height: 1 } }), /region/i);
+    await assert.rejects(call("previewFile", shot.download.name, { maxEdge: 1025 }), /maxEdge/i);
+    const crop = await call("previewFile", shot.download.name, {
+      region: { x: 10, y: 20, width: 600, height: 300 }, maxEdge: 200,
+    });
+    assert.deepEqual([crop.width, crop.height, crop.index], [200, 100, 2]);
+    execCtx.reservedImages = 3;
+    await assert.rejects(call("previewFile", shot.download.name), /maximum/i);
+  });
+});
+
 test("guest steps verify changes, stop on uncertainty and preserve the RPC budget", async () => {
   const executor = new CodeModeExecutor({ maxWorkers: 1 });
   const calls = [];

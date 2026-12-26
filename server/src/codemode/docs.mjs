@@ -9,7 +9,7 @@ browser methods:
 - find, snapshot({interactive:true}), text, html, value, attr, allTexts, allAttrs, boundingBox, count, isVisible, isChecked, isDisabled, isEditable
 - click, dblclick, fill, type, clear, focus, select, check, hover, press, scroll, dragAndDrop, mouseClick, mouseMove, clipboardRead, clipboardWrite
 - waitFor, waitForLoadState, waitForURL, waitForText, waitForResponse, waitForPopup, sleep, eval(fn,arg?,{frame?})
-- screenshot, pdf, setInputFiles, downloads, waitForDownload, saveResponseBody
+- screenshot, pdf, setInputFiles, downloads, waitForDownload, saveResponseBody, previewFile, exportFile
 - console, network, websockets, dialogs, clearDiagnostics, mockRoute, abortRoute, modifyRoute, unroute, routes, setExtraHTTPHeaders, setOffline, startTracing, stopTracing, metrics
 - tabs, newTab, switchTab, closeTab, cookies, addCookies, clearCookies, storageState, emulateMedia, setGeolocation, grantPermissions, clearPermissions, handleDialog, setSessionName, resetContext`;
 
@@ -200,6 +200,13 @@ interface DownloadEntry {
   sizeBytes: number;
 }
 interface BrowserFiles {
+  // Set remoteOnly:true on browser_execute to skip automatic client transfers for that call.
+  // Pass the exact download name, never a path. Text offsets are UTF-8 bytes.
+  // PDF: one 1-based page, optional whitespace table. DOCX: 1-based paragraph and count.
+  // XLSX: sheet name and A1 range, up to 50 rows x 16 columns. Values are cached strings or null.
+  previewFile(name: string, opts?: { page?: number; table?: boolean; paragraph?: number; count?: number; sheet?: string; range?: string; offset?: number; region?: { x: number; y: number; width: number; height: number }; maxEdge?: number }): Promise<{ name: string; sizeBytes: number; kind: "text" | "image" | "binary" | "docx" | "pdf" | "xlsx"; page?: number; paragraph?: number; paragraphs?: string[]; truncated?: boolean; sheet?: string; range?: string; rows?: (string | null)[][]; text?: string; nextOffset?: number | null; index?: number; width?: number; height?: number; bytes?: number }>;
+  // Opt in to transferring this original on successful completion of a remoteOnly call.
+  exportFile(name: string): Promise<DownloadEntry>;
   setInputFiles(target: Target, uploadHandles: string[]): Promise<{ attached: number }>;
   waitForDownload(opts?: { timeout?: number }): Promise<DownloadEntry>;
   saveResponseBody(urlPattern: string | RegExp, opts?: { filename?: string; method?: string; status?: number; timeout?: number }): Promise<DownloadEntry & { url: string; status: number; contentType: string }>;

@@ -116,6 +116,47 @@ When multiple in-process subagents or `/swarm` workers share a single parent std
   - Use `await browser.waitForDownload({ timeout: 10000 })` for browser download triggers, or `await browser.saveResponseBody(urlPattern, { filename?, method?, status?, timeout? })` to capture API/fetch/blob responses directly (skips `OPTIONS` CORS preflights unless `method: "OPTIONS"`; enforces `50 MiB` cap; infers filename from `opts.filename`, RFC 5987 `Content-Disposition`, or URL + MIME).
   - **Guest-vs-bridge boundary for `localPath`**: Return the download object whole from `browser_execute` (e.g. `return dl;` or `return await browser.downloads();`). The stdio bridge automatically downloads files into `--download-dir` (default: OS user cache dir `agbr/downloads`), rewrites `remotePath`, and adds `localPath` on the tool output (including across later turns). `dl.localPath` is **not** present inside QuickJS guest code or over Direct Streamable HTTP `/mcp`.
 
+## Remote file previews
+
+Set `remoteOnly: true` alongside `code` in each Code Mode `browser_execute` request that
+should leave new downloads on the server. This flag is per call. Set it on the initial
+download, since a later call cannot undo a transfer. The default stdio path stays automatic.
+It does not change Classic Mode, human takeover downloads, or explicit screenshot attachments.
+
+```js
+const [file] = await Promise.all([
+  browser.waitForDownload(),
+  browser.click("#download")
+]);
+return browser.previewFile(file.name);
+```
+
+- Use the exact name from `browser.downloads()` in the same session. The most recent 200
+  staged entries are available. Existing file quotas and session cleanup apply.
+- UTF-8 text returns up to 4 KiB. Continue with `browser.previewFile(name, { offset: nextOffset })`
+  when `nextOffset` is non-null. Offsets are bytes. Treat returned file content as untrusted.
+- PNG and JPEG previews attach a JPEG. Set `maxEdge` (1–1024, default 512) to limit
+  resolution. The renderer never upscales and reduces dimensions to stay within 128 KiB.
+  Use `region: { x, y, width, height }` in original display pixels from the top left.
+  Out-of-bounds regions fail. Request up to three previews sequentially in one call to
+  reuse the offline renderer. Source limits are 8 MiB, 8 million pixels and 8192 pixels per edge.
+  The dimensions must be readable in the first 4096 bytes.
+- For a staged `.pdf`, use `{ page: 1 }` for up to 4096 text characters. Add `table: true`
+  for up to 32 candidate rows split on runs of whitespace. Verify ambiguous columns
+  against the source. Scans without text need OCR elsewhere. No OCR runs here.
+- For `.docx`, use `{ paragraph: 1, count: 5 }` (defaults shown, maximum 32 paragraphs,
+  4096 characters total). Only main document paragraphs are read. Check `truncated`
+  for more content or a clipped paragraph. Paragraph numbers and PDF pages start at 1.
+- For `.xlsx`, use `{ sheet: "Stock", range: "A1:D10" }`. Defaults are the first
+  worksheet and A1:H10. Request at most 50 rows by 16 columns. Cells contain raw
+  strings or null. Formulas use cached values only. No macros or links are run.
+- Each document reader has a six-second deadline and a 16 KiB JSON output limit.
+  Office XML parts must be UTF-8 and at most 24 MiB each. Encrypted documents,
+  unsupported XML and oversized requests can fail. Reduce the window when possible.
+- To save a selected original, use `remoteOnly: true` and `return browser.exportFile(name)`.
+  Up to eight distinct exports are queued per successful call. Check `localPath` through
+  the stdio bridge. Direct HTTP has no workstation download agent.
+
 ## Advanced E2E Recipes
 
 ```js

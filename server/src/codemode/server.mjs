@@ -40,6 +40,7 @@ const CODE_MODE_TOOLS = Object.freeze([
           description: "Async JS/TS script body or `async (browser) => { ... }` using the `browser` SDK.",
         },
         actionReceipt: { type: "boolean", description: "On interruption, return a redacted operation receipt; inspect before retry." },
+        remoteOnly: { type: "boolean", description: "Keep downloads remote for this call. See previewFile/exportFile in files." },
         timeoutMs: {
           type: "number",
           description: "Optional wall-clock timeout in ms (clamped to server RUN_CODE_TIMEOUT_MS).",
@@ -391,6 +392,7 @@ export function createCodeModeServer({
   executor,
   getRequestSignal = () => null,
   registerActionReceipt = null,
+  registerExports = null,
   onProtocolCancel = null,
   runCodeTimeoutMs = 60_000,
   defaultTimezoneId = "",
@@ -481,6 +483,9 @@ export function createCodeModeServer({
     }
 
     if (toolName === "browser_execute") {
+      if (args.remoteOnly !== undefined && typeof args.remoteOnly !== "boolean") {
+        return formatToolError(new Error("remoteOnly must be boolean"));
+      }
       const code = typeof args.code === "string" ? args.code : "";
       if (!code.trim()) return formatToolError(new Error("browser_execute requires a non-empty `code` string"));
       let release;
@@ -507,7 +512,8 @@ export function createCodeModeServer({
         remediation:"Inspect current state before retrying any action.",
       })),effectiveTimeoutMs);
       clock.unref?.();
-      const execCtx={signal,deadline,attachedImages:[],reservedImages:0};
+      const execCtx={signal,deadline,attachedImages:[],reservedImages:0,previewRenderer:{}};
+      if (args.remoteOnly === true) execCtx.exports = new Map();
       const dispatchRpc=(method,rpcArgs)=>observeRawOperation(cmSession.dispatch(method,rpcArgs,execCtx),signal);
       const receipt=args.actionReceipt===true?trackActionReceipt(dispatchRpc,SDK_METHODS,signal):null;
       const dispatch=(method,rpcArgs)=>{
@@ -560,9 +566,8 @@ export function createCodeModeServer({
           },
           effectiveMaxBytes
         );
-        return {
-          content: [{ type: "text", text }, ...execCtx.attachedImages],
-        };
+        if (execCtx.exports?.size) registerExports?.([...execCtx.exports.values()]);
+        return { content: [{ type: "text", text }, ...execCtx.attachedImages] };
       } catch (err) {
         cmSession.endCallDownloads(callDownloads);
         const errResp=receipt?{isError:true,content:[{type:"text",text:JSON.stringify({
@@ -588,6 +593,7 @@ export function createCodeModeServer({
         clearTimeout(clock);
         extra.signal?.removeEventListener("abort",completeCancelledTransport||noop);
         if(!execution.signal.aborted)execution.abort();
+        await execCtx.previewRenderer.context?.close().catch(()=>{});
         closeWriter();
       }
     }
