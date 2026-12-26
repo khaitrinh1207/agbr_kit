@@ -1,5 +1,19 @@
 # Architecture — agbr-kit
 
+## Server setup and client registration
+
+`agbr setup -a` provisions the server and checks renderer readiness. Setup reports
+server sizing and shows any newly minted key once. Repeated setup preserves the
+active key. The MCP host starts the stdio plugin from its own JSON or TOML entry.
+Registration is independent of setup and does not require pairing or a client daemon.
+See the [client examples](../README.md#2-register-the-mcp-plugin-in-your-ai-client).
+
+Release builds select the browser `runtime` target with full Chromium. The `test`
+target adds Playwright's headless shell. A sandboxed runtime check exercises a real
+click and PDF generation with all container capabilities dropped. Document previews
+run on the server with a session-checked file descriptor, bounded output and a deadline.
+With `remoteOnly: true`, the stdio client receives originals only on explicit export.
+
 ## 1. System Topology
 
 ```text

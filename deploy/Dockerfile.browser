@@ -5,11 +5,13 @@ FROM mcr.microsoft.com/playwright:v1.66.0-noble AS playwright
 WORKDIR /app
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
-# agbr drives only Chromium; drop Firefox and WebKit before copying. The headless shell stays:
-# the in-image Chromium test suite and bench launch it (chromium.launch() without a channel).
+# agbr drives only Chromium. Keep the default Playwright shell in the test target only.
 RUN rm -rf /ms-playwright/firefox-* /ms-playwright/webkit-*
 
-FROM ubuntu:noble-20261120.1
+FROM playwright AS split
+RUN mkdir /test-browsers && mv /ms-playwright/chromium_headless_shell-* /test-browsers/
+
+FROM ubuntu:noble-20261120.1 AS runtime
 
 LABEL org.opencontainers.image.title="agbr-kit Browser Core" \
       org.opencontainers.image.description="Isolated Chromium MCP and Code Mode sandbox container for agbr-kit" \
@@ -26,7 +28,6 @@ ENV LANG=C.UTF-8 \
 
 COPY --from=playwright /usr/local/bin/node /usr/local/bin/node
 COPY --from=playwright /app/node_modules /app/node_modules
-COPY --from=playwright /ms-playwright /ms-playwright
 
 # Chromium runtime libraries (the exact list playwright-core installs), NSS tools for the
 # loopback CA, and common desktop fonts with Vietnamese coverage. The Playwright base alone makes
@@ -63,6 +64,7 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends python3 poppler-utils \
   && rm -rf /var/lib/apt/lists/*
 
+COPY --from=split /ms-playwright /ms-playwright
 COPY --chown=1002:10000 server/src ./src
 COPY --chown=1002:10000 LICENSE NOTICE ./
 
@@ -78,3 +80,7 @@ ENV NODE_ENV=production \
 USER 1002:10000
 
 CMD ["node", "/app/src/index.mjs"]
+
+# Compose and developer tests use the default target. Release builds select runtime.
+FROM runtime AS test
+COPY --from=split /test-browsers/ /ms-playwright/

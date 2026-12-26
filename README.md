@@ -68,16 +68,24 @@ irm https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/instal
 
 `install.sh` installs the CLI into `~/.local/bin` (or `/usr/local/bin` if already writable) without `sudo`. `agbr setup -a` runs non-root by default using `~/.agbr/server` — working seamlessly with `docker`-group users, macOS Docker Desktop/OrbStack/Colima, and Linux **Rootless Docker** (`AGBR_GATEWAY_UID=0`). On a blank Linux VPS without Docker yet, `setup -a` invokes `sudo` **once** to install Docker Engine + Compose v2 and add your user to `docker`, then completes in the same run (no re-login required). *(Root / cloud-init deployments continue to use `/var/lib/agbr`; see [`deploy/examples/`](deploy/examples/) for systemd, Caddy, Nginx, cloud-init, and Helm templates.)*
 
-### 2. Connect Your AI Coding Agent (No Client Install Required)
+Setup finishes after the server health check. Store a newly issued key securely when
+it appears. Running setup again keeps the active key and does not display it.
+There is no client selection menu or automatic editor configuration.
 
-Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP block to **Claude Code**, **Cursor**, **Antigravity**, or **Codex** (Codex uses TOML; generate it with `mcp-config --client codex`):
+### 2. Register the MCP plugin in your AI client
+
+Save the key on the client in `~/.agbr/vps.key` with owner-only access (on Unix, `chmod 600 ~/.agbr/vps.key`).
+With Node.js and npx available, add one entry to your client's user configuration.
+Replace `user@your-vps` with your SSH target, or use `local` on the Docker host.
+
+**Claude Code, Cursor and Antigravity** (JSON)
 
 ```json
 {
   "mcpServers": {
     "agbr-kit": {
       "command": "npx",
-      "args": ["-y", "-q", "@agbr-kit/mcp", "--ssh", "user@your-vps", "--local-ports", "3000,5173"],
+      "args": ["-y", "-q", "@agbr-kit/mcp", "--ssh", "user@your-vps"],
       "env": {
         "AGBR_KEY_FILE": "~/.agbr/vps.key",
         "NPM_CONFIG_UPDATE_NOTIFIER": "false",
@@ -88,10 +96,21 @@ Save the connect key from `setup` (`chmod 600 ~/.agbr/vps.key`) and add one MCP 
 }
 ```
 
+**Codex** (TOML)
+
+```toml
+[mcp_servers.agbr-kit]
+command = "npx"
+args = ["-y", "-q", "@agbr-kit/mcp", "--ssh", "user@your-vps"]
+
+[mcp_servers.agbr-kit.env]
+AGBR_KEY_FILE = "~/.agbr/vps.key"
+```
+
 - **Workspace `.env` file (optional):** replace flags with `["-y", "-q", "@agbr-kit/mcp", "--env-file", "/path/to/.env"]` to load `AGBR_*` variables cleanly (unrelated secrets are ignored; see the [full `.env` & environment variable reference](#server-operations) below).
 - **Local Docker (no SSH):** use `"--ssh", "local"` (or `AGBR_SSH=local`) to dial `127.0.0.1:9300` directly.
 - **Classic Playwright toolset:** add `"--mode", "classic"` if an agent requires individual `@playwright/mcp` tools.
-- Remove `--local-ports 3000,5173` if remote Chromium does not need access to local frontend dev servers.
+- Add `"--local-ports", "3000,5173"` only when remote Chromium needs access to those local development ports.
 
 <details>
 <summary><strong>Client config paths, CLI generator &amp; Direct Streamable HTTP <code>/mcp</code></strong></summary>
@@ -201,6 +220,15 @@ current state before retrying. See the [workflow guide](skills/agbr-kit-mcp/SKIL
 ---
 
 ## Server Operations
+
+### Building browser images
+
+From the repository root, use `docker build --target runtime -f deploy/Dockerfile.browser -t agbr-browser:runtime .`
+for a server build. It keeps the full Chromium channel used by the browser pool.
+The default `test` target adds Playwright's headless shell for developer tests and benchmarks.
+Release jobs run the test suite on that target and verify a sandboxed page interaction and
+PDF generation on the runtime target before publishing it. Gateway rebuilds reuse compiled
+Go packages on the same BuildKit builder. Fresh builders populate their own caches.
 
 All day-2 lifecycle and key commands run **without `sudo`** against `~/.agbr/server` by default (root/cloud-init uses `/var/lib/agbr`; override via `--state-dir` or `AGBR_STATE_DIR`):
 

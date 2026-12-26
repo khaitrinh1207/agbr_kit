@@ -566,15 +566,9 @@ func printSetupSummary(out io.Writer, res *SetupResult) {
 	fmt.Fprintf(out, "  Gateway loopback port : 127.0.0.1:%d\n", res.GatewayPort)
 	fmt.Fprintf(out, "  Browser memory limit  : %d MiB (shm %d MiB)\n", res.Sizing.BrowserMemLimitMiB, res.Sizing.BrowserShmSizeMiB)
 	fmt.Fprintf(out, "  Workers               : warm=%d max=%d sessions/worker=%d\n", res.Sizing.WarmWorkers, res.Sizing.MaxWorkers, res.Sizing.TargetSessionsPerWorker)
-	if res.ReusedKey {
-		fmt.Fprintf(out, "  Connect key           : kept existing active key (kid=%s); run `agbr keys create` or `setup --rotate-key` to mint a new one\n", res.KeyID)
-		return
+	if !res.ReusedKey && res.ConnectKey != "" {
+		fmt.Fprintf(out, "\nNew key (shown once, store securely):\n  %s\n", res.ConnectKey)
 	}
-	fmt.Fprintf(out, "\nInitial connect key (shown once, store securely):\n  %s\n", res.ConnectKey)
-	fmt.Fprintf(out, "\nPaste this MCP config into your AI agent (zero local init required; replace <user@vps-host>):\n")
-	fmt.Fprintf(out, "\n%s\n", formatNPXMCPConfigSnippet(res.GatewayPort, res.ConnectKey))
-	fmt.Fprintf(out, "Security: paste raw keys only in user-level config (never commit to repo .mcp.json).\n")
-	fmt.Fprintf(out, "For other clients/HTTP/Windows snippets run: agbr mcp-config --client claude|cursor|antigravity|codex\n")
 }
 
 func formatNPXMCPConfigSnippet(gatewayPort int, rawKey string) string {

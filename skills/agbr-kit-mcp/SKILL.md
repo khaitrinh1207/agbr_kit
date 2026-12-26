@@ -13,6 +13,11 @@ Control an already-connected agbr-kit remote Chromium browser with minimal round
 
 ## Tool Surface (Code Mode vs Classic Mode)
 
+The stdio plugin starts from the host application's MCP entry via `npx -y -q @agbr-kit/mcp`.
+No pairing wizard or separate `agbr init` step is required for inline configuration.
+Use the client's existing registration and keep credentials out of tool calls.
+The plugin registration format is independent of the Code Mode or Classic toolset.
+
 | Mode | Tools Exposed | Rule of Thumb |
 |---|---|---|
 | **Code Mode** (default) | `browser_execute`, `browser_docs`, `browser_file_upload`, `browser_wait_for_release`, `browser_live_view`, `browser_close_context` | **Prefer for almost all tasks**: compact schema, batch multi-step flows in 1 call, automatic Takeover release handoff with human action summary, plus `websockets()`, `saveResponseBody()`, `resetContext()`, `eval(fn)`, `RegExp` targets, and optional `context` isolation for parallel subagents/swarms. |

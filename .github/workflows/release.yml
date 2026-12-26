@@ -22,7 +22,30 @@ env:
   BROWSER_IMAGE: ghcr.io/khaitrinh1207/agbr-kit-browser
 
 jobs:
+  check-seccomp:
+    name: Require Chromium namespace support (PR 8)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.npm_only_tag && format('refs/tags/{0}', inputs.npm_only_tag) || github.sha }}
+          persist-credentials: false
+      - name: Check the release source before publishing any artifacts
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          profile = json.loads(Path("deploy/chrome-seccomp.json").read_text())
+          rule = {"names": ["chroot"], "action": "SCMP_ACT_ALLOW",
+                  "args": [], "includes": {}, "excludes": {}}
+          if profile.get("defaultAction") != "SCMP_ACT_ERRNO" or rule not in profile["syscalls"]:
+              raise SystemExit("Release blocked: integrate PR #8 and verify sandboxed Chromium first.")
+          PY
+
   build-images:
+    needs: check-seccomp
     name: Build & Smoke-Test Images (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.npm_only_tag == ''
     runs-on: ${{ matrix.runner }}
@@ -58,11 +81,12 @@ jobs:
           build-args: |
             VERSION=${{ steps.ver.outputs.value }}
 
-      - name: Build agbr-browser locally for native Chromium smoke test (${{ matrix.arch }})
+      - name: Build browser test image (${{ matrix.arch }})
         uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/Dockerfile.browser
+          target: test
           platforms: linux/${{ matrix.arch }}
           load: true
           tags: agbr-browser:smoke-${{ matrix.arch }}
@@ -76,8 +100,32 @@ jobs:
             -e AGBR_RUN_CHROMIUM_TESTS=1 \
             -v "$PWD/server/test:/app/test:ro" \
             -v "$PWD/contracts:/contracts:ro" \
+            -v "$PWD/bench:/bench:ro" \
+            -v "$PWD/e2e:/e2e:ro" \
             agbr-browser:smoke-${{ matrix.arch }} \
-            node --test '/app/test/*.test.mjs'
+            sh -c 'node --test /app/test/*.test.mjs'
+
+      - name: Build browser runtime (${{ matrix.arch }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile.browser
+          target: runtime
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: agbr-browser:runtime-${{ matrix.arch }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.value }}
+
+      - name: Verify sandboxed release runtime without headless shell
+        run: |
+          docker run --rm --network none --shm-size=1024m \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --security-opt seccomp=./deploy/chrome-seccomp.json \
+            -e AGBR_TEST_RUNTIME_IMAGE=1 \
+            -v "$PWD/server/test:/app/test:ro" \
+            agbr-browser:runtime-${{ matrix.arch }} \
+            node --test /app/test/runtime-image.test.mjs
 
       - name: Push agbr-browser (${{ matrix.arch }})
         id: br
@@ -85,6 +133,7 @@ jobs:
         with:
           context: .
           file: deploy/Dockerfile.browser
+          target: runtime
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ env.BROWSER_IMAGE }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
@@ -199,9 +248,10 @@ jobs:
   publish-npm:
     name: Publish @agbr-kit/mcp Launcher to npm
     runs-on: ubuntu-24.04
-    needs: [build-cli]
+    needs: [check-seccomp, build-cli]
     if: >-
       !cancelled() &&
+      needs.check-seccomp.result == 'success' &&
       github.repository == 'khaitrinh1207/agbr_kit' &&
       vars.DISABLE_NPM_PUBLISH != 'true' &&
       (

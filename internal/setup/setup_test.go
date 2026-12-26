@@ -69,6 +69,10 @@ func TestRenderStateDirAndSetupIdempotency(t *testing.T) {
 		t.Fatalf("expected newly generated connect key, got %+v", initialResult)
 	}
 
+	if strings.Count(out.String(), initialResult.ConnectKey) != 1 || strings.Contains(out.String(), "mcpServers") || strings.Contains(out.String(), "mcp-config") {
+		t.Fatal("setup should show the new key once and omit client configuration")
+	}
+
 	composeBytes, err := os.ReadFile(filepath.Join(stateDir, "docker-compose.yml"))
 	if err != nil {
 		t.Fatalf("read docker-compose.yml: %v", err)
@@ -111,6 +115,9 @@ func TestRenderStateDirAndSetupIdempotency(t *testing.T) {
 		t.Fatalf("expected idempotent key reuse, got %+v", reusedResult)
 	}
 
+	if strings.Contains(out.String(), "Connect key") || strings.Contains(out.String(), initialResult.ConnectKey) {
+		t.Fatal("repeat setup should end after the server summary")
+	}
 	out.Reset()
 	rotatedResult, err := RunSetup(context.Background(), SetupOptions{
 		Auto:             true,

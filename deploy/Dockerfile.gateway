@@ -3,7 +3,6 @@ FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=1.0.0
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -16,7 +15,9 @@ COPY internal/gateway ./internal/gateway
 COPY internal/protocol ./internal/protocol
 COPY internal/proxy ./internal/proxy
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+ARG VERSION=1.0.0
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/agbr-gateway ./cmd/agbr-gateway
 

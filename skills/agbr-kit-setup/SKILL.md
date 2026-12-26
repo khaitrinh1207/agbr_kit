@@ -20,6 +20,13 @@ curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts
 agbr setup -a
 ```
 
+Stop after the server reports readiness. A fresh setup or explicit rotation shows
+the new key once. Keep it private and never quote it in chat, logs or examples.
+Repeat setup retains the active key. There is no client picker or generated MCP
+block at the end of setup. When asked about client configuration, provide the
+matching JSON or TOML entry from the README with an owner-only key file. Leave
+registration to the user unless they explicitly request a config write.
+
 - **Blank Linux VPS (Docker missing):** `setup -a` runs embedded `install-vps.sh`, which uses `sudo` strictly once to install Docker Engine + Compose v2 and add your user to the `docker` group; `agbr` then finishes in the same run via `sg docker` without requiring a shell re-login.
 - **Linux Rootless Docker:** automatically detected via `docker info` (`name=rootless`); sets `AGBR_GATEWAY_UID=0` (maps inside rootless userns to your unprivileged host user so `0600` `keys.json` stays readable with `cap_drop: [ALL]` intact).
 - Key `setup` flags: `--port`, `--ram-mib`, `--ttl-min`, `--label`, `--rotate-key`, `--no-install-docker`, `--state-dir`.
