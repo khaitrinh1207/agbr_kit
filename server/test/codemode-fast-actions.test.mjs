@@ -486,9 +486,10 @@ test("a crashed renderer releases its tab without retargeting the next action", 
     const target = await call("newTab", baseUrl);
     const page = context.pages()[target.index];
     const crashed = page.waitForEvent("crash", { timeout: 5000 });
-    const closed = once(page, "close", { signal: AbortSignal.timeout(3000) });
     void page.goto("chrome://crash").catch(() => {});
-    await Promise.all([crashed, closed]);
+    await crashed;
+    // Measure cleanup from the crash notification, excluding the renderer crash itself.
+    if (!page.isClosed()) await once(page, "close", { signal: AbortSignal.timeout(3000) });
     await assert.rejects(call("fill", "#email", "wrong"), /no longer exists/);
     assert.equal(await sibling.inputValue("#email"), "");
     await assert.rejects(call("switchTab", target.tabId), /no longer exists/);

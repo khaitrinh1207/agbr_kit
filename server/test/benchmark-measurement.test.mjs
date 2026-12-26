@@ -71,19 +71,22 @@ test("fixture HTTP verifies one click/300 cards and unique document + lost SSE i
   try{
     for(const c of cs){const nonce=await get(c);
       assert.equal((await fetch(url+"/proof/"+c.token+"/"+nonce+"?count=1&cards=300",{method:"POST"})).status,204);
-      // Keep each response body reachable until we intentionally disconnect it.
-      const response = await fetch(url+"/hold/"+c.token+"/"+nonce);
-      streams.push(response.body);
-      assert.equal(response.status,200);
+      // Own the HTTP connection until explicit teardown, even under GC pressure.
+      const response = await new Promise((resolve, reject) => {
+        http.get(url+"/hold/"+c.token+"/"+nonce, { agent: false }, resolve).once("error", reject);
+      });
+      streams.push(response);
+      assert.equal(response.statusCode,200);
+      response.resume();
       await oracle.verified(c,100);}
     assert.equal(oracle.live(),true);
-    await streams.shift().cancel();
+    streams.shift().destroy();
     for(let i=0;i<50&&oracle.live();i++)await new Promise(r=>setTimeout(r,5));
     assert.equal(oracle.live(),false);
     const bad=oracle.make(),doc=await get(bad);
     assert.equal((await fetch(url+"/proof/"+bad.token+"/"+doc+"?count=2&cards=300",{method:"POST"})).status,409);
     await assert.rejects(oracle.verified(bad,100));assert.equal(oracle.allVerified(),false);
-  }finally{await Promise.all(streams.map(stream=>stream.cancel()));}
+  }finally{for (const stream of streams) stream.destroy();}
 });
 const repo=fileURLToPath(new URL("../../",import.meta.url));
 test("actual CLI rejects fake successful MCP response without fixture proof",{timeout:18000},async t=>{
