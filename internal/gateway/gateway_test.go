@@ -1309,7 +1309,7 @@ func TestWave4WSTunnelResumeScopesMetricsRateLimitAndAudit(t *testing.T) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/internal/health":
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"ok":true,"playwrightVersion":"1.66.0"}`))
+				_, _ = w.Write([]byte(`{"ok":true,"playwrightVersion":"1.66.0","browserReadiness":{"state":"ready"}}`))
 			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/internal/tunnels/"):
 				deletedTunnels.Add(1)
 				w.WriteHeader(http.StatusNoContent)

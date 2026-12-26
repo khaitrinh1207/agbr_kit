@@ -141,6 +141,11 @@ For **Direct Streamable HTTP `/mcp`** (with CORS `OPTIONS` preflight and session
 
 ## Code Mode & Parallel Subagents
 
+Use `browser.steps()` inside `browser_execute` to verify a short sequence without another model turn.
+For example, `return browser.steps([["fill", "#item", "Mouse"], ["click", "main button", "#qty", "1"]])`
+checks the field and requires an existing counter to change to 1. On uncertainty, inspect the
+current state before retrying. See the [workflow guide](skills/agbr-kit-mcp/SKILL.md#verified-batches).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/codemode-flow-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/codemode-flow-light.png">

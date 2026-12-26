@@ -33,6 +33,53 @@ function fixture(names = ["a", "b", "c"]) {
   const cm = new CodeModeSession({ session, ensureContext: async () => context });
   return { context, session, cm, all, add };
 }
+
+test("cancelled first page never switches Live View", { timeout: 3000 }, async () => {
+  const { context, session, cm, add } = fixture([]);
+  const controller = new AbortController();
+  const followed = [];
+  session.activeStream = { followPage: index => followed.push(index) };
+  context.newPage = async () => {
+    controller.abort();
+    return add("first");
+  };
+  await assert.rejects(cm.dispatch("newTab", [], { signal: controller.signal }), /Operation aborted/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(followed, []);
+});
+
+for (const stage of ["newPage", "viewport", "goto"]) {
+  test(`newTab stops after cancellation during ${stage}`, { timeout: 3000 }, async () => {
+    const { context, session, cm, add } = fixture(["original"]);
+    const controller = new AbortController();
+    const entered = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const waitAt = async step => {
+      if (step === stage) {
+        entered.resolve();
+        await pending.promise;
+      }
+    };
+    const calls = [];
+    context.newPage = async () => {
+      await waitAt("newPage");
+      const page = add("new");
+      page.setViewportSize = () => { calls.push("viewport"); return waitAt("viewport"); };
+      page.goto = () => { calls.push("goto"); return waitAt("goto"); };
+      return page;
+    };
+    const result = cm.dispatch("newTab", ["https://example.test/next"], { signal: controller.signal });
+    await entered.promise;
+    const started = [...calls];
+    controller.abort();
+    pending.resolve();
+    await assert.rejects(result, /Operation aborted/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, started);
+    assert.equal(session.activePageIndex, 0);
+  });
+}
+
 test("stable tab handle survives sibling close, external active close fails instead of retargeting", async () => {
   const { cm, all } = fixture();
   const tabs = await cm.dispatch("tabs", [], {});

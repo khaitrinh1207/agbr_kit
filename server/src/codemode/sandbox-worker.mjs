@@ -26,6 +26,59 @@ function loadQuickJsModule() {
 const MAX_REGEXP_SOURCE_LEN = 512;
 const MAX_ARG_DEPTH = 32;
 
+// Serialized into QuickJS. Each operation uses the regular guest RPC bridge,
+// including its cancellation, action receipts and per-call limits.
+async function steps(plan, { diff = false } = {}) {
+  if (!Array.isArray(plan) || !plan.length || plan.length > 32) throw Error("Expected 1 to 32 steps");
+  const target = t => typeof t === "string" ? Boolean(t.trim()) : t && typeof t === "object" && !Array.isArray(t);
+  for (let i = 0; i < plan.length; i++) {
+    const row = plan[i];
+    const [op, to, arg, expected] = Array.isArray(row) ? row : [];
+    const valid = target(to) && (
+      (op === "fill" && row.length === 3 && typeof arg === "string") ||
+      (op === "check" && row.length === 3 && typeof arg === "boolean") ||
+      (op === "click" && row.length === 4 && target(arg) && typeof expected === "string" && expected.trim()) ||
+      (op === "inspect" && row.length === 2 && i === plan.length - 1)
+    );
+    if (!valid) throw Error("Invalid step " + (i + 1));
+  }
+  const result = { verified: 0 };
+  if (diff) result.changes = [];
+  for (const [op, to, arg, rawExpected] of plan) {
+    const n = result.verified + 1;
+    if (op === "inspect") {
+      const text = (await browser.text(to, { maxChars: 500 })).trim();
+      if (text) result.text = text;
+      else result.image = (await browser.screenshot({ target: to, attach: true })).index;
+      return result;
+    }
+    if (op === "click") {
+      const expected = rawExpected.trim();
+      const before = (await browser.text(arg)).trim();
+      if (before === expected) throw Error("Step " + n + " already satisfied; click withheld");
+      await browser.click(to);
+      let after;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (attempt) await browser.sleep(60);
+        after = (await browser.text(arg)).trim();
+        if (after === expected) break;
+      }
+      if (after !== expected) throw Error("Step " + n + " unverified; inspect before retrying");
+      if (diff) result.changes.push([n, before.slice(0, 120), after.slice(0, 120)]);
+    } else if (op === "check") {
+      await browser.check(to, arg);
+      if (await browser.isChecked(to) !== arg) throw Error("Step " + n + " unverified");
+    } else {
+      await browser.fill(to, arg);
+      if (await browser.value(to) !== arg.replace(/\r\n?/g, "\n")) throw Error("Step " + n + " unverified");
+    }
+    result.verified++;
+  }
+  return result;
+}
+
+const installSteps = "browser.steps = " + steps.toString() + ";";
+
 const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
   const jsonStringify = JSON.stringify;
   const fnToString = Function.prototype.toString;
@@ -742,7 +795,7 @@ async function runExecution(msg) {
     },
   };
 
-  const runnerSource = `(function(__res, __rej) { Promise.resolve().then(() => ${wrapUserCode(code)}).then(__res, __rej); })`;
+  const runnerSource = `(function(__res, __rej) { ${installSteps} Promise.resolve().then(() => ${wrapUserCode(code)}).then(__res, __rej); })`;
   beginSlice();
   let evalRes;
   let invokeErr = null;

@@ -1609,6 +1609,7 @@ test("Wave 3 Code Mode: cookies/storageState, declarative routes, artifacts (png
         return Buffer.from("PNG_DATA");
       },
       evaluate: async (_fn, arg) => {
+        if (arg === undefined) return false; // No modal blocks this fixture.
         calls.push(["loc.evaluate", desc, arg]);
         return { scrollLeft: arg.dx || 0, scrollTop: arg.dy || 0 };
       },

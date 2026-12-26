@@ -863,12 +863,26 @@ export class CodeModeSession {
     const startedAt = Date.now();
     const deadline = startedAt + totalTimeoutMs;
     const chunkMs = 250;
+    const waitTimeout = (cause) => {
+      // The last polling slice can be only a few milliseconds. Keep its call log,
+      // but report the locator's full budget to the agent.
+      const message = `Timeout ${totalTimeoutMs}ms exceeded`;
+      const detail = String(cause?.message || "");
+      const error = new Error(
+        /^.*?Timeout\s+\d+ms\s+exceeded/i.test(detail)
+          ? detail.replace(/Timeout\s+\d+ms\s+exceeded/i, message)
+          : [message, detail].filter(Boolean).join(": "),
+        { cause }
+      );
+      error.name = "TimeoutError";
+      return error;
+    };
     let lastTimeoutErr = null;
     while (true) {
       this.#assertOperational(signal);
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        throw lastTimeoutErr || new Error(`Timeout ${totalTimeoutMs}ms exceeded`);
+        throw waitTimeout(lastTimeoutErr);
       }
       const stepMs = Math.min(chunkMs, remaining);
       try {
@@ -881,9 +895,8 @@ export class CodeModeSession {
         }
         const msg = err instanceof Error ? err.message : String(err);
         const isTimeout = err?.name === "TimeoutError" || /Timeout\s+\d+ms\s+exceeded/i.test(msg);
-        if (!isTimeout || Date.now() >= deadline) {
-          throw err;
-        }
+        if (!isTimeout) throw err;
+        if (Date.now() >= deadline) throw waitTimeout(err);
         lastTimeoutErr = err;
         if (missTimeoutMs && Date.now() - startedAt >= missTimeoutMs && (await loc.count().catch(() => 1)) === 0) {
           const missing = new Error(`Timeout ${missTimeoutMs}ms exceeded (missTimeout): no element matched`);
@@ -897,6 +910,11 @@ export class CodeModeSession {
   #bindPage(page) {
     if (!page || this.attachedPages.has(page)) return;
     this.attachedPages.add(page);
+    // Chromium keeps crashed targets open. Retire only this Page so its stable
+    // handle goes stale; never replay an action or select a sibling on crash.
+    page.on?.("crash", () => {
+      void page.close().catch(() => {});
+    });
 
     const consoleArr = [];
     const networkArr = [];
@@ -1116,8 +1134,9 @@ export class CodeModeSession {
     return pages[idx] ? [{ pg: pages[idx], tabIndex: idx }] : [];
   }
 
-  async ensurePage({ method = "", tabArg } = {}) {
+  async ensurePage({ method = "", tabArg, signal } = {}) {
     const context = await this.ensureContext();
+    this.#assertOperational(signal);
     if (!this.contextBound && typeof context.on === "function") {
       this.contextBound = true;
       context.on("page", (p) => this.#bindPage(p));
@@ -1136,7 +1155,9 @@ export class CodeModeSession {
       (method === "newTab" && !active.stale)
     )) {
       const page = await context.newPage();
+      this.#assertOperational(signal);
       await applyViewportIfMissing(page);
+      this.#assertOperational(signal);
       this.#bindPage(page);
       pages = this.#openPages(context);
       if (!pages.includes(page)) throw tabGone();
@@ -1289,7 +1310,10 @@ export class CodeModeSession {
       });
     }
 
-    const { context, page, pages } = await this.#raceAbort(this.ensurePage({ method, tabArg: args[0] }), execCtx.signal);
+    const { context, page, pages } = await this.#raceAbort(
+      this.ensurePage({ method, tabArg: args[0], signal: execCtx.signal }),
+      execCtx.signal
+    );
     this.#assertOperational(execCtx.signal);
     const signal = execCtx.signal;
     const stopPageLoad = () => {
@@ -1379,7 +1403,24 @@ export class CodeModeSession {
       ...(depth ? { depth } : {}),
       ...(signal ? { signal } : {}),
     });
-    return flattenAriaTree(tree);
+    const entries = flattenAriaTree(tree);
+    // ARIA snapshots omit native readonly. Resolve by ref, never by label or DOM order.
+    if (typeof root.page === "function" && timeout > CANDIDATE_PROBE_MS) {
+      const controls = entries.filter(e => ["textbox", "searchbox", "combobox", "spinbutton"].includes(e.role)
+        && !e.flags.includes("disabled")).slice(0, 32);
+      await Promise.all(controls.map(async entry => {
+        const flags = await root.page().locator("aria-ref=" + entry.ref).evaluate(el => {
+          const result = [];
+          const readonly = el.readOnly || el.getAttribute("aria-readonly") === "true";
+          if (el.required) result.push("required");
+          if (readonly) result.push("readonly");
+          else if (!el.matches(":disabled") && (el.matches("input, textarea") || el.isContentEditable)) result.push("editable");
+          return result;
+        }, undefined, { timeout: 300 }).catch(() => []);
+        for (const flag of flags) if (!entry.flags.includes(flag)) entry.flags.push(flag);
+      }));
+    }
+    return entries;
   }
 
   async #snapshotElements(page, root, opts, depth, signal) {
@@ -1485,8 +1526,23 @@ export class CodeModeSession {
       return err;
     }
     const probe = this.#ariaEntries(page.locator("body").first(), { signal, timeout: CANDIDATE_PROBE_MS });
-    const candidates = rankCandidates(await withinMs(probe, CANDIDATE_PROBE_MS, []), target).map(describeEntry);
+    const outside = /element is outside (?:of )?the viewport/i.test(err.message);
+    const candidates = rankCandidates(await withinMs(probe, CANDIDATE_PROBE_MS, []), target).map((entry) => {
+      const line = describeEntry(entry);
+      if (!outside) return line;
+      // Only include landmark roles. Ancestor names may contain user data.
+      const landmark = entry.path.split(" > ").map((part) => part.split(" ")[0])
+        .findLast((role) => ["main", "navigation", "form", "dialog", "complementary"].includes(role));
+      return landmark ? `${line} [${landmark}]` : line;
+    });
     const desc = summarizeTargetForHud(target) || "target";
+    if (matched === 0 && target.ref) {
+      return new StructuredError({
+        layer: LAYERS.PLAYWRIGHT_MCP, code: ERROR_CODES.TOOL_EXECUTION_FAILED, httpStatus: 400,
+        message: "Stale or missing ref. Refresh the snapshot and confirm the intended target before retrying.",
+        remediation: "Use browser.find() or browser.snapshot({ interactive: true }); do not reuse the old ref.",
+      });
+    }
     const reason = playwrightReason(err.message);
     const summary =
       matched === 0
@@ -1499,12 +1555,68 @@ export class CodeModeSession {
       layer: LAYERS.PLAYWRIGHT_MCP,
       code: ERROR_CODES.TOOL_EXECUTION_FAILED,
       message,
-      remediation:
-        matched > 0
+      remediation: outside
+        ? "The target is outside the viewport. Check the intended region with browser.find(), then retry its unique ref or scope the target with within. Open a collapsed menu before clicking its items."
+        : matched > 0
           ? "The element exists but is not actionable: wait until it is enabled or visible, scroll it into view, close overlays, or target one element with { nth } or { ref }."
           : 'Retry with { ref: "eN" } from Candidates, or call browser.find(text) / browser.snapshot({ interactive: true, viewport: true }). Pass { missTimeout } for elements that may be absent.',
       httpStatus: 400,
     });
+  }
+
+  #inputSessions = new WeakMap();
+
+  async #tryTextInsert(context, page, loc, target, value, signal, timeout) {
+    // Frame locators, refs, rich controls and replacements keep Playwright semantics.
+    if (typeof target !== "string" || !/^#[A-Za-z_][\w-]*$/.test(target) || !value ||
+        /[\r\n]/.test(value) || !context.newCDPSession || !loc.evaluate) return false;
+    let cdp = this.#inputSessions.get(page);
+    if (!cdp) {
+      cdp = await context.newCDPSession(page).catch(() => null);
+      if (!cdp) return false;
+      this.#inputSessions.set(page, cdp);
+      cdp.once("close", () => this.#inputSessions.delete(page));
+    }
+    this.#assertOperational(signal);
+    const status = await loc.evaluate(el => {
+      if (el.ownerDocument.defaultView !== window.top || el.getRootNode() !== document ||
+          !el.matches("input,textarea") || !["text", "search", "textarea"].includes(el.type) ||
+          el.value || el.matches(":disabled,:read-only") || el.closest("[inert]") ||
+          el.hasAttribute("autocomplete") || el.hasAttribute("maxlength")) return "native";
+      el.scrollIntoView({ block: "nearest", behavior: "instant" });
+      const b = el.getBoundingClientRect();
+      if (document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) !== el) return "covered";
+      el.focus();
+      return el.isConnected && document.activeElement === el && !el.value ? "ready" : "lost";
+    }, undefined, { timeout });
+    if (status === "native") return false;
+    if (status === "covered") throw new Error("Input covered by an overlay. Inspect the page before filling.");
+    if (status !== "ready") throw new Error("Input lost focus or changed before insertion. Refresh the form.");
+    this.#assertOperational(signal);
+    // Never replay an insert after dispatch, even if the transport fails.
+    await this.#raceAbort(cdp.send("Input.insertText", { text: value }), signal);
+    return true;
+  }
+
+  async #guardModal(loc, signal, timeout) {
+    if (typeof loc.evaluate !== "function") return;
+    const blocked = await this.#raceAbort(loc.evaluate(el => {
+      const selector = "dialog:modal, [role=dialog][aria-modal=true], [role=alertdialog][aria-modal=true]";
+      const modals = Array.from(el.ownerDocument.querySelectorAll(selector)).filter(node => {
+        const style = getComputedStyle(node);
+        if (!node.getClientRects().length || style.visibility !== "visible" ||
+            node.closest('[inert], [aria-hidden="true"]')) return false;
+        // Closed fixed drawers may still have a layout box just beyond the viewport.
+        // Native modal dialogs keep the document inert regardless of geometry.
+        if (style.position !== "fixed" || node.matches("dialog:modal")) return true;
+        const rect = node.getBoundingClientRect();
+        return rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight;
+      });
+      const active = modals.filter(modal => !modals.some(other => other !== modal && modal.contains(other)));
+      return active.length > 0 && !active.some(modal => modal.contains(el));
+    }, undefined, { timeout }), signal);
+    this.#assertOperational(signal);
+    if (blocked) throw new Error("Blocked by a modal. Inspect the dialog and resolve it before retrying the target.");
   }
 
   async #dispatchOnPage(method, args, execCtx, { context, page, pages, signal, stopPageLoad }) {
@@ -1859,6 +1971,7 @@ export class CodeModeSession {
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
         const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal, missTimeoutOf(opts));
+        await this.#guardModal(loc, signal, rem);
         const clickOpts = {
           button: opts.button || "left",
           clickCount: clampNumber(opts.clickCount, 1, 3, 1),
@@ -1880,6 +1993,7 @@ export class CodeModeSession {
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
         const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal, missTimeoutOf(opts));
+        await this.#guardModal(loc, signal, rem);
         const dblOpts = {
           button: opts.button || "left",
           force: Boolean(opts.force),
@@ -1900,12 +2014,20 @@ export class CodeModeSession {
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
         const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal, missTimeoutOf(opts));
-        await this.#raceAbort(
-          loc.fill(String(args[1] ?? ""), {
-            timeout: Math.max(100, rem),
-          }),
-          signal
-        );
+        await this.#guardModal(loc, signal, rem);
+        const value = String(args[1] ?? "");
+        if (!(await this.#tryTextInsert(context, page, loc, args[0], value, signal, rem))) {
+          this.#assertOperational(signal);
+          await this.#raceAbort(loc.fill(value, { timeout: rem }), signal);
+        }
+        this.#assertOperational(signal);
+        if (typeof loc.evaluate === "function") {
+          const matched = await this.#raceAbort(loc.evaluate((el, expected) => {
+            if (!el.matches('textarea,input:is([type=text],[type=search],[type=email],[type=tel],[type=url],:not([type]))')) return true;
+            return el.value === expected.replace(/\r\n?/g, "\n");
+          }, value, { timeout: Math.min(rem, 500) }), signal);
+          if (!matched) throw new Error("Fill value mismatch. Verify the form state before retrying; the field may have formatted the input.");
+        }
         return { ok: true };
       }
       case "type": {
@@ -1947,6 +2069,7 @@ export class CodeModeSession {
         const checked = args[1] === null || args[1] === undefined ? true : Boolean(args[1]);
         const loc = resolveTargetLocator(page, args[0]);
         const rem = await this.#waitLocatorAbortable(loc, "visible", DEFAULT_ACTION_TIMEOUT_MS, signal);
+        await this.#guardModal(loc, signal, rem);
         await this.#raceAbort(loc.setChecked(checked, { timeout: Math.max(100, rem) }), signal);
         return { ok: true };
       }
@@ -2328,6 +2451,7 @@ export class CodeModeSession {
       case "newTab": {
         const [rawUrl] = args;
         const next = await context.newPage();
+        this.#assertOperational(signal);
         if (next.isClosed?.()) {
           throw new StructuredError({
             layer: LAYERS.BROWSER,
@@ -2344,9 +2468,11 @@ export class CodeModeSession {
         } else {
           await applyViewportIfMissing(next);
         }
+        this.#assertOperational(signal);
         this.#bindPage(next);
         if (rawUrl) {
           await next.goto(String(rawUrl), { waitUntil: "domcontentloaded", timeout: DEFAULT_NAV_TIMEOUT_MS });
+          this.#assertOperational(signal);
         }
         const updatedPages = this.#openPages(context);
         const idx = updatedPages.indexOf(next);

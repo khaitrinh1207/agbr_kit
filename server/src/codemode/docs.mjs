@@ -1,21 +1,17 @@
 // Copyright 2026 Khai Trinh
 // SPDX-License-Identifier: Apache-2.0
 
-export const BROWSER_EXECUTE_DESCRIPTION = `Run async JS/TS in an isolated QuickJS-NG WASM sandbox against remote Chromium via \`browser\`. Batch multi-step flows in ONE call and return compact data.
-
-Target: selector string | { ref } | { selector, hasText?, has?, nth? } | { role, name? } | { label } | { placeholder } | { testId } | { text } | { within, target } | { frame, target } (RegExp supported)
-
-Fast path: act by { role, name } / { label } without a snapshot first; to look, use find or snapshot({interactive:true}); see docs for observe/missTimeout.
-
-Key methods on \`browser\`:
-- Nav: goto, reload, back, forward, url, title, setViewport, detectChallenge, fingerprint (goto/reload may add \`challenge\`; see docs)
-- Inspect/Artifacts: find, snapshot, text, html, value, attr, allTexts, allAttrs, boundingBox, count, isVisible/isChecked/isDisabled/isEditable, screenshot({format?,save?,mask?,fullPage?,attach?}), pdf, startTracing, stopTracing, metrics
-- Interact: click, dblclick, fill, type, clear, focus, select, check, hover, press, scroll, dragAndDrop, mouseClick, mouseMove, setInputFiles, clipboardRead, clipboardWrite
-- Wait/Eval: waitFor, waitForLoadState, waitForURL, waitForText, waitForResponse, waitForPopup, waitForDownload, saveResponseBody, sleep(<=10000), eval(fn|expr,arg?,{frame?})
-- Network/Mock: console, network, websockets, dialogs, clearDiagnostics, mockRoute, abortRoute, modifyRoute, unroute, routes, setExtraHTTPHeaders, setOffline
-- Tabs/Auth/Emulation: tabs, newTab, switchTab, closeTab, cookies, addCookies, clearCookies, storageState, emulateMedia, setGeolocation, grantPermissions, clearPermissions, handleDialog, downloads, setSessionName, resetContext({timezoneId?,locale?,storageState?,device?,viewport?,colorScheme?,geolocation?,permissions?})
-
-Call \`browser_docs\` for full TypeScript signatures & options. Use \`return <value>\` to return structured data.`;
+export const BROWSER_EXECUTE_DESCRIPTION = `Run async JS/TS in isolated QuickJS against remote Chromium. Batch browser calls and return compact data.
+Targets: CSS, {ref}, {role,name}, {label}, {text}, {within,target}, {frame,target}. Prefer semantic targets. Use browser_docs for signatures.
+browser methods:
+- steps: verified batch (topic interaction)
+- goto, reload, back, forward, url, title, setViewport, detectChallenge, fingerprint
+- find, snapshot({interactive:true}), text, html, value, attr, allTexts, allAttrs, boundingBox, count, isVisible, isChecked, isDisabled, isEditable
+- click, dblclick, fill, type, clear, focus, select, check, hover, press, scroll, dragAndDrop, mouseClick, mouseMove, clipboardRead, clipboardWrite
+- waitFor, waitForLoadState, waitForURL, waitForText, waitForResponse, waitForPopup, sleep, eval(fn,arg?,{frame?})
+- screenshot, pdf, setInputFiles, downloads, waitForDownload, saveResponseBody
+- console, network, websockets, dialogs, clearDiagnostics, mockRoute, abortRoute, modifyRoute, unroute, routes, setExtraHTTPHeaders, setOffline, startTracing, stopTracing, metrics
+- tabs, newTab, switchTab, closeTab, cookies, addCookies, clearCookies, storageState, emulateMedia, setGeolocation, grantPermissions, clearPermissions, handleDialog, setSessionName, resetContext`;
 
 const DOC_SECTIONS = Object.freeze({
   navigation: `// Topic: navigation
@@ -61,6 +57,12 @@ type Target =
 
 type KeyModifier = "Alt" | "Control" | "ControlOrMeta" | "Meta" | "Shift";
 
+// For duplicate controls, scope by the intended item before acting, e.g.
+// await browser.click({ within: "main", target: { role: "button", name: "Add" } }, { observe: "diff" });
+// Verify the item and quantity against the prior cart. A dispatched click alone proves no outcome.
+// Stop the batch on uncertainty. Read fresh state before any retry, especially after a timeout or takeover.
+// Use a targeted screenshot only when structured observations are insufficient. Discard stale coordinates.
+// After a tab crash, inspect tabs() and explicitly switchTab or newTab. Never replay pending writes.
 // observe: true -> url/title/navigated/newTab/dialog after a short settle window (~150-300 ms; navigations it sees
 // are awaited to domcontentloaded); "diff" -> + \`changes\` since just before the action ("+ added", "~ changed",
 // "- removed" lines, max 40), or \`elements\` when the page navigated; "interactive" -> + \`elements\`.
@@ -73,6 +75,10 @@ type Observed = { ok: true; url: string; title: string; navigated: boolean; newT
 type ActOpts = { timeout?: number; missTimeout?: number };
 
 interface BrowserInteract {
+  // Sequential, 1–32 tuples. Stops on first failure. Each underlying operation counts toward the RPC limit.
+  // Click requires existing status text to change to the expected trimmed string. No automatic replay.
+  // Optional final inspect returns text, or attaches a cropped screenshot for an empty region.
+  steps(plan: (["fill", Target, string] | ["check", Target, boolean] | ["click", Target, Target, string] | ["inspect", Target])[], opts?: { diff?: boolean }): Promise<{ verified: number; changes?: [number,string,string][]; text?: string; image?: number }>;
   click(target: Target, opts?: ActOpts & { observe?: Observe; button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: KeyModifier[]; position?: { x: number; y: number }; delay?: number; force?: boolean }): Promise<{ ok: true } | Observed>;
   dblclick(target: Target, opts?: ActOpts & { observe?: Observe; button?: "left" | "right" | "middle"; modifiers?: KeyModifier[]; position?: { x: number; y: number }; delay?: number; force?: boolean }): Promise<{ ok: true } | Observed>;
   fill(target: Target, value: string, opts?: ActOpts & { observe?: Observe }): Promise<{ ok: true } | Observed>;

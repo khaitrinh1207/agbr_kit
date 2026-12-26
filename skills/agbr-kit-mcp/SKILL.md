@@ -20,6 +20,33 @@ Control an already-connected agbr-kit remote Chromium browser with minimal round
 
 Note: `browser_live_view`, `browser_close_context`, and per-call `context` routing are provided by the stdio `yamux` bridge (`npx @agbr-kit/mcp` / `agbr mcp`); they are not present over Direct Streamable HTTP `/mcp`.
 
+## Verified batches
+
+Send one script through `browser_execute`. Choose a unique control and a separate outcome
+that identifies the intended item. Use a stable status element present before and after the click.
+
+```js
+return browser.steps([
+  ["fill", { frame: "#shipping", target: "#city" }, "Hanoi"],
+  ["check", "#confirm", true],
+  ["click", { within: "main", target: { role: "button", name: "Save" } }, "#status", "Saved"],
+  ["inspect", "#summary"]
+], { diff: true });
+```
+
+The guest checks 1–32 tuples in order. A fill reads back the exact field value and a check
+reads back the checkbox. A click requires a change to the expected trimmed text. It is withheld
+if the result already matches. After dispatch, only reads are retried (up to six probes).
+Use explicit waits for long-running jobs. Each RPC consumes the normal operation budget.
+The first failure stops the batch. Earlier actions may have taken effect. Inspect the page
+before retrying. After a crash, use `tabs()` and explicitly select or open a tab.
+
+`verified` counts verified actions. Optional `changes` lists the one-based click step and
+up to 120 characters of its before/after text. Only request it for non-sensitive status fields.
+An optional final inspect reads up to 500 characters. If empty, it attaches a screenshot
+of that specific region and returns its image index for model review. Use only for regions
+safe to share. It does not verify image contents or parse PDF bytes.
+
 ## Code Mode Workflow (`browser_execute`)
 
 1. **Batch steps into one script** (navigate, wait, fill, click, assert, extract) and `return` only the compact JSON needed. Helper `async function` / `function` declarations work directly alongside top-level statements, or pass an `async (browser) => { ... }` function expression.

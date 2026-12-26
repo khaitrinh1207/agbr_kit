@@ -26,7 +26,7 @@ const INTERACTIVE_ROLES = new Set([
 // Roles whose text is the user's input (passwords, OTPs, typed values).
 const VALUE_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton", "slider"]);
 const CONTEXT_ROLES = new Set(["heading"]);
-const FLAG_STATES = ["disabled", "expanded", "selected", "pressed"];
+const FLAG_STATES = ["disabled", "expanded", "selected", "pressed", "required", "invalid", "readonly"];
 const COLLAPSE_KEEP = 3;
 const MAX_TEXT_CHARS = 80;
 const MAX_NAME_CHARS = 120;
@@ -96,7 +96,7 @@ function isInteractive(entry) {
 }
 
 function isListed(entry) {
-  return isInteractive(entry) || CONTEXT_ROLES.has(entry.role);
+  return isInteractive(entry) || CONTEXT_ROLES.has(entry.role) || (entry.role === "form" && Boolean(entry.name));
 }
 
 export function describeEntry(entry) {

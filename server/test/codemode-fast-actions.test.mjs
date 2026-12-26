@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -49,7 +50,7 @@ async function withHarness(t, fn) {
   const baseUrl = `http://127.0.0.1:${srv.address().port}`;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-cm-fast-"));
   const files = new FileStagingStore({ baseDir: tmpDir, readFreeMiB: () => 4096 });
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ chromiumSandbox: true });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const session = {
     id: "s-fast",
@@ -256,6 +257,256 @@ test("detectChallenge reads real page markers: localized Cloudflare interstitial
     assert.equal((await call("detectChallenge"))?.kind, "duckduckgo");
     await call("goto", "https://plain.test/");
     assert.equal(await call("detectChallenge"), null);
+  });
+});
+
+test("simple text uses CDP once, rich targets stay on Playwright and focus loss prevents typing", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent('<input id="plain"><input id="redirect" onfocus="document.querySelector(\'#other\').focus()"><input id="other">');
+    const connect = context.newCDPSession.bind(context);
+    let inserts = 0;
+    context.newCDPSession = async (p) => {
+      const cdp = await connect(p);
+      const send = cdp.send.bind(cdp);
+      cdp.send = (...args) => {
+        if (args[0] === "Input.insertText") inserts++;
+        return send(...args);
+      };
+      return cdp;
+    };
+    await call("fill", "#plain", "Hà Nội");
+    assert.equal(inserts, 1);
+    await call("fill", { selector: "#plain" }, "Edited");
+    assert.equal(await call("value", "#plain"), "Edited");
+    await assert.rejects(call("fill", "#redirect", "wrong"), /focus/i);
+    assert.equal(await call("value", "#other"), "");
+    assert.equal(inserts, 1);
+  });
+});
+
+test("interactive state includes readonly, required, invalid and editable without values", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    await context.pages()[0].setContent(`<input aria-label="Fixed" readonly value="PRIVATE">
+      <input aria-label="New" required aria-invalid="true"><input aria-label="Locked" disabled>`);
+    const snap = await call("snapshot", { interactive: true });
+    assert.match(snap, /"Fixed" .*\[readonly\]/);
+    assert.match(snap, /"New" .*\[required\].*\[invalid\].*\[editable\]/);
+    assert.doesNotMatch(snap, /PRIVATE|"Locked".*\[editable\]/);
+    await context.pages()[0].locator("input").first().evaluate(el => el.readOnly = false);
+    assert.match(await call("snapshot", { diff: true }), /"Fixed" .*\[editable\]/);
+  });
+});
+
+test("guest steps verify changes, stop on uncertainty and preserve the RPC budget", async () => {
+  const executor = new CodeModeExecutor({ maxWorkers: 1 });
+  const calls = [];
+  let state = "0";
+  const run = (code, opts = {}) => executor.execute({
+    code, methods: SDK_METHODS, ...opts,
+    dispatchRpc: async (method, args) => {
+      calls.push(method);
+      if (method === "text") return state;
+      if (method === "value") return "private";
+      if (method === "click") state = "1";
+      if (method === "screenshot") return { attached: true, index: 0 };
+      return { ok: true };
+    },
+  });
+  try {
+    const code = 'return browser.steps([["click","#add","#qty","1"],["fill","#q","private"]])';
+    assert.deepEqual((await run(code)).result, { verified: 2 });
+    assert.deepEqual(calls, ["text", "click", "text", "fill", "value"]);
+    calls.length = 0;
+    await assert.rejects(run(code), /already/i);
+    await assert.rejects(run('return browser.steps([["click","#add","#qty"," 1 "]])'), /already/i);
+    assert.deepEqual(calls, ["text", "text"]);
+    calls.length = 0;
+    await assert.rejects(run('return browser.steps([["fill","#q","ok"],["click","#add"]])'), /step 2/i);
+    assert.equal(calls.length, 0);
+    await assert.rejects(run('return browser.steps([["fill","#q","a"],["fill","#q","b"]])', { maxOps: 1 }), /limit|budget|max.*op/i);
+    state = "";
+    const shot = await run('return browser.steps([["inspect","#chart"]])');
+    assert.equal(shot.result.image, 0);
+    assert.equal(calls.at(-1), "screenshot");
+  } finally { await executor.close(); }
+});
+
+test("guest steps stop after a no-op, verify nested forms and return a compact change", async (t) => {
+  await withHarness(t, async ({ cm, execCtx, context }) => {
+    const page = context.pages()[0];
+    await page.setContent(`<button id="save">Save</button><output id="status">idle</output>
+      <iframe srcdoc='<input id="q">'></iframe><input id="q">`);
+    const executor = new CodeModeExecutor({ maxWorkers: 1 });
+    const run = code => executor.execute({ code, methods: SDK_METHODS,
+      dispatchRpc: (method, args) => cm.dispatch(method, args, execCtx) });
+    try {
+      await assert.rejects(run('return browser.steps([["click","#save","#status","done"],["fill","#q","bad"]])'), /unverified/i);
+      assert.equal(await page.inputValue("#q"), "");
+      await page.evaluate(() => document.querySelector("#save").onclick = () => {
+        setTimeout(() => document.querySelector("#status").textContent = "done", 60);
+      });
+      const out = await run('return browser.steps([["fill",{frame:"iframe",target:"#q"},"yes"],["click","#save","#status","done"]],{diff:true})');
+      assert.deepEqual(out.result, { verified: 2, changes: [[2,"idle","done"]] });
+      assert.equal(await page.frameLocator("iframe").locator("#q").inputValue(), "yes");
+      assert.equal(await page.inputValue("#q"), "");
+    } finally { await executor.close(); }
+  });
+});
+
+test("guest steps validate checkbox state and use text before a cropped image", async (t) => {
+  await withHarness(t, async ({ cm, execCtx, context }) => {
+    const page = context.pages()[0];
+    await page.setContent(`<input id="confirm" type="checkbox"><canvas width="79" height="31"></canvas>
+      <p>Ready</p><aside role="dialog" aria-modal="true">Wait</aside>`);
+    const executor = new CodeModeExecutor({ maxWorkers: 1 });
+    const images = [];
+    const ctx = { ...execCtx, attachedImages: images, reservedImages: 0 };
+    const run = code => executor.execute({ code, methods: SDK_METHODS,
+      dispatchRpc: (method, args) => cm.dispatch(method, args, ctx) });
+    try {
+      await assert.rejects(run('return browser.steps([["check","#confirm",true]])'), /modal/i);
+      assert.equal(await page.isChecked("#confirm"), false);
+      await page.locator("aside").evaluate(el => el.remove());
+      const out = await run('return browser.steps([["check","#confirm",true],["inspect","p"]])');
+      assert.deepEqual(out.result, { verified: 1, text: "Ready" });
+      assert.equal(images.length, 0);
+      assert.equal((await run('return browser.steps([["inspect","canvas"]])')).result.image, 0);
+      assert.equal(images.length, 1);
+      await page.locator("#confirm").evaluate(el => el.onchange = () => { el.checked = true; });
+      await assert.rejects(run('return browser.steps([["check","#confirm",false]])'), /unverified|state/i);
+    } finally { await executor.close(); }
+  });
+});
+
+test("a translated cart outside the viewport does not block search, but an open cart does", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent(`<input id="q"><button onclick="this.textContent='found'">Search</button>
+      <aside role="dialog" aria-modal="true" style="position:fixed;right:0;top:0;width:320px;height:100%;transform:translateX(100%)">Cart</aside>`);
+    await call("fill", "#q", "mouse");
+    await call("click", "button");
+    assert.equal(await page.inputValue("#q"), "mouse");
+    assert.equal(await page.textContent("button"), "found");
+    await page.evaluate(() => document.querySelector("aside").style.transform = "translateX(99%)");
+    await assert.rejects(call("fill", "#q", "wrong"), /modal/i);
+    assert.equal(await page.inputValue("#q"), "mouse");
+  });
+});
+
+test("ambiguous cart actions require a scope and produce exactly one verified item", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent(`<main><button onclick="cart.textContent='Mouse '+(++window.qty)">Add</button></main>
+      <aside><button onclick="cart.textContent='Wrong item'">Add</button></aside>
+      <output id="cart">Empty</output><script>window.qty=0</script>`);
+    const add = { role: "button", name: "Add" };
+    await assert.rejects(call("click", add, { timeout: 800 }), /strict|multiple|candidates/i);
+    assert.equal(await page.textContent("#cart"), "Empty");
+    await call("click", { within: "main", target: add }, { observe: "diff" });
+    assert.equal(await page.textContent("#cart"), "Mouse 1");
+    assert.equal(await page.evaluate(() => window.qty), 1);
+  });
+});
+
+test("a crashed renderer releases its tab without retargeting the next action", async (t) => {
+  await withHarness(t, async ({ call, context, baseUrl }) => {
+    const sibling = context.pages()[0];
+    const target = await call("newTab", baseUrl);
+    const page = context.pages()[target.index];
+    const crashed = page.waitForEvent("crash", { timeout: 5000 });
+    const closed = once(page, "close", { signal: AbortSignal.timeout(3000) });
+    void page.goto("chrome://crash").catch(() => {});
+    await Promise.all([crashed, closed]);
+    await assert.rejects(call("fill", "#email", "wrong"), /no longer exists/);
+    assert.equal(await sibling.inputValue("#email"), "");
+    await assert.rejects(call("switchTab", target.tabId), /no longer exists/);
+    const fresh = await call("newTab", baseUrl);
+    assert.notEqual(fresh.tabId, target.tabId);
+    await call("fill", "#email", "recovered");
+    assert.equal(await context.pages()[fresh.index].inputValue("#email"), "recovered");
+  });
+});
+
+test("modal blocks action early and a verified nested fill never writes the outer decoy", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent(`<input id="city"><button id="save" onclick="window.hits++">Save</button>
+      <iframe srcdoc="<iframe srcdoc='&lt;input id=city&gt;'></iframe>"></iframe>
+      <div hidden role="dialog" aria-modal="true"></div>
+      <dialog><button onclick="this.parentNode.close()">Continue</button></dialog>
+      <script>window.hits=0;document.querySelector("dialog").showModal()</script>`);
+    const start = Date.now();
+    await assert.rejects(call("dblclick", "#save", { timeout: 800, force: true }), /modal/i);
+    await assert.rejects(call("click", "#save", { timeout: 3000 }), /modal/i);
+    assert.ok(Date.now() - start < 1800);
+    await assert.rejects(call("fill", "#city", "wrong", { timeout: 800 }), /modal/i);
+    await call("click", "dialog button");
+    const target = { frame: "iframe", target: { frame: "iframe", target: "#city" } };
+    await call("fill", target, "Hanoi");
+    assert.equal(await call("value", target), "Hanoi");
+    assert.equal(await call("value", "#city"), "");
+    await call("click", "#save");
+    assert.equal(await page.evaluate(() => window.hits), 1);
+  });
+});
+
+test("fill detects transformed input and stale refs without retrying a write", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent(`<input id="city" aria-label="City" oninput="window.edits++;this.value='changed'"><script>window.edits=0</script>`);
+    const { matches: [old] } = await call("find", "City", { role: "textbox" });
+    await assert.rejects(call("fill", "#city", "Hanoi"), /verify|mismatch/i);
+    assert.equal(await page.evaluate(() => window.edits), 1);
+    await page.evaluate(() => document.querySelector("input").outerHTML = '<input aria-label="City">');
+    await assert.rejects(call("fill", { ref: old.ref }, "wrong", { timeout: 500 }), /stale|refresh/i);
+    assert.equal(await page.locator("input").inputValue(), "");
+  });
+});
+
+test("an offscreen drawer reports the matching main control without silently retargeting", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent(`<nav style="position:fixed;left:150vw"><button>Send</button></nav>
+      <main style="padding-top:200vh"><button>Send</button></main>
+      <script>window.hits=[];document.onclick=e=>window.hits.push(e.target.parentElement.tagName)</script>`);
+    let ref;
+    await assert.rejects(call("click", "nav button", { timeout: 1100 }), (err) => {
+      assert.match(err.message, /outside (?:of )?the viewport/i);
+      ref = err.message.match(/(e\d+) button "Send" \[main\]/)?.[1];
+      assert.ok(ref, err.message);
+      return true;
+    });
+    assert.deepEqual(await page.evaluate(() => window.hits), []);
+    await call("click", { ref });
+    assert.deepEqual(await page.evaluate(() => window.hits), ["MAIN"]);
+  });
+});
+
+test("interactive snapshots distinguish named forms with duplicate labels and buttons", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    const form = (name) => `<form aria-label="${name}"><label>Email<input></label><button>Send</button></form>`;
+    await page.setContent(form("Contact") + form("Order"));
+    const snapshot = await call("snapshot", { interactive: true });
+    assert.match(snapshot, /form "Contact".*textbox "Email".*button "Send".*form "Order".*textbox "Email".*button "Send"/s);
+  });
+});
+
+test("missing and hidden targets report the full wait budget before a visible retry", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent(`<button hidden onclick="window.wrong=true">Read</button>
+      <button onclick="window.hits=(window.hits||0)+1">Read</button>`);
+    for (const selector of ["#missing", "button >> nth=0"]) {
+      await assert.rejects(call("click", selector, { timeout: 900 }), (err) => {
+        assert.match(err.message, /Timeout 900ms exceeded/);
+        assert.match(err.message, selector === "#missing" ? /no element matched/ : /not actionable/);
+        return true;
+      });
+    }
+    await call("click", "button:visible");
+    assert.deepEqual(await page.evaluate(() => [!!window.wrong, window.hits]), [false, 1]);
   });
 });
 
