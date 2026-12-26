@@ -460,7 +460,17 @@ func TestGatewayDirectStreamableHTTPMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
+	// Closing an unread response can cancel the initialize request and cause
+	// the gateway to discard the session before the ownership check.
+	finishInit := func(response *http.Response) {
+		t.Helper()
+		body, readErr := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if readErr != nil || string(body) != `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}` {
+			t.Fatalf("incomplete initialize response: %v", readErr)
+		}
+	}
+	finishInit(resp)
 	if resp.StatusCode != http.StatusOK || resp.Header.Get(protocol.HeaderMcpSessionID) != "direct-sess-1" {
 		t.Fatalf("unexpected direct initialize response: status=%d sid=%q", resp.StatusCode, resp.Header.Get(protocol.HeaderMcpSessionID))
 	}
@@ -541,7 +551,7 @@ func TestGatewayDirectStreamableHTTPMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
+	finishInit(resp)
 	if reapGW.ActiveDirectSessionCount() != 1 {
 		t.Fatalf("expected 1 active direct session before idle reap, got %d", reapGW.ActiveDirectSessionCount())
 	}
