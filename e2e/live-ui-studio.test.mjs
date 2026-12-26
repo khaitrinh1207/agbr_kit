@@ -502,7 +502,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
       const focusHead = document.querySelector(".focus-window-head");
       const topbarTakeover = document.querySelector(".topbar #takeover-btn");
       const focusWin = document.getElementById("focus-browser-window");
-      const focusBorderW = parseFloat(getComputedStyle(focusWin).borderTopWidth || "0");
+      const focusBorderW = parseFloat(getComputedStyle(focusWin).outlineWidth);
       const focusDockOpacity = parseFloat(getComputedStyle(document.getElementById("focus-dock")).opacity || "0");
       const runBadgeVisible = !document.getElementById("focus-run-badge").classList.contains("hidden");
       const runBadgeText = document.getElementById("focus-run-badge").textContent;
@@ -547,8 +547,10 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.ok(Math.abs(focusAR - 1.6) < 0.02, `expected 16:10 Focus canvas AR=1.6, got ${focusAR.toFixed(4)} (${focusRect.width}x${focusRect.height})`);
     assert.equal(viewportChanges.length, 0, "passive viewing must never auto-resize remote viewport");
 
+    await page.click("#workspace-btn");
     await page.click("#scale-native-btn");
     assert.equal(await page.locator("#focus-stage.native-cap").count(), 1);
+    await page.click("#workspace-btn");
     await page.click("#scale-fit-btn");
     assert.equal(await page.locator("#focus-stage.native-cap").count(), 0);
 
@@ -565,6 +567,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
     // 4. Switch List -> Grid (Spotlight) -> keeps checkout WS open (0 reconnects!) and renders WebP Grid tiles + exact portrait tile AR!
     const checkoutConnectsBeforeGrid = wsConnectCounts.get("sess-checkout");
+    await page.click("#workspace-btn");
     await page.click("#mode-grid-btn");
     await page.waitForSelector("#grid-stage.show.layout-spotlight", { timeout: 5000 });
     await page.waitForSelector('.tile[data-session-id="sess-mobile"] canvas.visible', { timeout: 5000 });
@@ -586,7 +589,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
       const spCanvas = sp?.querySelector("canvas");
       const spTk = sp?.querySelector(".btn-takeover");
       const oauthTile = document.querySelector('.tile[data-session-id="sess-oauth"]');
-      const oauthBorderW = oauthTile ? parseFloat(getComputedStyle(oauthTile).borderTopWidth || "0") : 0;
+      const oauthBorderW = oauthTile ? parseFloat(getComputedStyle(oauthTile).outlineWidth) : 0;
       const oauthTk = oauthTile?.querySelector(".btn-takeover");
       const oauthBadgesVisible = [...(oauthTile?.querySelectorAll(".tile-badges .live-badge:not(.hidden)") || [])].length;
       return {
@@ -614,7 +617,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
       const mobDock = mobTile?.querySelector(".tile-dock")?.getBoundingClientRect();
       const runRow = document.querySelector('.session-row[data-session-id="sess-checkout"]');
       const runFoot = runRow?.querySelector(".srow-foot");
-      const agentTag = runRow?.querySelector(".agent-tag")?.getBoundingClientRect();
+      const agentTag = runRow?.querySelector(".srow-name")?.getBoundingClientRect();
       return {
         mobChipW: mobChip ? Math.round(mobChip.width) : 0,
         mobDockFits: Boolean(mobRect && mobDock && mobDock.left >= mobRect.left - 1 && mobDock.right <= mobRect.right + 1),
@@ -625,13 +628,16 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.ok(layoutMetrics.mobChipW >= 60, `portrait tile identity chip should stay readable (>=60px), got ${layoutMetrics.mobChipW}px`);
     assert.equal(layoutMetrics.mobDockFits, true, "portrait tile hover dock must fit inside tile bounds");
     assert.equal(layoutMetrics.runFootOverflow, false, "sidebar running row footer must not overflow");
-    assert.ok(layoutMetrics.agentTagW >= 50, `sidebar agent-tag must remain readable (>=50px), got ${layoutMetrics.agentTagW}px`);
+    assert.ok(layoutMetrics.agentTagW >= 50, `sidebar session name must remain readable (>=50px), got ${layoutMetrics.agentTagW}px`);
 
     // 5. Spotlight Focus promotion (hover secondary tile -> click Focus icon -> live reconfigure, 0 reconnects!)
     const oauthConnectsBefore = wsConnectCounts.get("sess-oauth");
     await page.locator('.tile[data-session-id="sess-oauth"]').hover();
-    await page.locator('.tile[data-session-id="sess-oauth"] button[aria-label="Focus screen"]').locator("..").hover();
-    await page.locator('.tile[data-session-id="sess-oauth"] button[aria-label="Focus screen"]').click();
+    const oauth = page.locator('.tile[data-session-id="sess-oauth"]');
+    await oauth.locator(".tile-dock").hover();
+    assert.equal(await oauth.locator(".tile-dock button:visible").count(), 5, "Dock contains handle, takeover, HD, hide and upload");
+    await oauth.locator(".session-tools").click();
+    await page.locator('#session-tools button[aria-label="Focus screen"]').click();
     await page.waitForSelector('.spotlight-primary .spotlight-inner[data-session-id="sess-oauth"]', { timeout: 5000 });
     assert.equal(wsConnectCounts.get("sess-oauth"), oauthConnectsBefore, "Promoting tile to Spotlight must use live reconfigure with 0 reconnects");
     assert.equal(wsConfigsBySession.get("sess-oauth").at(-1).type, "reconfigure");
@@ -651,8 +657,8 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
     // Promote oauth back for HD test consistency (hover secondary tile first!)
     await page.locator('.tile[data-session-id="sess-oauth"]').hover();
-    await page.locator('.tile[data-session-id="sess-oauth"] button[aria-label="Focus screen"]').locator("..").hover();
-    await page.locator('.tile[data-session-id="sess-oauth"] button[aria-label="Focus screen"]').click();
+    await oauth.locator(".session-tools").click();
+    await page.locator('#session-tools button[aria-label="Focus screen"]').click();
     await page.waitForSelector('.spotlight-primary .spotlight-inner[data-session-id="sess-oauth"]', { timeout: 5000 });
 
     // 6. Per-screen HD toggle + max-2 concurrent HD guardrail (3rd HD auto-demotes oldest non-focused HD tile)
@@ -706,6 +712,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     // Only sess-billing remains pinned -> rail must hide when 0 secondary tiles exist
     assert.equal(await page.locator(".spotlight-rail.hidden").count(), 1, "empty .spotlight-rail should hide when only 1 tile is in Spotlight");
     // Re-pin all and re-focus mobile for remaining assertions
+    await page.click("#workspace-btn");
     await page.click("#pin-all-btn");
     await mobileRow.click();
     await page.waitForSelector('.spotlight-primary .spotlight-inner[data-session-id="sess-mobile"]', { timeout: 5000 });
@@ -724,6 +731,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     // Regression check: IntersectionObserver on hidden Grid tiles MUST NOT send { type: "stop" }!
     wsAllMsgTypesBySession.get("sess-mobile").length = 0;
     const mobileConnectsBeforeList = wsConnectCounts.get("sess-mobile");
+    await page.click("#workspace-btn");
     await page.click("#mode-list-btn");
     await page.waitForSelector('#screen-canvas.visible[data-session-id="sess-mobile"]', { timeout: 5000 });
     await page.waitForTimeout(250);
@@ -737,7 +745,9 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     // 9b. Switch to Grid 2x2: clicking passive tile focuses in-place without scrambling order,
     //     adjacent forward DnD reorder swaps cleanly, 3x3 portrait never clips, Auto 2-feed enforces 2x1,
     //     responsive 1024px Grid topbar (with visible VPS pill!) & footer never overflow/clip, and Takeover gives 0% canvas obstruction!
+    await page.click("#workspace-btn");
     await page.click("#mode-grid-btn");
+    await page.click("#workspace-btn");
     await page.click('#grid-controls [data-grid="2x2"]');
     await page.waitForSelector("#grid-stage.show.layout-2x2", { timeout: 5000 });
     const orderBeforeClick = await page.evaluate(() => [...document.querySelectorAll("#grid-stage > .tile")].map((t) => t.dataset.sessionId));
@@ -755,6 +765,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(orderAfterSwap[1], orderBeforeSwap[0], `forward adjacent DnD must place tile 0 at index 1: before=${orderBeforeSwap} after=${orderAfterSwap}`);
 
     // Verify 3x3 portrait tile never clips its cell height and compacts dock icons cleanly inside tile width
+    await page.click("#workspace-btn");
     await page.click('#grid-controls [data-grid="3x3"]');
     await page.waitForSelector("#grid-stage.show.layout-3x3", { timeout: 5000 });
     await page.locator('.tile[data-session-id="sess-mobile"]').hover();
@@ -777,6 +788,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(portrait3x3.dockFits, true, "3x3 portrait compacted dock must fit cleanly inside tile width");
 
     // Verify Auto layout with 2 feeds enforces side-by-side 2x1 on widescreen stage
+    await page.click("#workspace-btn");
     await page.click('#grid-controls [data-grid="auto"]');
     await page.waitForSelector("#grid-stage.show.layout-auto", { timeout: 5000 });
     await page.locator('.tile[data-session-id="sess-mobile"]').hover();
@@ -795,6 +807,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(await page.locator("#lp-hidden-badge").textContent(), "2");
     await page.click("#lp-restore-hidden");
     await page.waitForSelector("#layout-popover.open", { state: "hidden", timeout: 5000 });
+    await page.click("#workspace-btn");
     await page.click('#grid-controls [data-grid="2x2"]');
     await page.waitForSelector("#grid-stage.show.layout-2x2", { timeout: 5000 });
     assert.equal(await page.evaluate(() => localStorage.getItem("agbr-grid-layout")), "2x2", "Grid layout choice must persist in localStorage");
@@ -889,6 +902,11 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     await page.waitForSelector("#vps-popover.open", { state: "hidden", timeout: 5000 });
     assert.equal(await page.evaluate(() => document.activeElement?.id), "ime-proxy", "Closing popover during Takeover via Escape must restore #ime-proxy focus");
     assert.equal(cdpCalls.length, cdpLenBeforePopEsc, "Escape closing a popover must not leak a CDP key event to the remote page");
+    await page.click("#workspace-btn");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#workspace-actions", { state: "hidden", timeout: 2000 });
+    await page.waitForFunction(() => document.activeElement?.id === "ime-proxy", null, { timeout: 2000 });
+    assert.equal(cdpCalls.length, cdpLenBeforePopEsc, "Closing workspace tools must not send Escape to the remote page");
 
     // Clicking the SAME lit toggle cursor button inside .tile-dock releases Takeover cleanly
     await page.locator('.tile[data-session-id="sess-checkout"] .tile-dock .btn-takeover').locator("..").hover();
@@ -901,6 +919,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     );
 
     // Switch back to List/Focus on sess-checkout & test Collapsed-by-Default Inspector (Console, Network, Storage+Reveal+Copy)
+    await page.click("#workspace-btn");
     await page.click("#mode-list-btn");
     await page.locator('.session-row[data-session-id="sess-checkout"]').click();
     await page.waitForSelector('#screen-canvas.visible[data-session-id="sess-checkout"]', { timeout: 5000 });
@@ -1002,7 +1021,9 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     await page.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
     assert.equal(await page.locator("#vp-preset-select").isDisabled(), false);
 
+    await page.click("#workspace-btn");
     await page.selectOption("#vp-preset-select", "1440x900");
+    await page.click("#workspace-btn");
     await page.waitForTimeout(100);
     assert.ok(viewportChanges.some((v) => v.sid === "sess-checkout" && v.width === 1440 && v.height === 900));
     assert.equal(await page.locator("#vp-current-opt").textContent(), "1440×900", "Viewport select default option must dynamically reflect live dimensions");
@@ -1070,6 +1091,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.ok((await page.locator("#focus-run-badge").textContent()).includes("Run · fill"), "agentAction WS push must immediately update screen Run badge");
 
     // Footer HUD non-overflow check at 1440px even with long lastAction.detail URL
+    await page.click("#workspace-btn");
     const footerMetrics1440 = await page.evaluate(() => {
       const ft = document.querySelector(".footer");
       const ime = document.getElementById("ime-status").getBoundingClientRect();
@@ -1080,6 +1102,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     });
     assert.equal(footerMetrics1440.overflow, false, "1440px footer HUD must not overflow with long lastAction.detail");
     assert.equal(footerMetrics1440.imeVisible, true, "1440px footer #ime-status must not be clipped");
+    await page.click("#workspace-btn");
 
     // 12. Keyboard shortcuts Alt+2 (Grid) / Alt+1 (Focus), Focus-mode Layout popover jump, Light/Dark theme & Heartbeat check
     await page.keyboard.press("Alt+Digit2");
@@ -1292,9 +1315,11 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     await page.keyboard.press("Escape");
 
     // 3. Empty Grid stage (0 sessions) must stay centered and unstretched in both Spotlight and 2x2
+    await page.click("#workspace-btn");
     await page.click("#mode-grid-btn");
     await page.waitForSelector("#grid-stage.show.is-empty", { timeout: 5000 });
     for (const layout of ["spotlight", "2x2"]) {
+      await page.click("#workspace-btn");
       await page.click(`#grid-controls [data-grid="${layout}"]`);
       const emptyBox = await page.evaluate(() => {
         const gs = document.getElementById("grid-stage").getBoundingClientRect();
@@ -1344,8 +1369,11 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     };
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.waitForSelector("#screen-canvas.visible", { timeout: 10000 });
+    await page.click("#workspace-btn");
     await page.click("#mode-grid-btn");
+    await page.click("#workspace-btn");
     await page.click("#pin-all-btn");
+    await page.click("#workspace-btn");
     await page.click('#grid-controls [data-grid="3x3"]');
     await page.waitForSelector('.tile[data-session-id="s-port"] canvas.visible', { timeout: 10000 });
 
@@ -1408,9 +1436,11 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     await page.keyboard.press("Escape");
 
     // 6. Spotlight <-> 2x2 <-> Spotlight while Takeover is held (on non-focused & focused tiles) + Layout popover IME focus restore
+    await page.click("#workspace-btn");
     await page.click('#grid-controls [data-grid="2x2"]');
     // Focus passive s-1 while s-port still holds Takeover
     await page.locator('.tile[data-session-id="s-1"]').click({ position: { x: 40, y: 120 } });
+    await page.click("#workspace-btn");
     await page.click('#grid-controls [data-grid="spotlight"]');
     const spNonFocusedTk = await page.evaluate(() => {
       const toastRect = document.getElementById("toast").getBoundingClientRect();
@@ -1452,6 +1482,7 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     await page.waitForSelector("#takeover-banner", { state: "hidden", timeout: 5000 });
     await page.click("#inspect-btn");
     await page.waitForSelector("#err-badge:not(.hidden)", { timeout: 5000 });
+    await page.click("#workspace-btn");
     await page.click('#grid-controls [data-grid="spotlight"]');
     await page.setViewportSize({ width: 1024, height: 768 });
     await page.waitForTimeout(80);
@@ -1461,7 +1492,7 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
       const sbZone = document.getElementById("topbar-sidebar-zone").getBoundingClientRect();
       const brand = document.querySelector(".topbar .brand").getBoundingClientRect();
       const toggle = document.getElementById("toggle-sidebar-btn").getBoundingClientRect();
-      const seg = document.getElementById("view-mode-seg").getBoundingClientRect();
+      const seg = document.getElementById("layout-popover-btn").getBoundingClientRect();
       const theme = document.getElementById("theme-btn").getBoundingClientRect();
       return {
         overflow: tb.scrollWidth > tb.clientWidth + 1,
@@ -1486,6 +1517,7 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     assert.equal(await page.locator("#toggle-sidebar-btn").getAttribute("aria-expanded"), "true");
 
     // 8. Portrait Focus mode with Inspector open preserves accessible #takeover-btn aria-label when iconified
+    await page.click("#workspace-btn");
     await page.click("#mode-list-btn");
     await page.locator('.session-row[data-session-id="s-port"]').click();
     await page.waitForSelector('#screen-canvas.visible[data-session-id="s-port"]', { timeout: 5000 });
@@ -1697,6 +1729,7 @@ test("Live View UI regressions (P2-1, P2-8 & toast dedup): hidden tab pauses WS 
       /closed after inactivity/i,
       "sidebar empty note must reflect idle_closed state"
     );
+    await page.click("#workspace-btn");
     await page.click("#mode-grid-btn");
     assert.match(
       await page.locator("#grid-stage .stage-hint").textContent(),
@@ -1881,9 +1914,11 @@ test("Live View Wave 1 & user features: hide unused sessions, stable 502 reconne
     }));
     assert.match(emptyCopy.sidebar, /opens a browser page/i, `sidebar empty copy must clarify sessions appear when an agent opens a browser page: ${emptyCopy.sidebar}`);
     assert.match(emptyCopy.stage, /opens a browser page/i, `stage empty copy must clarify sessions appear when an agent opens a browser page: ${emptyCopy.stage}`);
+    await page.click("#workspace-btn");
     await page.click("#mode-grid-btn");
     const gridEmptyCopy = await page.locator("#grid-stage .stage-hint").textContent();
     assert.match(gridEmptyCopy, /opens a browser page/i, `Grid empty copy must clarify sessions appear when an agent opens a browser page: ${gridEmptyCopy}`);
+    await page.click("#workspace-btn");
     await page.click("#mode-list-btn");
 
     // 2. Agent opens a browser page -> session appears and auto-focuses via #session=s-life!
@@ -2582,6 +2617,7 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
     await page.waitForSelector("#screen-canvas.visible", { timeout: 10_000 });
 
     // 1. Keyboard shortcuts modal (?) opens and closes with Esc
+    await page.click("#workspace-btn");
     await page.locator("#shortcuts-btn").click();
     await page.waitForSelector("#shortcuts-modal.open");
     await page.keyboard.press("Escape");
@@ -2599,6 +2635,8 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
     assert.equal(await page.locator('#inspector [data-itab="timeline"]').count(), 0);
     await page.locator("#journal-btn").click();
     await page.waitForSelector(".tl-row");
+    assert.ok(await page.evaluate(() => document.querySelector(".main").getBoundingClientRect().right <=
+      document.querySelector("#journal").getBoundingClientRect().left), "Journal must not cover the browser or Console");
     assert.equal(await page.locator(".tl-row").count(), 2);
     assert.ok((await page.locator("#insp-timeline-list").textContent()).includes("Human clicked Submit"));
     await page.locator("#close-journal-btn").click();
@@ -2606,6 +2644,7 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
     await page.locator("#close-inspector-btn").click();
 
     // 3. PNG Capture button sends capturePng WS message
+    await page.click("#workspace-btn");
     await page.locator("#screenshot-png-btn").click();
     await page.waitForTimeout(100);
     assert.ok(wsActions.includes("capturePng"), "PNG button must send capturePng over WS");
@@ -2618,8 +2657,10 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
     await page.locator("#new-tab-btn").click();
     await page.waitForFunction(() => document.querySelectorAll(".tab-btn").length === 3);
     assert.equal(await page.locator("#url-input").inputValue(), "about:blank");
+    await page.click("#workspace-btn");
     await page.click("#mode-grid-btn");
     await page.waitForSelector("#grid-stage .browser-title #url-input:enabled");
+    await page.click("#workspace-btn");
     await page.click("#mode-list-btn");
     await page.waitForSelector("#focus-browser-window .browser-title #url-input:enabled");
     assert.equal(await page.locator("#url-input").inputValue(), "about:blank");
@@ -2776,7 +2817,7 @@ test("Live View auto layout follows the number of live browsers like a video cal
     const soloWidth = one[0].w;
 
     // A second agent opens a browser: both appear as equal tiles side by side, without any click.
-    sessions.push(makeAutoLayoutSession("sess-b", "codex"));
+    sessions.push({ ...makeAutoLayoutSession("sess-b", "codex"), takeoverWaitActive: true });
     const two = await waitForScreens(page, 2);
     assert.equal(two.length, 2, `2 live browsers must show 2 screens, got ${JSON.stringify(two)}`);
     assert.ok(Math.abs(two[0].w - two[1].w) <= 4, `2 screens must be equal size, got ${JSON.stringify(two)}`);
@@ -2786,6 +2827,30 @@ test("Live View auto layout follows the number of live browsers like a video cal
     // Third and fourth agents: every live browser keeps an equal tile.
     sessions.push(makeAutoLayoutSession("sess-c", "cursor"), makeAutoLayoutSession("sess-d", "antigravity"));
     const four = await waitForScreens(page, 4);
+    const geometry = await page.evaluate(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      return [
+        box(".topbar").height, box("#sidebar").width, Math.round(box(".session-row").height),
+        box(".tile .browser-title").height, box(".footer").height,
+        Math.round(box(".tile + .tile").left - box(".tile").right),
+      ];
+    });
+    assert.deepEqual(geometry, [60, 244, 81, 44, 0, 18], "Approved A workspace dimensions at 1600×900");
+    for (const [width, expected] of [[1366, [13, 146, 217, 73, 295, 80, 501, 326]], [1024, [9, 146, 201, 73, 235, 149, 381, 258]]]) {
+      await page.setViewportSize({ width, height: 768 });
+      await page.waitForFunction(target => {
+        const values = [".session-row", ".tile"].flatMap(selector => {
+          const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+          return [x, y, width, height];
+        });
+        return values.every((value, i) => Math.abs(value - target[i]) < 1);
+      }, expected, { timeout: 3000 });
+    }
+    await page.setViewportSize({ width: 1600, height: 900 });
+    const request = page.locator('.session-row[data-session-id="sess-b"] .state-label');
+    assert.equal(await request.textContent(), "Needs input");
+    assert.ok(await request.isVisible(), "Takeover requests must stay visible after the toast closes");
+    assert.ok(await request.evaluate(el => el.scrollWidth <= el.clientWidth), "Needs input must fit in the sidebar");
     assert.equal(four.length, 4, `4 live browsers must show 4 screens, got ${JSON.stringify(four)}`);
     const widths = four.map((s) => s.w);
     assert.ok(Math.max(...widths) - Math.min(...widths) <= 4, `4 screens must be equal size, got ${JSON.stringify(four)}`);
@@ -2824,11 +2889,13 @@ test("Live View auto layout follows the number of live browsers like a video cal
     // A quick manual switch wins on this page: Focus stays on one screen while another agent joins...
     sessions.push(makeAutoLayoutSession("sess-e", "codex"));
     await waitForScreens(page, 2);
+    await page.click("#workspace-btn");
     await page.locator("#mode-list-btn").click();
     await page.waitForTimeout(3500); // at least one more session poll
     const manual = await visibleScreens(page);
     assert.equal(manual.length, 1, `manual Focus must not be overridden by auto layout, got ${JSON.stringify(manual)}`);
     // ...and the preset strip must not claim Auto is still on.
+    await page.click("#workspace-btn");
     await page.locator("#mode-grid-btn").click();
     assert.equal(await page.locator('#grid-controls [data-grid="auto"].active').count(), 0, "Auto preset must not look active after leaving auto layout");
     // A quick switch is not remembered: reopening Live View follows the live browsers again.
@@ -2837,6 +2904,7 @@ test("Live View auto layout follows the number of live browsers like a video cal
     assert.equal(reopened.length, 2, `a quick Focus/Grid switch must not disable auto layout for later opens, got ${JSON.stringify(reopened)}`);
 
     // An explicit layout pick is remembered across opens: 2x2 stays put when another agent joins.
+    await page.click("#workspace-btn");
     await page.locator('#grid-controls [data-grid="2x2"]').click();
     await page.reload({ waitUntil: "domcontentloaded" });
     await waitForScreens(page, 2);
@@ -2845,10 +2913,15 @@ test("Live View auto layout follows the number of live browsers like a video cal
     const kept = await visibleScreens(page);
     assert.ok(kept.length < 3, `an explicit 2x2 pick must not be overridden by auto layout, got ${JSON.stringify(kept)}`);
     // Picking Auto turns it back on.
+    await page.click("#workspace-btn");
     await page.locator("#mode-grid-btn").click();
+    await page.click("#workspace-btn");
     await page.locator('#grid-controls [data-grid="auto"]').click();
     const resumed = await waitForScreens(page, 3);
     assert.equal(resumed.length, 3, `picking Auto must resume following live browsers, got ${JSON.stringify(resumed)}`);
+    const stage = await page.locator("#grid-stage").boundingBox();
+    const last = await page.locator("#grid-stage > .tile").last().boundingBox();
+    assert.ok(Math.abs(last.x + last.width / 2 - stage.x - stage.width / 2) < 1, "Auto centers the incomplete last row");
   } finally {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));
@@ -2870,6 +2943,7 @@ test("Live View auto-reattaches to replacement session by sessionName across tun
     // 1. Open with #session=sess-old-1&name=milestone-qa and switch to Focus mode on milestone-qa.
     await page.goto(`http://127.0.0.1:${port}/#session=sess-old-1&name=milestone-qa`, { waitUntil: "domcontentloaded" });
     await page.waitForSelector('.session-row[data-session-id="sess-old-1"].focused', { timeout: 6000 });
+    await page.click("#workspace-btn");
     await page.locator("#mode-list-btn").click();
     await page.waitForSelector('.session-row[data-session-id="sess-old-1"].focused', { timeout: 3000 });
 

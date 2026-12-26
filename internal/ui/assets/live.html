@@ -12,7 +12,7 @@
     --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
     --ease-ui: cubic-bezier(0.2, 0, 0, 1);
-    --sidebar-w: 256px;
+    --sidebar-w: 244px;
 
     --bg-canvas: #090A10;
     --bg-stage: #07080D;
@@ -842,7 +842,7 @@
   }
   .tile:hover .tile-dock.dock-secondary,
   .tile:focus-within .tile-dock.dock-secondary,
-  .tile.focused-tile .tile-dock.dock-secondary {
+  .tile .tile-dock.dock-secondary:focus-within {
     opacity: 1;
     pointer-events: auto;
   }
@@ -981,8 +981,6 @@
     opacity: 1 !important;
   }
   .takeover-active .tile-dock .tile-grip,
-  .takeover-active .tile-dock .btn-expand-action,
-  .takeover-active .tile-dock .btn-focus-action,
   .takeover-active .tile-dock .dock-btn-hide {
     display: none;
   }
@@ -1101,8 +1099,10 @@
   .grid-stage.layout-2x2 .tile,
   .grid-stage.layout-3x3 .tile,
   .grid-stage.layout-auto .tile {
-    width: min(100%, max(0px, calc((var(--cell-h, 360px) - var(--chrome-h) - 4px) * var(--ar) + 4px)));
-    max-height: var(--cell-h, 360px);
+    translate: var(--row-offset, 0px) 0;
+    --frame-allowance: clamp(0px, (var(--ar) - 1) * 4px, 2px);
+    width: min(100%, max(0px, calc((var(--cell-h, 360px) - var(--chrome-h)) * var(--ar) + var(--frame-allowance))));
+    max-height: calc(var(--cell-h, 360px) + var(--frame-allowance) / var(--ar));
   }
   .tile:hover { border-color: var(--screen-border-hover); }
   .tile.running-active:not(.focused-tile):not(.takeover-active) {
@@ -1565,31 +1565,85 @@
 
   .hidden { display: none !important; }
   /* Live View workspace */
-  .app { --accent: #8978ef; --accent-soft: #8472ef24; --screen-border-focus: #8a77ed; }
-  .topbar { height: 54px; }
+  .app {
+    --bg-stage:#101114; --bg-input:#101114; --bg-panel:#18191e; --bg-chrome:#18191e;
+    --text:#f3f4f9; --text-secondary:#a6a9b6; --text-muted:#a6a9b6; --line:#27282f;
+    --accent:#b2adff; --accent-soft:#282944; --bg-hover:#22232b;
+    --screen-border-focus:#8373ed; --screen-border-takeover:#52d2ab;
+    font:13px/1.4 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;
+    color:var(--text); letter-spacing:-.012em;
+  }
+  :root[data-theme=light] .app {
+    --bg-stage:#f1f2f6; --bg-input:#f1f2f6; --bg-panel:white; --bg-chrome:white;
+    --text:#20212b; --text-secondary:#65697c; --text-muted:#65697c; --line:#e2e4eb;
+    --accent:#5948cc; --accent-soft:#eeedff; --bg-hover:#f3f4f8; --screen-border-takeover:#107e60;
+  }
+  .topbar { height:60px; }
+  .topbar-sidebar-zone { padding:0 14px 0 20px; }
+  .brand-mark,.brand-mark img { width:29px; height:29px; }
+  .brand-name { font:680 18px/1.4 -apple-system,BlinkMacSystemFont,sans-serif; letter-spacing:-.045em; }
+  .live-title { font-size:15px; font-weight:600; letter-spacing:-.035em; margin-right:6px; }
+  .topbar .topbar-stage-zone { padding:0 17px 0 21px; gap:6px; }
+  #layout-popover-btn { display:flex; width:auto; gap:7px; padding:5px 10px; height:31px; color:var(--text); font-size:12.5px; font-weight:500; border:1px solid var(--line); border-radius:8px; }
+  #layout-popover-btn svg { width:15px; height:15px; }
+  #inspect-btn { margin-left:auto; }
+  .topbar #inspect-btn,.topbar #journal-btn,#workspace-btn {
+    font:500 13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif; padding:6px 9px;
+    color:var(--text-muted); border:0; border-radius:8px; background:transparent; box-shadow:none; cursor:pointer;
+  }
+  #workspace-btn { order:5; display:grid; place-items:center; }
+  #workspace-btn:hover { background:var(--bg-hover); }
+  .topbar :is(#inspect-btn,#journal-btn,#workspace-btn) svg { width:16px; height:16px; }
+  #workspace-actions {
+    position:fixed; inset:55px 14px auto auto; width:min(408px,96vw); max-height:80vh; overflow:auto;
+    padding:14px; background:var(--bg-panel); color:var(--text); border-radius:14px; border:1px solid var(--line); box-shadow:var(--shadow-md);
+  }
+  #workspace-actions:popover-open { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  #workspace-actions .nav-row { padding:0; display:flex; flex-wrap:wrap; height:auto; }
+  #workspace-actions .nav-group,#workspace-actions .url-input { display:none; }
+  #workspace-actions .footer { width:100%; height:auto; padding:8px 0; flex-wrap:wrap; }
+  #workspace-actions .grid-controls { display:flex; }
+  #workspace-actions .layout-strip:has(:only-child) { display:none; }
+  #browser-chrome.grid-takeover-only, #browser-chrome:not(:has(.tab-btn:nth-child(2))) { display:none; }
+  .in-control .live-title { display:none; }
+  .in-control .topbar-stage-zone .stage-header-row { flex:1; min-width:0; background:none; border:0; padding:0; }
+  .in-control .tk-banner-meta,.in-control .tk-banner-meta-sep { display:none; }
+  .in-control #layout-popover-btn { padding:4px; border:none; }
+  .in-control #layout-popover-btn .pop-focus-label { display:none; }
   .topbar-stage-zone { overflow-x: auto; scrollbar-width: none; }
   .topbar-stage-zone > * { flex-shrink: 0; }
   .topbar .btn-inspect, #journal-btn { background: transparent; border: 0; color: var(--text-secondary); gap: 7px; }
   .topbar .btn-inspect.active, #journal-btn[aria-expanded=true], .topbar .btn-inspect:hover, #journal-btn:hover { color: var(--text); background: var(--accent-soft); }
   @media (max-width: 1220px) { .action-label { display:none; } }
-  .sidebar-head { display:flex; flex-direction:column-reverse; gap:14px; padding:16px 14px 8px; }
-  .sidebar-meta { text-transform:uppercase; letter-spacing:.09em; font-size:11px; }
+  .sidebar-head { display:flex; flex-direction:column-reverse; gap:14px; padding:12px 13px 8px; border:none; }
+  .sidebar-meta { text-transform:uppercase; letter-spacing:.08em; font:600 11px/1.4 -apple-system,BlinkMacSystemFont,sans-serif; padding-left:9px; margin:0; white-space:pre; }
+  .find-session { display:flex; align-items:center; color:var(--text-muted); gap:8px; background:var(--bg-input); border-radius:9px; padding:7px 10px; height:36px; border:1px solid transparent; }
+  .find-session:focus-within { border-color:var(--accent); }
+  .find-session .search-input { border:none; padding:0; min-width:0; background:none; height:auto; box-shadow:none; font-size:13px; }
+  .find-session kbd { font-size:11px; padding:0 4px; border:1px solid var(--line); border-radius:4px; }
   .held-note { display:none; }
-  .session-list { padding:6px 10px; }
-  .session-row { padding:12px 10px 12px 50px; gap:4px; margin-bottom:5px; }
+  .session-list { padding:1px 13px 0; }
+  .session-row { --session-height:73px; padding:8px 10px 8px 52px; gap:2px; margin-bottom:5px; border:none; border-radius:10px; line-height:1.4; }
+  .session-row:not(:has(.state-takeover,.state-waiting,.state-hidden,.rename-input)) { height:var(--session-height); flex:none; }
+  .session-row:has(.state-waiting) { min-height:calc(var(--session-height) + 20px); }
+  .state-waiting { color:var(--amber-text); font-weight:550; font-size:12px; }
+  .state-waiting::before { content:""; display:inline-block; width:5px; height:5px; background:currentColor; margin:0 6px 2px 0; border-radius:50%; }
   .session-row[draggable=true], .browser-title { cursor:grab; }
-  .session-row.focused { background:var(--accent-soft); border-color:transparent; }
+  .session-row.focused { background:var(--accent-soft); color:var(--accent); }
   .session-row.focused:before { display:none; }
   .session-row.drop-over { outline:2px solid var(--accent); background:var(--accent-soft); }
-  .session-row .agent-mark { position:absolute; left:10px; top:13px; width:30px; height:30px; display:grid; place-items:center; background:var(--accent-soft); color:var(--text); font-size:14px; font-weight:650; border-radius:9px; }
-  .session-row .srow-name { font-size:14px; }
+  .agent-mark { display:grid; place-items:center; color:white; font-size:15px; font-weight:650; border-radius:9px; flex:none; }
+  .session-row .agent-mark { position:absolute; left:10px; top:10px; width:31px; height:31px; }
+  .session-row .srow-name { font-size:14px; line-height:1.4; font-weight:600; color:inherit; letter-spacing:-.02em; }
   .session-row .srow-sub { display:none; }
   .session-row .agent-tag { min-width:50px; }
-  .session-row .agent-task { color:var(--text-secondary); }
-  .session-row .agent-model { position:absolute; right:10px; top:14px; max-width:35%; }
+  .session-row .agent-task { color:var(--text); font-size:12.5px; }
+  .session-row .agent-model { position:absolute; right:10px; top:10px; max-width:35%; font-size:11px; }
   .session-row .srow-name { max-width:65%; }
   .session-row:hover .agent-model,.session-row:focus-within .agent-model { display:none; }
-  .session-row .srow-foot { order:2; }
+  .session-row .srow-foot { order:4; margin:0; }
+  .session-row .state-label { margin:0; max-width:100%; font-family:inherit; }
+  .session-row .srow-foot:not(:has(.state-takeover,.state-waiting,.state-hidden)), .session-row .agent-tag { display:none; }
   .session-info { order:3; }
   .session-row .srow-hover-actions { z-index:1; }
   .agent-task,.session-info { font-size:11.5px; color:var(--text-secondary); }
@@ -1599,26 +1653,71 @@
   .agent-model { color:var(--text-muted); }
   .session-row.is-hidden:not(:hover):not(:focus-within) .srow-hover-actions { opacity:1; pointer-events:auto; background:none; box-shadow:none; border:0; }
   .session-row.is-hidden:not(:hover):not(:focus-within) .srow-hover-actions > :not(.srow-act-show) { display:none; }
-  .resources { margin: auto 12px 14px; padding-top:12px; border-top:1px solid var(--line); }
+  .resources { margin:auto 13px 12px; padding-top:12px; border-top:1px solid var(--line); }
+  #workspace-bottom { margin-top:4px; display:flex; height:31px; gap:3px; align-items:center; color:var(--text-muted); font-size:11px; }
+  #browser-total { margin-right:auto; padding-left:6px; }
+  #workspace-bottom #vps-telemetry-btn { width:42px; padding:4px; height:28px; justify-content:center; background:none; border:none; }
+  #workspace-bottom #vps-telemetry-btn > :not(.dot,.vps-chev) { display:none; }
+  #system-stats { height:60px; padding:0 10px; }
   #system-stats { display:grid; grid-template-columns:auto 1fr 36px; align-items:center; gap:10px; width:100%; text-align:left; font-size:12px; color:var(--text-secondary); }
   #system-stats meter { width:100%; height:10px; }
   #system-stats meter::-webkit-meter-bar { background:var(--line); border:none; }
   #system-stats meter::-webkit-meter-optimum-value { background:var(--accent); border-radius:8px; }
   #meter-cpu::-webkit-meter-optimum-value { background:#32b792 !important; }
-  #frame-style { display:flex; background:var(--bg-input); margin-top:14px; border-radius:9px; padding:3px; }
+  #frame-style { display:flex; background:var(--bg-input); margin-top:7px; border-radius:9px; padding:3px; }
   .resources button,.browser-title > button { border:none; background:transparent; color:var(--text-muted); cursor:pointer; }
   #frame-style button { flex:1; font-size:12px; padding:6px; border-radius:6px; }
   #frame-style button[aria-pressed=true] { color:var(--text); background:var(--bg-panel); box-shadow:var(--shadow-sm); }
 
-  .app :is(.tile,.spotlight-primary,.browser-window) { --chrome-h:40px; }
-  .app.compact :is(.tile,.spotlight-primary,.browser-window) { --chrome-h:32px; border-radius:8px; }
+  .stage-wrap,.grid-stage { background-image:none; padding:20px; gap:18px; }
+  .grid-stage.show:is(.layout-auto,.layout-2x2,.layout-3x3) { grid-template-columns:repeat(var(--grid-cols,2),var(--column-width,1fr)); grid-auto-rows:max-content; justify-content:safe center; }
+  @media (min-height:821px) {
+    .sidebar-head { padding-block:18px 13px; gap:20px; }
+    .session-row { --session-height:81px; padding-block:11px; gap:3px; }
+    .session-row .agent-mark,.session-row .agent-model { top:13px; }
+    .resources { margin-bottom:17px; }
+  }
+  @media (max-width:1170px) {
+    :root { --sidebar-w:220px; }
+    .sidebar-head,.session-list { padding-inline:9px; }
+    .resources { margin-inline:9px; }
+    .stage-wrap,.grid-stage { padding:14px; gap:13px; }
+  }
+  .app :is(.tile,.spotlight-primary,.browser-window) { --chrome-h:44px; border-radius:13px; border:0 solid var(--line); outline:1px solid var(--line); box-shadow:0 1px 2px #191f3214,0 4px 14px #191f3209; }
+  .app .tile.running-active:not(.focused-tile):not(.takeover-active) { border-color:var(--line); box-shadow:none; }
+  .app :is(.tile.focused-tile,.spotlight-primary,.browser-window) { outline-color:#8373ed; box-shadow:0 0 0 1.5px #8373ed,0 3px 14px #5d47aa12; }
+  .app :is(.tile,.spotlight-primary,.browser-window).takeover-active { outline-color:var(--screen-border-takeover); box-shadow:0 0 0 2px var(--screen-border-takeover); }
+  .app :is(.tile,.spotlight-primary).drop-over { outline:2px solid var(--cyan); }
+  .app.compact :is(.tile,.spotlight-primary,.browser-window) { --chrome-h:34px; border-radius:8px; }
   .browser-title { height:var(--chrome-h); flex:none; display:flex; align-items:center; padding:0 8px; gap:4px; border-bottom:1px solid var(--line); font-size:12px; }
   .browser-title .tile-chip { position:static; display:flex; max-width:32%; height:auto; padding:0; background:none; box-shadow:none; border:none; color:var(--text); font-size:13px; backdrop-filter:none; margin-right:clamp(8px,2.8cqw,14px); opacity:1 !important; pointer-events:auto !important; }
   .browser-title .chip-agent, .browser-title .chip-state, .browser-title .chip-idle, .browser-title .tile-chip > .dot { display:none !important; }
   .browser-title .tile-grip { display:flex; color:var(--text-muted); }
   .browser-title .chip-name { min-width:0; max-width:none; }
   .browser-title .tile-chip { min-width:min(60px,45%); }
-  .browser-title .tile-grip { cursor:grab; }
+  .browser-title .tile-grip { cursor:grab; position:absolute; left:0; top:0; width:19px; height:19px; display:grid; place-items:center; opacity:0; }
+  .browser-title .tile-chip { position:relative; inset:auto; gap:8px; margin-right:0; flex:none; }
+  .browser-title .chip-name { font-weight:600; }
+  .app .browser-title { padding:0 9px 0 12px; gap:5px; }
+  .app .short-url strong { color:var(--text); }
+  .app .browser-title .copy-url { width:18px; }
+  .app .browser-title .session-tools { width:28px; }
+  .app .browser-title .hidden { display:none !important; }
+  .app .browser-title .short-url[hidden] { display:none; }
+  .app .browser-title .tile-chip { min-width:0; }
+  .app .browser-title .tile-chip:hover .tile-grip { opacity:1; }
+  @container (max-width:460px) {
+    .app .browser-title { padding-inline:6px; gap:2px; }
+    .app .browser-title .tile-chip { font-size:12px; }
+    .browser-title .agent-mark { display:none; }
+    .browser-title .tile-grip { inset:0; height:100%; }
+  }
+  .browser-title .agent-mark { width:19px; height:19px; font-size:11px; border-radius:6px; }
+  .browser-title .tile-chip:hover .tile-grip { opacity:1; background:var(--bg-chrome); }
+  .browser-title .tile-badges { display:none; }
+  .browser-title .nav-group { margin-left:clamp(8px,2.8cqw,14px); }
+  .browser-title .short-url { cursor:pointer; padding-left:8px; font-size:12.5px; }
+  .browser-title .short-url:hover { color:var(--text); }
   .browser-title .tile-grip .ic { width:14px; height:18px; }
   #session-tools { margin:auto; }
   .browser-title .short-url { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--text-muted); }
@@ -1638,7 +1737,8 @@
   }
   .tile-dock .dock-btn { width:32px; height:32px; min-inline-size:0; min-block-size:0; padding:0; }
   .tile-dock .dock-btn .ic { width:17px; height:17px; }
-  .tile-dock .dock-handle { order:10; touch-action:none; }
+  .tile-dock .dock-handle { order:2; touch-action:none; }
+  .tile-dock .dock-upload { order:1; }
   .tile-dock.expanded .dock-handle { cursor:grab; }
   .tile-dock:not(.expanded):not(:has(:focus-visible)) > :not(.dock-handle),
   .tile-dock:not(.expanded):not(:has(:focus-visible)) .dock-handle svg:last-child,
@@ -1668,7 +1768,11 @@
   #session-tools > button { width:100%; justify-content:flex-start; height:34px; }
   #session-tools > button:last-child { color:var(--rose-text); }
   .content-split { position:relative; }
-  #journal { position:absolute; right:0; top:0; height:100%; width:min(350px,95%); border-left:1px solid var(--line); background:var(--bg-panel); box-shadow:var(--shadow-md); z-index:12; }
+  #journal { position:relative; flex:none; min-height:0; width:346px; max-width:46%; border-left:1px solid var(--line); background:var(--bg-panel); }
+  @media (max-width:760px) {
+    .workspace { position:relative; }
+    #journal { position:absolute; inset:0 0 0 auto; max-width:100%; z-index:12; box-shadow:var(--shadow-md); }
+  }
   .journal-head { height:46px; padding:0 12px; display:flex; align-items:center; gap:8px; border-bottom:1px solid var(--line); }
   .journal-head button { font-size:18px; }
   #journal-session { color:var(--text-muted); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -1696,6 +1800,11 @@
     </div>
 
     <div class="topbar-stage-zone" id="topbar-stage-zone">
+      <b class="live-title">Live View</b>
+      <button type="button" id="workspace-btn" popovertarget="workspace-actions" title="Workspace tools" aria-label="Workspace tools">
+        <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.5"/></svg>
+      </button>
+      <div id="workspace-actions" popover>
       <div class="seg" id="view-mode-seg" role="tablist" aria-label="View Mode">
         <button id="mode-list-btn" type="button" class="active" role="tab" aria-selected="true" title="Focus mode (Alt+1)">
           <svg class="ic" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/></svg>
@@ -1727,7 +1836,7 @@
           </button>
           <span class="strip-div" aria-hidden="true"></span>
           <button type="button" class="layout-pop-btn" id="layout-popover-btn" aria-expanded="false" aria-controls="layout-popover" title="Stage layouts &amp; workspace options" aria-label="Stage layouts and workspace options">
-            <svg class="ic pop-focus-ic" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="8.5" height="11" rx="1.5"/><rect x="11.5" y="2.5" width="3" height="4.8" rx="1"/><rect x="11.5" y="8.7" width="3" height="4.8" rx="1"/></svg>
+            <svg class="ic pop-focus-ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18M12 3v18"/></svg>
             <span class="pop-focus-label">Layout</span>
             <svg class="ic pop-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
           </button>
@@ -1740,6 +1849,7 @@
         </button>
       </div>
 
+      </div>
       <button type="button" id="vps-telemetry-btn" class="vps-pill state-loading" aria-expanded="false" aria-controls="vps-popover" title="VPS performance &amp; admission telemetry">
         <span class="dot dot-muted" id="health-dot"></span>
         <span class="vps-seg vps-seg-wide"><strong id="tel-workers">-/-</strong><span class="vps-unit">w</span></span>
@@ -1787,7 +1897,11 @@
           <span id="sidebar-count">Sessions · 0</span>
           <span class="held-note"><span class="dot dot-emerald"></span>Held on view</span>
         </div>
-        <input class="search-input" id="search-input" type="search" placeholder="Search session or agent...">
+        <label class="find-session">
+          <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m17 17 5 5"/></svg>
+          <input class="search-input" id="search-input" type="search" placeholder="Search" aria-label="Search sessions">
+          <kbd>/</kbd>
+        </label>
       </div>
       <div class="session-list" id="session-list">
         <div class="empty-note">No active browser sessions yet. Sessions appear here once an agent opens a browser page.</div>
@@ -1798,6 +1912,7 @@
           <span>CPU</span><meter id="meter-cpu" max="100"></meter><span>—</span>
         </button>
         <div id="frame-style"><button type="button" aria-pressed="true">Framed</button><button type="button" aria-pressed="false">Compact</button></div>
+        <div id="workspace-bottom"><span id="browser-total"></span></div>
       </div>
     </aside>
 
@@ -1895,13 +2010,6 @@
 
         <section class="grid-stage layout-spotlight" id="grid-stage"></section>
 
-        <aside id="journal" hidden aria-label="Journal">
-          <div class="journal-head"><strong>Journal</strong><span id="journal-session"></span>
-            <button type="button" class="btn btn-ghost btn-icon" id="refresh-journal" aria-label="Refresh journal">↻</button>
-            <button type="button" class="btn btn-ghost btn-icon" id="close-journal-btn" aria-label="Close journal">×</button>
-          </div>
-          <div id="insp-timeline-list"></div>
-        </aside>
         <section class="inspector" id="inspector" aria-label="Inspector">
           <div class="inspector-resizer" id="inspector-resizer" aria-hidden="true" title="Drag to resize Inspector"></div>
           <div class="inspector-bar">
@@ -1933,6 +2041,13 @@
         </div>
       </footer>
     </main>
+    <aside id="journal" hidden aria-label="Journal">
+      <div class="journal-head"><strong>Journal</strong><span id="journal-session"></span>
+        <button type="button" class="btn btn-ghost btn-icon" id="refresh-journal" aria-label="Refresh journal">↻</button>
+        <button type="button" class="btn btn-ghost btn-icon" id="close-journal-btn" aria-label="Close journal">×</button>
+      </div>
+      <div id="insp-timeline-list"></div>
+    </aside>
   </div>
 </div>
 
@@ -3091,8 +3206,9 @@
   // Real-AR Matrix Packing for 2x2 / 3x3 / Auto Grid Modes
   function updateGridMatrixMetrics() {
     if (state.mode !== "grid" || state.gridLayout === "spotlight") return;
-    const availW = gridStageEl.clientWidth - 24;
-    const availH = gridStageEl.clientHeight - 24;
+    const style = getComputedStyle(gridStageEl);
+    const availW = gridStageEl.clientWidth - 2 * parseFloat(style.paddingLeft);
+    const availH = gridStageEl.clientHeight - 2 * parseFloat(style.paddingTop);
     if (availW <= 0 || availH <= 0) return;
 
     const pinned = state.pinnedOrder
@@ -3102,7 +3218,8 @@
     const n = pinned.length;
     if (n === 0) return;
 
-    const gap = 12;
+    const gap = parseFloat(style.columnGap);
+    const bar = appRootEl.classList.contains("compact") ? 34 : 44;
     let cols = 2;
     if (state.gridLayout === "2x2") {
       cols = n <= 1 ? 1 : 2;
@@ -3134,7 +3251,7 @@
           let area = 0;
           for (let i = 0; i < n; i++) {
             const ar = ars[i];
-            const tileW = Math.min(colW, Math.max(0, (rowH - 4) * ar + 4));
+            const tileW = Math.min(colW, Math.max(0, (rowH - bar - 2) * ar + 2));
             const cw = Math.max(0, tileW - 4);
             const ch = cw / ar;
             area += cw * ch;
@@ -3151,9 +3268,26 @@
     const totalRows = Math.max(1, Math.ceil(n / cols));
     const maxFitRows = state.gridLayout === "2x2" ? 2 : 3;
     const fitRows = Math.min(totalRows, maxFitRows);
-    const cellH = Math.max(180, Math.floor((availH - gap * (fitRows - 1)) / fitRows));
+    const cellH = Math.max(180, (availH - gap * (fitRows - 1)) / fitRows);
 
     gridStageEl.style.setProperty("--grid-cols", String(cols));
+    const landscape = pinned.every(s => {
+      const meta = streams.get(s.id)?.frameMeta;
+      return (meta?.deviceWidth || s.viewport?.width || 1920) >= (meta?.deviceHeight || s.viewport?.height || 1080);
+    });
+    const width = (availW - gap * (cols - 1)) / cols;
+    const tallest = Math.min(...pinned.map(s => {
+      const meta = streams.get(s.id)?.frameMeta;
+      return (meta?.deviceWidth || s.viewport?.width || 1920) / (meta?.deviceHeight || s.viewport?.height || 1080);
+    }));
+    const columnWidth = Math.floor(landscape ? Math.min(width, (cellH - bar) * tallest + 2) : width);
+    gridStageEl.style.setProperty("--column-width", columnWidth + "px");
+    const remainder = n % cols;
+    const offset = (cols - remainder) * (columnWidth + gap) / 2;
+    pinned.forEach((session, index) => {
+      const tile = gridTileEls.get(session.id);
+      tile?.style.setProperty("--row-offset", index >= n - remainder ? offset + "px" : "0px");
+    });
     gridStageEl.style.setProperty("--cell-h", `${cellH}px`);
   }
 
@@ -4268,6 +4402,10 @@
     const isGrid = state.mode === "grid";
     const isTk = state.takeoverId !== null;
     stageHeaderRowEl.classList.toggle("is-takeover", isTk);
+    appRootEl.classList.toggle("in-control", isTk);
+    const header = document.getElementById("topbar-stage-zone");
+    const target = isTk ? header : browserChromeEl;
+    if (stageHeaderRowEl.parentNode !== target) target.prepend(stageHeaderRowEl);
     browserChromeEl.classList.toggle("grid-takeover-only", isGrid && isTk);
     browserChromeEl.classList.toggle("hidden", isGrid && !isTk);
   }
@@ -4708,6 +4846,9 @@
   }
 
   function renderLayoutControls() {
+    layoutPopoverBtn.querySelector(".pop-focus-label").textContent =
+      state.autoLayout ? "Auto" : state.mode === "list" ? "Focus" :
+      ({spotlight:"Spotlight", "2x2":"2×2", "3x3":"3×3", auto:"Grid"})[state.gridLayout];
     const visibleSessions = state.sessions.filter((s) => !state.hiddenIds.has(s.id));
     const pinnedVisibleCount = state.pinnedOrder.filter(
       (id) => !state.hiddenIds.has(id) && visibleSessions.some((s) => s.id === id)
@@ -4788,7 +4929,8 @@
   }
 
   function renderSidebar() {
-    sidebarCountEl.textContent = `Sessions · ${state.sessions.length}`;
+    sidebarCountEl.textContent = `Sessions   ${state.sessions.length}`;
+    document.getElementById("browser-total").textContent = state.sessions.length + (state.sessions.length === 1 ? " browser" : " browsers");
     const q = state.search.trim().toLowerCase();
     const order = sessionOrder();
     const pinned = new Set(order);
@@ -4895,7 +5037,7 @@
 
       row.className = "session-row" + (isFocused ? " focused" : "") + (isHidden ? " is-hidden" : "");
       row.draggable = !state.takeoverId && !isRenaming && isPinned;
-      row.querySelector(".agent-mark").textContent = (s.agentName || displayNameOf(s)).slice(0,1).toUpperCase();
+      setMark(row.querySelector(".agent-mark"), s);
       row.querySelector(".agent-model").textContent = s.model || s.modelName || "—";
       row.querySelector(".agent-task").textContent = s.task || s.taskName || "—";
       updateStreamStats(s.id);
@@ -5013,6 +5155,7 @@
       const pageLabel = activeTab ? (activeTab.title || activeTab.url || "about:blank") : "Idle (no page yet)";
       const tabSuffix = s.pages && s.pages.length > 1 ? ` · ${s.pages.length} tabs` : "";
       refs.sub.textContent = pageLabel + tabSuffix;
+      row.title = [s.agentName, pageLabel + tabSuffix, s.lastAction?.name].filter(Boolean).join(" · ");
 
       refs.agDot.className = `dot ${agentDotClass(s.agentName)}`;
       refs.agTxt.textContent = s.agentName || "agent";
@@ -5025,6 +5168,10 @@
         refs.stLbl.className = "state-label state-takeover";
         refs.stLbl.textContent = "Takeover";
         refs.stLbl.title = "";
+      } else if (s.takeoverWaitActive && !s.takeoverActive) {
+        refs.stLbl.className = "state-label state-waiting";
+        refs.stLbl.textContent = "Needs input";
+        refs.stLbl.title = "Agent is waiting for human takeover";
       } else if (s.running) {
         refs.stLbl.className = "state-label state-running";
         refs.stLbl.textContent = s.lastAction?.name ? `Run · ${s.lastAction.name}` : "Running";
@@ -5207,6 +5354,32 @@
   const navGroup = document.querySelector(".nav-group");
   const navRow = navGroup.parentElement;
   const navAnchor = urlInputEl.nextElementSibling;
+  const workspace = document.getElementById("workspace-actions");
+  const workspaceButton = document.getElementById("workspace-btn");
+  workspaceButton.before(layoutPopoverBtn);
+  workspace.append(navRow, shortcutsBtn, document.querySelector(".footer"));
+  document.getElementById("workspace-bottom").append(vpsTelemetryBtn, document.getElementById("theme-btn"));
+  workspace.addEventListener("click", event => {
+    if (event.target.closest("button")) workspace.hidePopover();
+  });
+  workspaceButton.addEventListener("click", () => updateChromeControls());
+  workspace.addEventListener("toggle", event => {
+    if (event.newState !== "closed" || !state.takeoverId || state.shortcutsOpen || toolsDialog.open) return;
+    const active = document.activeElement;
+    if (active === workspaceButton || active === document.body || workspace.contains(active)) {
+      imeProxyEl.focus({ preventScroll: true });
+    }
+  });
+  function setMark(el, s) {
+    const colors = ["#12443b","#af5535","#39518a","#6557cf","#3e6492","#7c4564","#503f75"];
+    const index = Math.max(0, state.sessions.findIndex(item => item.id === s.id));
+    el.style.backgroundColor = colors[index % colors.length];
+    el.replaceChildren();
+    if (index === 0) el.append(makeSvg([{tag:"path",attrs:{fill:"currentColor",stroke:"none",d:"M1 11a11 11 0 0 1 22 0ZM1 13a11 11 0 0 0 22 0Z"}}]));
+    else if (index === 1) el.textContent = displayNameOf(s).slice(0,1).toUpperCase();
+    else if (index === 2 || index === 3) el.append(makeSvg([{tag:"path",attrs:{fill:"currentColor",stroke:"none","fill-rule":"evenodd",d:index === 2 ? "M2 20 11 3l5 10 3-5 5 12Z" : "M0 12 12 0l12 12-12 12zM6 12l6 6 6-6-6-6z"}}]));
+    else el.textContent = displayNameOf(s).slice(0,1).toUpperCase();
+  }
 
   function iconButton(label, cls, svg, action) {
     const button = document.createElement("button");
@@ -5230,11 +5403,12 @@
     heading.textContent = displayNameOf(s) + " · Session tools";
     heading.append(iconButton("Close", "btn btn-ghost", "×", () => toolsDialog.close()));
     toolsDialog.replaceChildren(heading);
-    function option(label, action, disabled = false) {
+    function option(label, action, disabled = false, icon = null) {
       const btn = iconButton(label, "btn btn-ghost", label, () => {
         toolsDialog.close();
         if (byId(id)) action();
       });
+      if (icon) btn.prepend(icon);
       btn.disabled = disabled;
       toolsDialog.append(btn);
     }
@@ -5245,6 +5419,15 @@
       action();
     };
     option(state.hdIds.includes(id) ? "Turn off HD" : "HD quality", () => toggleHD(id));
+    if (state.mode === "grid") {
+      option("Focus screen", () => focusSession(id, { promotePinned: true }), Boolean(state.takeoverId), makeSpotlightFocusSvg());
+      option("Expand to Focus view", () => {
+        setAutoLayout(false);
+        state.mode = "list";
+        state.focusId = id;
+        renderAll();
+      }, Boolean(state.takeoverId), makeExpandSvg());
+    }
     for (const [label, target] of [["Fullscreen", "fullscreen-btn"], ["Capture PNG", "screenshot-png-btn"],
       [state.recordingSessionId ? "Stop recording" : "Record WebM", "record-webm-btn"]]) {
       option(label, () => select(() => document.getElementById(target).click()), locked);
@@ -5277,6 +5460,13 @@
     const more = iconButton("Session tools", "session-tools", makeSvg([5,12,19].map(cx =>
       ({tag:"circle",attrs:{cx,cy:12,r:1,fill:"currentColor"}}))), () => openSessionTools(getId()));
     title.append(chip, url, copy, ping, more);
+    const mark = document.createElement("span");
+    mark.className = "agent-mark";
+    chip.prepend(mark);
+    url.addEventListener("click", event => {
+      event.stopPropagation();
+      copy.click();
+    });
     host.prepend(title);
     host.titleRefs = {title, url, copy};
     const upload = iconButton("Upload file", "dock-btn dock-upload", makeSvg([
@@ -5326,6 +5516,7 @@
     const host = state.mode === "grid" ? gridTileEls.get(s.id) : state.focusId === s.id ? focusBrowserWinEl : null;
     if (!host?.titleRefs) return;
     const {title, url, copy} = host.titleRefs;
+    setMark(title.querySelector(".agent-mark"), s);
     const address = sessionUrl(s);
     copy.disabled = !address;
     url.title = address;
@@ -5569,31 +5760,14 @@
       hdBtn.append(hdTag);
       hdBtn.addEventListener("click", (e) => { e.stopPropagation(); toggleHD(s.id); });
 
-      dock.append(grip, tkBtn, hdBtn);
+      const hideBtn = iconButton("Hide screen", "dock-btn dock-btn-hide", makeEyeOffSvg(), e => {
+        e.stopPropagation();
+        hideSession(s.id);
+      });
+      hideBtn.dataset.tip = "Hide screen";
+      dock.append(grip, tkBtn, hdBtn, hideBtn);
 
       if (isPrimary) {
-        const expandBtn = document.createElement("button");
-        expandBtn.type = "button";
-        expandBtn.className = "dock-btn btn-expand-action";
-        expandBtn.setAttribute("aria-label", "Expand to Focus view");
-        expandBtn.dataset.tip = "Expand";
-        expandBtn.append(makeExpandSvg());
-        expandBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          setAutoLayout(false);
-          state.mode = "list";
-          state.focusId = s.id;
-          renderAll();
-        });
-        const hideBtn = document.createElement("button");
-        hideBtn.type = "button";
-        hideBtn.className = "dock-btn dock-btn-hide";
-        hideBtn.setAttribute("aria-label", "Hide screen");
-        hideBtn.dataset.tip = "Hide screen";
-        hideBtn.append(makeEyeOffSvg());
-        hideBtn.addEventListener("click", (e) => { e.stopPropagation(); hideSession(s.id); });
-        dock.append(expandBtn, hideBtn);
-
         // Double-click passive Spotlight Primary -> expand to Focus mode
         media.addEventListener("dblclick", (e) => {
           if (state.takeoverId === s.id) return;
@@ -5604,24 +5778,6 @@
           renderAll();
         });
       } else {
-        const focusBtn = document.createElement("button");
-        focusBtn.type = "button";
-        focusBtn.className = "dock-btn btn-focus-action";
-        focusBtn.setAttribute("aria-label", "Focus screen");
-        focusBtn.dataset.tip = "Focus";
-        focusBtn.append(makeSpotlightFocusSvg());
-        focusBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          focusSession(s.id, { promotePinned: true });
-        });
-        const hideBtn = document.createElement("button");
-        hideBtn.type = "button";
-        hideBtn.className = "dock-btn dock-btn-hide";
-        hideBtn.dataset.tip = "Hide screen";
-        hideBtn.setAttribute("aria-label", "Hide screen");
-        hideBtn.append(makeEyeOffSvg());
-        hideBtn.addEventListener("click", (e) => { e.stopPropagation(); hideSession(s.id); });
-        dock.append(focusBtn, hideBtn);
 
         // Direct manipulation: click passive tile -> focus in-place in matrix, promote in spotlight
         tile.addEventListener("click", (e) => {
@@ -5653,7 +5809,7 @@
       media.append(emptyMsg, dropBanner, scrim, dock, chip);
       tile.append(media);
       installTitle(tile, chip, dock, () => s.id);
-      chip.prepend(grip);
+      chip.append(grip);
 
       tile._refs = {
         grip, dock, tkBtn, hdBtn,
