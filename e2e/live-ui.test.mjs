@@ -163,6 +163,7 @@ test("E2E-6: Live View nonce->cookie, tab switch, fast-fail Takeover Lock, Vietn
     await viewer.waitForTimeout(400);
 
     // 4. Click Take Control -> verify agent tool call fast-fails with human_takeover_active
+    await viewer.locator("#takeover-btn").locator("..").hover();
     await viewer.click("#takeover-btn");
     await viewer.waitForSelector("#takeover-banner.visible", { timeout: 10000 });
 
@@ -187,6 +188,7 @@ test("E2E-6: Live View nonce->cookie, tab switch, fast-fail Takeover Lock, Vietn
 
     // 6. Click the SAME lit #takeover-btn inside the viewport dock to Release Control -> verify agent can read exact Vietnamese string
     assert.equal(await viewer.locator("#takeover-btn").getAttribute("aria-pressed"), "true");
+    await viewer.locator("#takeover-btn").locator("..").hover();
     await viewer.click("#takeover-btn");
     await viewer.waitForSelector("#takeover-banner", { state: "hidden", timeout: 10000 });
     assert.equal(await viewer.locator("#takeover-btn").getAttribute("aria-pressed"), "false");
@@ -253,6 +255,7 @@ test("E2E-11: Zero-terminal browser_live_view MCP tool, mid-script Code Mode Tak
     await viewer.waitForTimeout(250);
 
     const t0 = performance.now();
+    await viewer.locator("#takeover-btn").locator("..").hover();
     await viewer.click("#takeover-btn");
     await viewer.waitForSelector("#takeover-banner.visible", { timeout: 10000 });
     const abortedRes = await longExecPromise;
@@ -280,6 +283,7 @@ test("E2E-11: Zero-terminal browser_live_view MCP tool, mid-script Code Mode Tak
 
     // Toggle Release by clicking the lit #takeover-btn inside the viewport dock!
     assert.equal(await viewer.locator("#takeover-btn").getAttribute("aria-pressed"), "true");
+    await viewer.locator("#takeover-btn").locator("..").hover();
     await viewer.click("#takeover-btn");
     await viewer.waitForSelector("#takeover-banner", { state: "hidden", timeout: 10000 });
 

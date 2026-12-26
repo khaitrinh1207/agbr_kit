@@ -591,7 +591,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
       const oauthBadgesVisible = [...(oauthTile?.querySelectorAll(".tile-badges .live-badge:not(.hidden)") || [])].length;
       return {
         spHeightDiff: sp && spCanvas
-          ? Math.abs(sp.getBoundingClientRect().height - (spCanvas.getBoundingClientRect().height + 4))
+          ? Math.abs(sp.getBoundingClientRect().height - (spCanvas.getBoundingClientRect().height + sp.querySelector(".browser-title").offsetHeight + 4))
           : 999,
         hasSpTk: Boolean(spTk),
         oauthBorderW,
@@ -630,6 +630,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     // 5. Spotlight Focus promotion (hover secondary tile -> click Focus icon -> live reconfigure, 0 reconnects!)
     const oauthConnectsBefore = wsConnectCounts.get("sess-oauth");
     await page.locator('.tile[data-session-id="sess-oauth"]').hover();
+    await page.locator('.tile[data-session-id="sess-oauth"] button[aria-label="Focus screen"]').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-oauth"] button[aria-label="Focus screen"]').click();
     await page.waitForSelector('.spotlight-primary .spotlight-inner[data-session-id="sess-oauth"]', { timeout: 5000 });
     assert.equal(wsConnectCounts.get("sess-oauth"), oauthConnectsBefore, "Promoting tile to Spotlight must use live reconfigure with 0 reconnects");
@@ -650,16 +651,20 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
     // Promote oauth back for HD test consistency (hover secondary tile first!)
     await page.locator('.tile[data-session-id="sess-oauth"]').hover();
+    await page.locator('.tile[data-session-id="sess-oauth"] button[aria-label="Focus screen"]').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-oauth"] button[aria-label="Focus screen"]').click();
     await page.waitForSelector('.spotlight-primary .spotlight-inner[data-session-id="sess-oauth"]', { timeout: 5000 });
 
     // 6. Per-screen HD toggle + max-2 concurrent HD guardrail (3rd HD auto-demotes oldest non-focused HD tile)
+    await page.locator(".spotlight-primary .btn-hd").locator("..").hover();
     await page.locator(".spotlight-primary .btn-hd").click(); // HD #1: oauth (focused)
     assert.equal((await page.locator(".spotlight-primary .btn-hd").textContent()).trim(), "HD", "Active HD button must render 'HD' (never 'HD · ON')");
     assert.equal(await page.locator(".spotlight-primary .btn-hd").getAttribute("aria-pressed"), "true");
     await page.locator('.tile[data-session-id="sess-checkout"]').hover();
+    await page.locator('.tile[data-session-id="sess-checkout"] .btn-hd').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-checkout"] .btn-hd').click(); // HD #2: checkout
     await page.locator('.tile[data-session-id="sess-mobile"]').hover();
+    await page.locator('.tile[data-session-id="sess-mobile"] .btn-hd').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-mobile"] .btn-hd').click(); // HD #3: mobile -> demotes checkout!
     assert.equal(wsConfigsBySession.get("sess-mobile").at(-1).hd, true);
     assert.equal(wsConfigsBySession.get("sess-mobile").at(-1).quality, 85);
@@ -668,6 +673,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
     // 7. Inline Hide / Hidden: stops WS stream, removes tile from Grid, keeps row dimmed in sidebar with Hidden badge
     await page.locator('.tile[data-session-id="sess-mobile"]').hover();
+    await page.locator('.tile[data-session-id="sess-mobile"] button[aria-label="Hide screen"]').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-mobile"] button[aria-label="Hide screen"]').click();
     await page.waitForTimeout(100);
     assert.equal(await page.locator('.tile[data-session-id="sess-mobile"]').count(), 0);
@@ -774,8 +780,10 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     await page.click('#grid-controls [data-grid="auto"]');
     await page.waitForSelector("#grid-stage.show.layout-auto", { timeout: 5000 });
     await page.locator('.tile[data-session-id="sess-mobile"]').hover();
+    await page.locator('.tile[data-session-id="sess-mobile"] button[aria-label="Hide screen"]').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-mobile"] button[aria-label="Hide screen"]').click();
     await page.locator('.tile[data-session-id="sess-billing"]').hover();
+    await page.locator('.tile[data-session-id="sess-billing"] button[aria-label="Hide screen"]').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-billing"] button[aria-label="Hide screen"]').click();
     await page.waitForTimeout(80);
     const auto2Cols = await page.evaluate(() => getComputedStyle(document.getElementById("grid-stage")).getPropertyValue("--grid-cols").trim());
@@ -793,6 +801,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
     // Test VPS Telemetry Popover + Drop HD action
     await page.locator('.tile[data-session-id="sess-checkout"]').hover();
+    await page.locator('.tile[data-session-id="sess-checkout"] .btn-hd').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-checkout"] .btn-hd').click();
     await page.click("#vps-telemetry-btn");
     await page.waitForSelector("#vps-popover.open", { timeout: 5000 });
@@ -841,6 +850,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
     // Direct 1-click Take Control on a Grid tile upgrades to 20fps + keeps glowing toggle cursor button in .tile-dock (no .takeover-bar, no yellow corner Release button)!
     await page.locator('.tile[data-session-id="sess-checkout"]').hover();
+    await page.locator('.tile[data-session-id="sess-checkout"] .btn-takeover').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-checkout"] .btn-takeover').click();
     await page.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
     assert.equal(wsConfigsBySession.get("sess-checkout").at(-1).targetFps, 20, "Takeover in 2x2 Grid must immediately upgrade stream to 20fps");
@@ -865,7 +875,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(tkToggleCheck.hasLegacyBar, false, "Legacy external .takeover-bar must be removed");
     assert.equal(tkToggleCheck.hasBannerReleaseBtn, false, "Legacy corner #banner-release-btn must be removed");
     assert.equal(tkToggleCheck.bannerMergedInHeader, true, "Takeover status must merge inline into single .stage-header-row");
-    assert.equal(tkToggleCheck.chipOp, 0, "Identity chip must evacuate during Takeover");
+    assert.equal(tkToggleCheck.chipOp, 1, "Session name stays visible in the title during Takeover");
     assert.ok(tkToggleCheck.dockOp >= 0.85, `Floating toggle dock must stay visible during Takeover, got opacity=${tkToggleCheck.dockOp}`);
     assert.equal(tkToggleCheck.scrimOp, 0, "Bottom scrim must evacuate during Takeover");
     assert.equal(tkToggleCheck.pressed, "true", "Active Takeover button inside dock must be lit (aria-pressed=true)");
@@ -881,6 +891,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(cdpCalls.length, cdpLenBeforePopEsc, "Escape closing a popover must not leak a CDP key event to the remote page");
 
     // Clicking the SAME lit toggle cursor button inside .tile-dock releases Takeover cleanly
+    await page.locator('.tile[data-session-id="sess-checkout"] .tile-dock .btn-takeover').locator("..").hover();
     await page.locator('.tile[data-session-id="sess-checkout"] .tile-dock .btn-takeover').click();
     await page.waitForSelector("#takeover-banner", { state: "hidden", timeout: 5000 });
     assert.equal(
@@ -986,6 +997,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
     // 10. Takeover Lock, Takeover-Gated Viewport Preset Picker, and Vietnamese IME (#ime-proxy)
     assert.equal(await page.locator("#vp-preset-select").isDisabled(), true, "Viewport preset must be disabled during passive viewing");
+    await page.locator("#takeover-btn").locator("..").hover();
     await page.click("#takeover-btn");
     await page.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
     assert.equal(await page.locator("#vp-preset-select").isDisabled(), false);
@@ -1015,7 +1027,8 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     });
     assert.equal(focusTkCheck.sameSingleRow, true, "Tabs and Takeover status must share one compact header row");
     assert.equal(focusTkCheck.dockVisible, true, "Focus floating dock must stay visible during Takeover");
-    assert.equal(focusTkCheck.chipHidden, true, "Focus identity chip must evacuate during Takeover");
+    assert.equal(focusTkCheck.chipHidden, false, "Focus name remains visible above the controlled viewport");
+    assert.equal(await page.locator("#focus-browser-window .browser-title #url-input:enabled").count(), 1);
     assert.equal(focusTkCheck.btnInDock, true, "Focus #takeover-btn must remain inside #focus-dock");
     assert.equal(focusTkCheck.pressed, "true", "Focus #takeover-btn must have aria-pressed=true when Takeover is active");
 
@@ -1033,6 +1046,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     );
 
     // Click the SAME lit #takeover-btn inside #focus-dock again to release control!
+    await page.locator("#takeover-btn").locator("..").hover();
     await page.click("#takeover-btn");
     await page.waitForSelector("#takeover-banner", { state: "hidden", timeout: 5000 });
     assert.equal(await page.locator("#takeover-btn").getAttribute("aria-pressed"), "false");
@@ -1337,10 +1351,13 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
 
     // Enable HD on 3x3 9-tile portrait and verify active Takeover floating toggle dock fits with zero clipping!
     await page.locator('.tile[data-session-id="s-port"]').hover();
+    await page.locator('.tile[data-session-id="s-port"] .btn-hd').locator("..").hover();
     await page.locator('.tile[data-session-id="s-port"] .btn-hd').click();
     await page.locator('.tile[data-session-id="s-port"]').hover();
+    await page.locator('.tile[data-session-id="s-port"] .btn-takeover').locator("..").hover();
     await page.locator('.tile[data-session-id="s-port"] .btn-takeover').click();
     await page.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
+    await page.locator('.tile[data-session-id="s-port"] .tile-dock').hover();
     const portTk = await page.evaluate(() => {
       const t = document.querySelector('.tile[data-session-id="s-port"]');
       const tr = t.getBoundingClientRect();
@@ -1430,6 +1447,7 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     assert.equal(await page.evaluate(() => document.activeElement?.id), "ime-proxy", "Selecting layout during Takeover must restore #ime-proxy focus");
 
     // 7. 1024x768 Spotlight topbar under worst-case critical pressure (+3q, SHM 85%, err-badge 12) must not overflow
+    await page.locator('#grid-stage .tile[data-session-id="s-port"] .tile-dock .btn-takeover').locator("..").hover();
     await page.locator('#grid-stage .tile[data-session-id="s-port"] .tile-dock .btn-takeover').click();
     await page.waitForSelector("#takeover-banner", { state: "hidden", timeout: 5000 });
     await page.click("#inspect-btn");
@@ -1473,10 +1491,12 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     await page.waitForSelector('#screen-canvas.visible[data-session-id="s-port"]', { timeout: 5000 });
     assert.equal(await page.locator("#takeover-btn").getAttribute("aria-label"), "Take Control");
     assert.equal(await page.locator("#takeover-btn").getAttribute("aria-pressed"), "false");
+    await page.locator("#takeover-btn").locator("..").hover();
     await page.click("#takeover-btn");
     await page.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
     assert.equal(await page.locator("#takeover-btn").getAttribute("aria-label"), "Release Control");
     assert.equal(await page.locator("#takeover-btn").getAttribute("aria-pressed"), "true");
+    await page.locator("#takeover-btn").locator("..").hover();
     await page.click("#takeover-btn");
     await page.waitForSelector("#takeover-banner", { state: "hidden", timeout: 5000 });
     assert.equal(await page.locator("#takeover-btn").getAttribute("aria-pressed"), "false");
@@ -1619,6 +1639,7 @@ test("Live View UI regressions (P2-1, P2-8 & toast dedup): hidden tab pauses WS 
         if (el.textContent) window.__agbrToasts.push(el.textContent);
       }).observe(el, { childList: true, characterData: true, subtree: true });
     });
+    await page.locator("#takeover-btn").locator("..").hover();
     await page.click("#takeover-btn");
     await page.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
     await page.waitForTimeout(100);
@@ -1626,6 +1647,7 @@ test("Live View UI regressions (P2-1, P2-8 & toast dedup): hidden tab pauses WS 
     assert.equal(acquireToasts.length, 1, `expected single toast on Takeover acquire, got: ${JSON.stringify(acquireToasts)}`);
 
     await page.evaluate(() => { window.__agbrToasts.length = 0; });
+    await page.locator("#takeover-btn").locator("..").hover();
     await page.click("#takeover-btn");
     await page.waitForSelector("#takeover-banner", { state: "hidden", timeout: 5000 });
     await page.waitForTimeout(100);
@@ -1883,6 +1905,7 @@ test("Live View Wave 1 & user features: hide unused sessions, stable 502 reconne
     assert.equal(wsUpgrades, 1);
 
     // 3. Takeover: verify canvas touch-action, contextmenu suppression, IME focus indicator, multi-click, drag order & keys.
+    await page.locator("#takeover-btn").locator("..").hover();
     await page.click("#takeover-btn");
     await page.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
     assert.equal(await page.locator("#ime-status").textContent(), "IME: ready");
@@ -2239,6 +2262,7 @@ test("Live View real Chromium E2E: live.html <-> attachSessionStream <-> Chromiu
   try {
     await viewerPage.goto(`${origin}/#session=s-real`, { waitUntil: "domcontentloaded" });
     await viewerPage.waitForSelector('#screen-canvas.visible[data-session-id="s-real"]', { timeout: 10000 });
+    await viewerPage.locator("#takeover-btn").locator("..").hover();
     await viewerPage.click("#takeover-btn");
     await viewerPage.waitForSelector("#takeover-banner.visible", { timeout: 5000 });
 
@@ -2572,10 +2596,13 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
     assert.ok(netText.includes("x-trace: t-9"), "Network detail must show response header values");
     assert.ok(netText.includes("Copy as cURL"), "Network detail must show Copy as cURL button");
 
-    await page.locator('.insp-tab[data-itab="timeline"]').click();
+    assert.equal(await page.locator('#inspector [data-itab="timeline"]').count(), 0);
+    await page.locator("#journal-btn").click();
     await page.waitForSelector(".tl-row");
     assert.equal(await page.locator(".tl-row").count(), 2);
     assert.ok((await page.locator("#insp-timeline-list").textContent()).includes("Human clicked Submit"));
+    await page.locator("#close-journal-btn").click();
+    assert.equal(await page.locator("#inspector").isVisible(), true);
     await page.locator("#close-inspector-btn").click();
 
     // 3. PNG Capture button sends capturePng WS message
@@ -2584,11 +2611,18 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
     assert.ok(wsActions.includes("capturePng"), "PNG button must send capturePng over WS");
 
     // 4. Takeover enables + new tab, tab close, and Takeover file upload
+    await page.locator("#takeover-btn").locator("..").hover();
     await page.locator("#takeover-btn").click();
     await page.waitForSelector("#new-tab-btn");
     assert.equal(await page.locator(".tab-btn").count(), 2);
     await page.locator("#new-tab-btn").click();
     await page.waitForFunction(() => document.querySelectorAll(".tab-btn").length === 3);
+    assert.equal(await page.locator("#url-input").inputValue(), "about:blank");
+    await page.click("#mode-grid-btn");
+    await page.waitForSelector("#grid-stage .browser-title #url-input:enabled");
+    await page.click("#mode-list-btn");
+    await page.waitForSelector("#focus-browser-window .browser-title #url-input:enabled");
+    assert.equal(await page.locator("#url-input").inputValue(), "about:blank");
     await page.locator(".tab-btn").nth(2).locator(".tab-close").click();
     await page.waitForFunction(() => document.querySelectorAll(".tab-btn").length === 2);
 
@@ -2755,6 +2789,31 @@ test("Live View auto layout follows the number of live browsers like a video cal
     assert.equal(four.length, 4, `4 live browsers must show 4 screens, got ${JSON.stringify(four)}`);
     const widths = four.map((s) => s.w);
     assert.ok(Math.max(...widths) - Math.min(...widths) <= 4, `4 screens must be equal size, got ${JSON.stringify(four)}`);
+
+    const order = selector => page.locator(selector).evaluateAll(nodes => nodes.map(node => node.dataset.sessionId));
+    const tiles = "#grid-stage > .tile";
+    const rows = "#session-list .session-row";
+    const original = await order(tiles);
+    const swapped = [original[3], original[1], original[2], original[0]];
+    assert.equal(await page.locator(".tile .browser-title .copy-url").count(), 4);
+    assert.equal(await page.locator(".session-row .stream-stats").count(), 4);
+    await page.locator(rows).first().dragTo(page.locator(rows).last());
+    assert.deepEqual(await order(tiles), swapped);
+    assert.deepEqual(await order(rows), swapped);
+    await page.locator(tiles).first().locator(".browser-title").dragTo(page.locator(tiles).last());
+    assert.deepEqual(await order(tiles), original);
+    assert.deepEqual(await order(rows), original);
+    const first = page.locator(tiles).first();
+    await first.locator(".session-tools").click();
+    await page.waitForSelector("#session-tools[open]");
+    await page.mouse.click(5, 5);
+    assert.equal(await page.locator("#session-tools").isVisible(), false);
+    await first.hover();
+    const dock = first.locator(".tile-dock");
+    assert.ok((await dock.boundingBox()).width <= 48);
+    await dock.hover();
+    await page.waitForFunction(() => document.querySelector(".tile .tile-dock").offsetWidth > 80);
+    await page.mouse.move(5, 5);
 
     // Agents close their browsers: the layout shrinks back to one full screen.
     sessions.splice(1, 3);

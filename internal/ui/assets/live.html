@@ -966,7 +966,6 @@
   }
 
   /* During Active Takeover: clear bottom-left identity overlays while keeping the compact floating toggle dock visible */
-  .takeover-active .tile-chip,
   .takeover-active .tile-badges,
   .takeover-active .tile-scrim {
     opacity: 0 !important;
@@ -1565,6 +1564,121 @@
   }
 
   .hidden { display: none !important; }
+  /* Live View workspace */
+  .app { --accent: #8978ef; --accent-soft: #8472ef24; --screen-border-focus: #8a77ed; }
+  .topbar { height: 54px; }
+  .topbar-stage-zone { overflow-x: auto; scrollbar-width: none; }
+  .topbar-stage-zone > * { flex-shrink: 0; }
+  .topbar .btn-inspect, #journal-btn { background: transparent; border: 0; color: var(--text-secondary); gap: 7px; }
+  .topbar .btn-inspect.active, #journal-btn[aria-expanded=true], .topbar .btn-inspect:hover, #journal-btn:hover { color: var(--text); background: var(--accent-soft); }
+  @media (max-width: 1220px) { .action-label { display:none; } }
+  .sidebar-head { display:flex; flex-direction:column-reverse; gap:14px; padding:16px 14px 8px; }
+  .sidebar-meta { text-transform:uppercase; letter-spacing:.09em; font-size:11px; }
+  .held-note { display:none; }
+  .session-list { padding:6px 10px; }
+  .session-row { padding:12px 10px 12px 50px; gap:4px; margin-bottom:5px; }
+  .session-row[draggable=true], .browser-title { cursor:grab; }
+  .session-row.focused { background:var(--accent-soft); border-color:transparent; }
+  .session-row.focused:before { display:none; }
+  .session-row.drop-over { outline:2px solid var(--accent); background:var(--accent-soft); }
+  .session-row .agent-mark { position:absolute; left:10px; top:13px; width:30px; height:30px; display:grid; place-items:center; background:var(--accent-soft); color:var(--text); font-size:14px; font-weight:650; border-radius:9px; }
+  .session-row .srow-name { font-size:14px; }
+  .session-row .srow-sub { display:none; }
+  .session-row .agent-tag { min-width:50px; }
+  .session-row .agent-task { color:var(--text-secondary); }
+  .session-row .agent-model { position:absolute; right:10px; top:14px; max-width:35%; }
+  .session-row .srow-name { max-width:65%; }
+  .session-row:hover .agent-model,.session-row:focus-within .agent-model { display:none; }
+  .session-row .srow-foot { order:2; }
+  .session-info { order:3; }
+  .session-row .srow-hover-actions { z-index:1; }
+  .agent-task,.session-info { font-size:11.5px; color:var(--text-secondary); }
+  .agent-task,.agent-model,.stream-stats { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .session-info { display:flex; align-items:center; gap:8px; justify-content:space-between; }
+  .stream-stats { white-space:pre; font-variant-numeric:tabular-nums; flex:none; }
+  .agent-model { color:var(--text-muted); }
+  .session-row.is-hidden:not(:hover):not(:focus-within) .srow-hover-actions { opacity:1; pointer-events:auto; background:none; box-shadow:none; border:0; }
+  .session-row.is-hidden:not(:hover):not(:focus-within) .srow-hover-actions > :not(.srow-act-show) { display:none; }
+  .resources { margin: auto 12px 14px; padding-top:12px; border-top:1px solid var(--line); }
+  #system-stats { display:grid; grid-template-columns:auto 1fr 36px; align-items:center; gap:10px; width:100%; text-align:left; font-size:12px; color:var(--text-secondary); }
+  #system-stats meter { width:100%; height:10px; }
+  #system-stats meter::-webkit-meter-bar { background:var(--line); border:none; }
+  #system-stats meter::-webkit-meter-optimum-value { background:var(--accent); border-radius:8px; }
+  #meter-cpu::-webkit-meter-optimum-value { background:#32b792 !important; }
+  #frame-style { display:flex; background:var(--bg-input); margin-top:14px; border-radius:9px; padding:3px; }
+  .resources button,.browser-title > button { border:none; background:transparent; color:var(--text-muted); cursor:pointer; }
+  #frame-style button { flex:1; font-size:12px; padding:6px; border-radius:6px; }
+  #frame-style button[aria-pressed=true] { color:var(--text); background:var(--bg-panel); box-shadow:var(--shadow-sm); }
+
+  .app :is(.tile,.spotlight-primary,.browser-window) { --chrome-h:40px; }
+  .app.compact :is(.tile,.spotlight-primary,.browser-window) { --chrome-h:32px; border-radius:8px; }
+  .browser-title { height:var(--chrome-h); flex:none; display:flex; align-items:center; padding:0 8px; gap:4px; border-bottom:1px solid var(--line); font-size:12px; }
+  .browser-title .tile-chip { position:static; display:flex; max-width:32%; height:auto; padding:0; background:none; box-shadow:none; border:none; color:var(--text); font-size:13px; backdrop-filter:none; margin-right:clamp(8px,2.8cqw,14px); opacity:1 !important; pointer-events:auto !important; }
+  .browser-title .chip-agent, .browser-title .chip-state, .browser-title .chip-idle, .browser-title .tile-chip > .dot { display:none !important; }
+  .browser-title .tile-grip { display:flex; color:var(--text-muted); }
+  .browser-title .chip-name { min-width:0; max-width:none; }
+  .browser-title .tile-chip { min-width:min(60px,45%); }
+  .browser-title .tile-grip { cursor:grab; }
+  .browser-title .tile-grip .ic { width:14px; height:18px; }
+  #session-tools { margin:auto; }
+  .browser-title .short-url { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--text-muted); }
+  .short-url strong { color:var(--text-secondary); font-weight:500; }
+  .browser-title > button { flex:none; display:grid; place-items:center; width:26px; height:26px; padding:0; border-radius:6px; }
+  .browser-title > button:hover { color:var(--text); background:var(--bg-hover); }
+  .browser-title .url-input { min-width:0; flex:1; height:28px; font-size:12px; }
+  .title-ping { margin-left:auto; font-size:11px; white-space:nowrap; color:var(--text-muted); }
+  .app:not(.sidebar-collapsed) .title-ping { font-size:0; }
+  .session-tools .ic { width:17px; height:17px; }
+  .tile-scrim { display:none; }
+  .screen-surface .tile-dock {
+    width:max-content;
+    --x:1; --y:1; right:auto; bottom:auto; top:calc(6px + (100% - 12px)*var(--y)); left:calc(6px + (100% - 12px)*var(--x));
+    translate:calc(-100% * var(--x)) calc(-100% * var(--y)); background:#20232cf7; padding:4px; gap:2px;
+    max-width:calc(100% - 12px); flex-wrap:wrap; justify-content:center; border-radius:22px;
+  }
+  .tile-dock .dock-btn { width:32px; height:32px; min-inline-size:0; min-block-size:0; padding:0; }
+  .tile-dock .dock-btn .ic { width:17px; height:17px; }
+  .tile-dock .dock-handle { order:10; touch-action:none; }
+  .tile-dock.expanded .dock-handle { cursor:grab; }
+  .tile-dock:not(.expanded):not(:has(:focus-visible)) > :not(.dock-handle),
+  .tile-dock:not(.expanded):not(:has(:focus-visible)) .dock-handle svg:last-child,
+  .tile-dock:is(.expanded,:has(:focus-visible)) .dock-handle svg:first-child { display:none; }
+  .takeover-active .tile-dock:not(.expanded):not(:has(:focus-visible)) .dock-handle { display:none; }
+  .takeover-active .tile-dock:not(.expanded):not(:has(:focus-visible)) .btn-takeover[aria-pressed=true] { display:inline-flex; }
+  .takeover-active .tile-dock:not(.expanded) .dock-handle,
+  .tile-dock .btn-takeover[aria-pressed=true] { background:#7561e5; color:white; }
+  .tile-dock .dock-upload:disabled { opacity:.46; }
+  .takeover-active .tile-dock .dock-upload { display:inline-flex; }
+  @container (max-width:380px) {
+    .browser-title { gap:1px; padding:0 4px; }
+    .browser-title .nav-group, .browser-title .title-ping { display:none; }
+    .browser-title .session-tools { margin-left:auto; }
+    .browser-title .tile-chip { margin-right:7px; font-size:11.5px; }
+    .tile-dock .dock-btn { width:24px; height:24px; }
+  }
+  @container (max-width:205px) {
+    .browser-title .short-url,.browser-title .tile-badges { display:none; }
+    .browser-title .tile-chip { max-width:calc(100% - 54px); min-width:0; flex:1; margin-right:0; }
+    .browser-title .copy-url { margin-left:auto; }
+    .screen-surface .tile-dock { padding:2px; border-radius:14px; }
+  }
+  #session-tools { width:min(360px,92vw); padding:14px; color:var(--text); background:var(--bg-panel); border:1px solid var(--line); border-radius:16px; box-shadow:var(--shadow-md); }
+  #session-tools::backdrop { background:#05071166; }
+  #session-tools h3 { display:flex; justify-content:space-between; align-items:center; margin:0 0 6px; padding:6px 8px 12px; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+  #session-tools > button { width:100%; justify-content:flex-start; height:34px; }
+  #session-tools > button:last-child { color:var(--rose-text); }
+  .content-split { position:relative; }
+  #journal { position:absolute; right:0; top:0; height:100%; width:min(350px,95%); border-left:1px solid var(--line); background:var(--bg-panel); box-shadow:var(--shadow-md); z-index:12; }
+  .journal-head { height:46px; padding:0 12px; display:flex; align-items:center; gap:8px; border-bottom:1px solid var(--line); }
+  .journal-head button { font-size:18px; }
+  #journal-session { color:var(--text-muted); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #insp-timeline-list { overflow:auto; height:calc(100% - 46px); padding:8px; }
+  #journal .tl-row { display:grid; grid-template-columns:auto 1fr; gap:6px; padding:12px; border-radius:8px; }
+  #journal .tl-detail { grid-column:1/-1; white-space:normal; overflow-wrap:anywhere; }
+  #journal .tl-name { grid-column:1/-1; overflow-wrap:anywhere; }
+  #journal-btn[aria-expanded=true] { background:var(--accent-soft); }
+  .inspector-bar { background:var(--bg-chrome); }
+  .insp-tab.active { color:var(--accent); }
 </style>
 </head>
 <body>
@@ -1642,8 +1756,13 @@
         <svg class="ic vps-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
       </button>
 
-      <button class="btn btn-inspect" id="inspect-btn" type="button" title="Console, Network, Storage &amp; Timeline Inspector (Alt+I)">
-        Inspect <span class="count-pill hidden" id="err-badge">0</span>
+      <button class="btn btn-inspect" id="inspect-btn" type="button" title="Console, Network &amp; Storage (Alt+I)" aria-label="Console">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg>
+        <span class="action-label">Console</span><span class="count-pill hidden" id="err-badge">0</span>
+      </button>
+      <button class="btn btn-ghost" id="journal-btn" type="button" title="Journal" aria-label="Journal" aria-controls="journal" aria-expanded="false">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="5" y="3" width="15" height="18" rx="2"/><path d="M3 7h4m-4 5h4m-4 5h4m4-9h5m-5 4h5"/></svg>
+        <span class="action-label">Journal</span>
       </button>
       <button class="btn btn-ghost btn-icon" id="shortcuts-btn" type="button" title="Keyboard Shortcuts (?)" aria-label="Keyboard Shortcuts">
         <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
@@ -1672,6 +1791,13 @@
       </div>
       <div class="session-list" id="session-list">
         <div class="empty-note">No active browser sessions yet. Sessions appear here once an agent opens a browser page.</div>
+      </div>
+      <div class="resources">
+        <button type="button" id="system-stats" title="Server metrics">
+          <span>RAM</span><meter id="meter-ram" max="100"></meter><span>—</span>
+          <span>CPU</span><meter id="meter-cpu" max="100"></meter><span>—</span>
+        </button>
+        <div id="frame-style"><button type="button" aria-pressed="true">Framed</button><button type="button" aria-pressed="false">Compact</button></div>
       </div>
     </aside>
 
@@ -1769,13 +1895,19 @@
 
         <section class="grid-stage layout-spotlight" id="grid-stage"></section>
 
+        <aside id="journal" hidden aria-label="Journal">
+          <div class="journal-head"><strong>Journal</strong><span id="journal-session"></span>
+            <button type="button" class="btn btn-ghost btn-icon" id="refresh-journal" aria-label="Refresh journal">↻</button>
+            <button type="button" class="btn btn-ghost btn-icon" id="close-journal-btn" aria-label="Close journal">×</button>
+          </div>
+          <div id="insp-timeline-list"></div>
+        </aside>
         <section class="inspector" id="inspector" aria-label="Inspector">
           <div class="inspector-resizer" id="inspector-resizer" aria-hidden="true" title="Drag to resize Inspector"></div>
           <div class="inspector-bar">
             <button class="insp-tab active" type="button" data-itab="console">Console <span class="count-pill hidden" id="insp-err-pill">0</span></button>
             <button class="insp-tab" type="button" data-itab="network">Network <span class="dot dot-muted" id="insp-net-dot"></span></button>
             <button class="insp-tab" type="button" data-itab="storage">Storage<span class="insp-tab-long"> &amp; Session</span></button>
-            <button class="insp-tab" type="button" data-itab="timeline">Timeline</button>
             <span class="insp-target" id="insp-target">No session</span>
             <button class="btn btn-ghost btn-sm insp-dock-btn" id="dock-toggle-btn" type="button">Dock right</button>
             <button class="btn btn-ghost btn-sm btn-icon" id="close-inspector-btn" type="button" title="Close Inspector" aria-label="Close Inspector">
@@ -2027,6 +2159,7 @@
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <textarea id="ime-proxy" aria-label="Remote browser keyboard and IME input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
 
+<dialog id="session-tools" closedby="any"></dialog>
 <script nonce="__AGBR_CSP_NONCE__">
 (() => {
   "use strict";
@@ -3476,6 +3609,13 @@
     }
   }
 
+  function syncActivePage(st) {
+    const active = st.pages.find(page => page.index === st.activePageIndex);
+    st.currentUrl = active?.url || "";
+    refreshTitle(byId(st.id));
+    if (st.id === tabTargetSessionId()) renderTabs();
+  }
+
   function handleStreamJsonMessage(st, msg) {
     if (msg.type === "pong") {
       st.awaitingPongSince = 0;
@@ -3495,6 +3635,7 @@
       st.activePageIndex = Number(msg.pageIndex || 0);
       if (Array.isArray(msg.pages)) st.pages = msg.pages;
       if (msg.url) st.currentUrl = msg.url;
+      refreshTitle(byId(st.id));
       if (msg.viewport && msg.viewport.width > 0 && msg.viewport.height > 0) {
         st.frameMeta.deviceWidth = msg.viewport.width;
         st.frameMeta.deviceHeight = msg.viewport.height;
@@ -3510,7 +3651,8 @@
         updateFooterHUD();
         if (state.inspectorOpen && state.inspectorTab === "storage") {
           requestStorageSnapshot(st);
-        } else if (state.inspectorOpen && state.inspectorTab === "timeline") {
+        }
+        if (!journal.hidden) {
           requestTimelineSnapshot(st);
         }
       }
@@ -3524,7 +3666,7 @@
       } else {
         if (Array.isArray(msg.pages)) st.pages = msg.pages;
         if (typeof msg.pageIndex === "number") st.activePageIndex = msg.pageIndex;
-        if (st.id === tabTargetSessionId()) renderTabs();
+        syncActivePage(st);
       }
       return;
     }
@@ -3535,7 +3677,7 @@
       } else {
         if (Array.isArray(msg.pages)) st.pages = msg.pages;
         if (typeof msg.activePageIndex === "number") st.activePageIndex = msg.activePageIndex;
-        if (st.id === tabTargetSessionId()) renderTabs();
+        syncActivePage(st);
       }
       return;
     }
@@ -3571,30 +3713,27 @@
     if (msg.type === "timelineSnapshot") {
       st.timelineEvents = Array.isArray(msg.events) ? msg.events : [];
       st.timelineLoaded = true;
-      if (st.id === state.focusId && state.inspectorOpen && state.inspectorTab === "timeline") {
-        renderInspectorBody();
-      }
+      if (st.id === state.focusId && !journal.hidden) renderJournal();
       return;
     }
 
     if (msg.type === "timelineEvent" && msg.event && typeof msg.event === "object") {
       st.timelineEvents.push(msg.event);
       if (st.timelineEvents.length > 200) st.timelineEvents.shift();
-      if (st.id === state.focusId && state.inspectorOpen && state.inspectorTab === "timeline") {
-        updateTimelineListInPlace(st);
-      }
+      if (st.id === state.focusId && !journal.hidden) renderJournal();
       return;
     }
 
     if (msg.type === "pagesChanged") {
       st.pages = Array.isArray(msg.pages) ? msg.pages : [];
       if (typeof msg.activePageIndex === "number") st.activePageIndex = msg.activePageIndex;
-      if (st.id === tabTargetSessionId()) renderTabs();
+      syncActivePage(st);
       return;
     }
 
     if (msg.type === "navigated" && msg.url) {
       st.currentUrl = msg.url;
+      refreshTitle(byId(st.id));
       if (st.id === state.focusId && document.activeElement !== urlInputEl) {
         urlInputEl.value = msg.url;
       }
@@ -3641,6 +3780,7 @@
 
     if (msg.type === "telemetry") {
       st.telemetry = msg;
+      updateStreamStats(st.id);
       if (st.id === state.focusId) {
         updateFooterHUD();
         if (state.inspectorOpen && state.inspectorTab === "storage" && state.storageSubTab === "meta") {
@@ -4109,8 +4249,8 @@
       r.hdBtn.setAttribute("aria-pressed", String(isHd));
       r.hdBtn.dataset.tip = isHd ? "HD · ON (1920×1200)" : "HD · 1920×1200";
 
-      tileEl.draggable = !isTk;
-      r.grip.draggable = !isTk;
+      tileEl.draggable = !state.takeoverId;
+      r.grip.draggable = !state.takeoverId;
       if (tileEl._isPrimary) {
         tileEl.parentElement?.classList.toggle("takeover-active", isTk);
       } else {
@@ -4136,6 +4276,15 @@
     const prevTakeoverId = state.takeoverId;
     state.takeoverId = sessionId || null;
     const changed = prevTakeoverId !== state.takeoverId;
+    if (changed) {
+      document.querySelectorAll(".tile-dock.expanded").forEach(el => el.classList.remove("expanded"));
+      if (urlInputEl.parentNode !== navRow) {
+        navRow.insertBefore(navGroup, navAnchor);
+        navRow.insertBefore(urlInputEl, navAnchor);
+      }
+      refreshTitle(byId(prevTakeoverId));
+      refreshTitle(byId(state.takeoverId));
+    }
     const isTk = state.takeoverId !== null;
     takeoverBannerEl.classList.toggle("visible", isTk);
     if (isTk) {
@@ -4327,6 +4476,11 @@
       ? h.memoryWorkingSetPct
       : null;
     telRamEl.textContent = memPct !== null ? `${Math.round(memPct)}%` : "-";
+    for (const [key,value] of [["ram",memPct],["cpu",h.cpuPct]]) {
+      const el = document.getElementById("meter-" + key);
+      el.value = Number.isFinite(value) ? value : 0;
+      el.nextElementSibling.textContent = Number.isFinite(value) ? Math.round(value) + "%" : "—";
+    }
     telRamBarEl.style.width = memPct !== null && memPct > 0 ? `${Math.max(4, Math.min(100, memPct))}%` : "0%";
 
     const shmPct = typeof h.shmPct === "number" && Number.isFinite(h.shmPct) ? h.shmPct : null;
@@ -4600,10 +4754,46 @@
   }
 
   // --- Keyed DOM Rendering (Zero 3s Wipe!) ---
+  function sessionOrder() {
+    const pinned = state.pinnedOrder.filter(id => byId(id) && !state.hiddenIds.has(id));
+    if (state.mode === "grid" && state.gridLayout === "spotlight" && pinned.includes(state.focusId)) {
+      pinned.splice(pinned.indexOf(state.focusId), 1);
+      pinned.unshift(state.focusId);
+    }
+    return pinned;
+  }
+
+  function swapSessions(a, b) {
+    if (state.takeoverId || !a || !b || a === b) return;
+    const order = sessionOrder();
+    const from = order.indexOf(a), to = order.indexOf(b);
+    if (from < 0 || to < 0) return;
+    [order[from], order[to]] = [order[to], order[from]];
+    state.pinnedOrder = order;
+    if (state.mode === "grid" && state.gridLayout === "spotlight" && (from === 0 || to === 0)) {
+      state.focusId = order[0];
+      rememberUserFocusedSession(state.focusId);
+    }
+    renderAll();
+  }
+
+  function updateStreamStats(id) {
+    const tel = streams.get(id)?.telemetry;
+    const label = (value, unit) => (Number.isFinite(value) ? Math.round(value) : "—") + " " + unit;
+    const stats = sidebarRowEls.get(id)?.querySelector(".stream-stats");
+    if (stats) stats.textContent = label(tel?.rttMs, "ms") + "   " + label(tel?.fps, "fps");
+    const title = state.mode === "grid" ? gridTileEls.get(id) : id === state.focusId ? focusBrowserWinEl : null;
+    const ping = title?.querySelector(".title-ping");
+    if (ping) ping.textContent = label(tel?.rttMs, "ms");
+  }
+
   function renderSidebar() {
     sidebarCountEl.textContent = `Sessions · ${state.sessions.length}`;
     const q = state.search.trim().toLowerCase();
-    const filtered = state.sessions.filter((s) => {
+    const order = sessionOrder();
+    const pinned = new Set(order);
+    const sorted = state.sessions.map(s => pinned.has(s.id) ? byId(order.shift()) : s);
+    const filtered = sorted.filter((s) => {
       if (!q) return true;
       return (
         displayNameOf(s).toLowerCase().includes(q) ||
@@ -4651,8 +4841,9 @@
       if (!row) {
         row = document.createElement("div");
         row.dataset.sessionId = s.id;
+        attachDropZone(row, id => swapSessions(id, s.id));
         row.addEventListener("dragstart", (e) => {
-          if (state.takeoverId === s.id) {
+          if (state.takeoverId || state.renamingId || !state.pinnedOrder.includes(s.id)) {
             e.preventDefault();
             return;
           }
@@ -4668,7 +4859,7 @@
         });
         row.addEventListener("click", (e) => {
           if (e.target.closest("button, input")) return;
-          focusSession(s.id);
+          focusSession(s.id, { promotePinned: !state.pinnedOrder.includes(s.id) || state.gridLayout === "spotlight" });
         });
 
         const top = document.createElement("div");
@@ -4685,13 +4876,29 @@
         const stLbl = document.createElement("span");
         foot.append(ag, stLbl);
 
-        row.append(top, sub, foot);
+        const info = document.createElement("div");
+        info.className = "session-info";
+        const model = document.createElement("span");
+        model.className = "agent-model";
+        const stats = document.createElement("span");
+        stats.className = "stream-stats";
+        stats.title = "Stream RTT · frames per second";
+        const task = document.createElement("div");
+        task.className = "agent-task";
+        info.append(model, stats);
+        const mark = document.createElement("span");
+        mark.className = "agent-mark";
+        row.append(mark, top, task, sub, foot, info);
         row._refs = { top, sub, agDot, agTxt, stLbl, wasRenaming: false };
         sidebarRowEls.set(s.id, row);
       }
 
       row.className = "session-row" + (isFocused ? " focused" : "") + (isHidden ? " is-hidden" : "");
-      row.draggable = !isTakeover && !isRenaming;
+      row.draggable = !state.takeoverId && !isRenaming && isPinned;
+      row.querySelector(".agent-mark").textContent = (s.agentName || displayNameOf(s)).slice(0,1).toUpperCase();
+      row.querySelector(".agent-model").textContent = s.model || s.modelName || "—";
+      row.querySelector(".agent-task").textContent = s.task || s.taskName || "—";
+      updateStreamStats(s.id);
 
       const refs = row._refs;
       if (isRenaming) {
@@ -4792,7 +4999,8 @@
           refs.pinBtn = pinBtn;
         }
         refs.nameEl.textContent = displayNameOf(s);
-        refs.visBtn.textContent = isHidden ? "Show" : "Hide";
+        refs.visBtn.setAttribute("aria-label", isHidden ? "Show" : "Hide");
+        refs.visBtn.replaceChildren(isHidden ? makeSvg([{tag:"path",attrs:{d:"M2 12Q6 5 12 5T22 12Q18 19 12 19T2 12Z"}},{tag:"circle",attrs:{cx:12,cy:12,r:3}}]) : makeEyeOffSvg());
         refs.visBtn.classList.toggle("srow-act-show", isHidden);
         refs.visBtn.title = isHidden ? "Restore live render" : "Hide render (0% CPU · stays in sidebar as Hidden)";
         refs.pinBtn.classList.toggle("hidden", state.mode !== "grid");
@@ -4995,6 +5203,159 @@
     }
   }
 
+  const toolsDialog = document.getElementById("session-tools");
+  const navGroup = document.querySelector(".nav-group");
+  const navRow = navGroup.parentElement;
+  const navAnchor = urlInputEl.nextElementSibling;
+
+  function iconButton(label, cls, svg, action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = cls;
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    button.append(svg);
+    button.addEventListener("click", action);
+    return button;
+  }
+
+  function sessionUrl(s) {
+    return streams.get(s.id)?.currentUrl || s.pages?.[s.activePageIndex || 0]?.url || "";
+  }
+
+  function openSessionTools(id) {
+    const s = byId(id);
+    if (!s) return;
+    const heading = document.createElement("h3");
+    heading.textContent = displayNameOf(s) + " · Session tools";
+    heading.append(iconButton("Close", "btn btn-ghost", "×", () => toolsDialog.close()));
+    toolsDialog.replaceChildren(heading);
+    function option(label, action, disabled = false) {
+      const btn = iconButton(label, "btn btn-ghost", label, () => {
+        toolsDialog.close();
+        if (byId(id)) action();
+      });
+      btn.disabled = disabled;
+      toolsDialog.append(btn);
+    }
+    const locked = Boolean(state.takeoverId && state.takeoverId !== id);
+    const select = action => {
+      focusSession(id, { promotePinned: false });
+      updateChromeControls();
+      action();
+    };
+    option(state.hdIds.includes(id) ? "Turn off HD" : "HD quality", () => toggleHD(id));
+    for (const [label, target] of [["Fullscreen", "fullscreen-btn"], ["Capture PNG", "screenshot-png-btn"],
+      [state.recordingSessionId ? "Stop recording" : "Record WebM", "record-webm-btn"]]) {
+      option(label, () => select(() => document.getElementById(target).click()), locked);
+    }
+    for (const tab of ["network", "storage"]) {
+      option(tab === "network" ? "Network · HAR / cURL" : "Storage & session", () => select(() => {
+        state.inspectorOpen = true;
+        document.querySelector('[data-itab="' + tab + '"]').click();
+      }), locked);
+    }
+    option("Hide browser", () => hideSession(id), Boolean(state.takeoverId));
+    option("End session", () => void closeSessionById(id), Boolean(state.takeoverId));
+    toolsDialog.showModal();
+  }
+
+  function installTitle(host, chip, dock, getId) {
+    const title = document.createElement("div");
+    title.className = "browser-title";
+    const url = document.createElement("span");
+    url.className = "short-url";
+    const copy = iconButton("Copy URL", "copy-url", makeSvg([
+      { tag:"rect", attrs:{x:9,y:9,width:12,height:12,rx:2} },
+      { tag:"path", attrs:{d:"M15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1"} }
+    ]), () => {
+      const s = byId(getId());
+      if (s && sessionUrl(s)) copyStorageValue(sessionUrl(s), "URL");
+    });
+    const ping = document.createElement("span");
+    ping.className = "title-ping";
+    const more = iconButton("Session tools", "session-tools", makeSvg([5,12,19].map(cx =>
+      ({tag:"circle",attrs:{cx,cy:12,r:1,fill:"currentColor"}}))), () => openSessionTools(getId()));
+    title.append(chip, url, copy, ping, more);
+    host.prepend(title);
+    host.titleRefs = {title, url, copy};
+    const upload = iconButton("Upload file", "dock-btn dock-upload", makeSvg([
+      {tag:"path",attrs:{d:"M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4"}}
+    ]), () => { if (state.takeoverId === getId()) uploadFileBtn.click(); });
+    dock.append(upload);
+    if (host === focusBrowserWinEl) {
+      dock.append(iconButton("Hide screen", "dock-btn dock-btn-hide", makeEyeOffSvg(), () => hideSession(getId())));
+    }
+    const handle = iconButton("Show browser controls", "dock-btn dock-handle", makePointerSvg(), () => {
+      dock.classList.add("expanded");
+      handle.focus({ preventScroll:true });
+    });
+    handle.append(makeGripSvg());
+    dock.append(handle);
+    dock.addEventListener("click", e => {
+      if (!dock.classList.contains("expanded") && e.target.closest(".btn-takeover") && e.detail) {
+        e.stopImmediatePropagation();
+        dock.classList.add("expanded");
+      }
+    }, true);
+    dock.addEventListener("pointermove", e => {
+      if (e.pointerType === "mouse") dock.classList.add("expanded");
+    });
+    dock.addEventListener("pointerleave", e => {
+      if (e.pointerType === "mouse") dock.classList.remove("expanded");
+    });
+    dock.addEventListener("focusout", e => {
+      if (!dock.contains(e.relatedTarget)) dock.classList.remove("expanded");
+    });
+    handle.addEventListener("pointerdown", e => {
+      if (!dock.classList.contains("expanded")) return;
+      const rect = dock.getBoundingClientRect(), bounds = dock.parentElement.getBoundingClientRect();
+      const dx = e.clientX - rect.left, dy = e.clientY - rect.top;
+      handle.setPointerCapture(e.pointerId);
+      handle.onpointermove = m => {
+        const clamp = x => Math.min(1, Math.max(0, x));
+        dock.style.setProperty("--x", clamp((m.clientX - bounds.left - dx - 6) / Math.max(1,bounds.width - rect.width - 12)));
+        dock.style.setProperty("--y", clamp((m.clientY - bounds.top - dy - 6) / Math.max(1,bounds.height - rect.height - 12)));
+      };
+      handle.onlostpointercapture = () => { handle.onpointermove = null; };
+    });
+  }
+
+  function refreshTitle(s) {
+    if (!s) return;
+    const host = state.mode === "grid" ? gridTileEls.get(s.id) : state.focusId === s.id ? focusBrowserWinEl : null;
+    if (!host?.titleRefs) return;
+    const {title, url, copy} = host.titleRefs;
+    const address = sessionUrl(s);
+    copy.disabled = !address;
+    url.title = address;
+    const domain = document.createElement("strong");
+    domain.textContent = address.replace(/^https?:\/\//, "").split(/[/?#]/)[0];
+    url.replaceChildren(domain, address.replace(/^https?:\/\//, "").slice(domain.textContent.length));
+    const mine = state.takeoverId === s.id;
+    url.hidden = mine;
+    if (mine && urlInputEl.parentNode !== title) {
+      title.insertBefore(navGroup, copy);
+      title.insertBefore(urlInputEl, copy);
+    }
+    host.querySelector(".dock-upload").disabled = !mine;
+    updateStreamStats(s.id);
+  }
+
+  installTitle(focusBrowserWinEl, document.getElementById("focus-chip"), document.getElementById("focus-dock"), () => state.focusId);
+  toolsDialog.addEventListener("click", e => {
+    const box = toolsDialog.getBoundingClientRect();
+    if (e.target === toolsDialog && (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)) toolsDialog.close();
+  });
+  document.getElementById("system-stats").onclick = () => vpsTelemetryBtn.click();
+  document.querySelectorAll("#frame-style button").forEach((button, index, buttons) => {
+    button.onclick = () => {
+      appRootEl.classList.toggle("compact", index === 1);
+      buttons.forEach(el => el.setAttribute("aria-pressed", String(el === button)));
+      updateGridMatrixMetrics();
+    };
+  });
+
   function renderFocusStage() {
     const sid = state.focusId;
     const s = byId(sid);
@@ -5019,6 +5380,7 @@
 
     focusChipDotEl.className = `dot ${agentDotClass(s.agentName)}`;
     focusChipNameEl.textContent = displayNameOf(s);
+    refreshTitle(s);
     focusChipAgentEl.textContent = s.agentName || "agent";
     syncScreenStatusBadges(s.id);
 
@@ -5073,6 +5435,7 @@
     el._dropBound = true;
     el._onDropCb = onDrop;
     el.addEventListener("dragover", (e) => {
+      if (!dragSessionId || state.takeoverId || el.dataset.sessionId === dragSessionId) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
       el.classList.add("drop-over");
@@ -5083,7 +5446,7 @@
     el.addEventListener("drop", (e) => {
       e.preventDefault();
       el.classList.remove("drop-over");
-      const id = dragSessionId || e.dataTransfer.getData("text/plain");
+      const id = dragSessionId;
       if (id && el._onDropCb) el._onDropCb(id);
     });
   }
@@ -5122,7 +5485,7 @@
 
       const dropBanner = document.createElement("div");
       dropBanner.className = "drop-banner";
-      dropBanner.textContent = isPrimary ? "Drop to promote into Spotlight Focus" : "Drop to reorder";
+      dropBanner.textContent = "Swap browsers";
 
       const scrim = document.createElement("div");
       scrim.className = "tile-scrim";
@@ -5267,19 +5630,7 @@
           focusSession(s.id, { promotePinned: state.gridLayout === "spotlight" });
         });
 
-        attachDropZone(tile, (droppedId) => {
-          if (droppedId === s.id) return;
-          state.hiddenIds.delete(droppedId);
-          const fromIdx = state.pinnedOrder.indexOf(droppedId);
-          const rawTargetIdx = state.pinnedOrder.indexOf(s.id);
-          const arr = state.pinnedOrder.filter((x) => x !== droppedId);
-          let insertIdx = arr.indexOf(s.id);
-          if (insertIdx < 0) insertIdx = arr.length;
-          else if (fromIdx >= 0 && fromIdx < rawTargetIdx) insertIdx += 1;
-          arr.splice(insertIdx, 0, droppedId);
-          state.pinnedOrder = arr;
-          renderAll();
-        });
+        attachDropZone(tile, id => swapSessions(id, s.id));
       }
 
       // Bottom-left Meet Identity Chip (.tile-chip)
@@ -5301,6 +5652,8 @@
 
       media.append(emptyMsg, dropBanner, scrim, dock, chip);
       tile.append(media);
+      installTitle(tile, chip, dock, () => s.id);
+      chip.prepend(grip);
 
       tile._refs = {
         grip, dock, tkBtn, hdBtn,
@@ -5318,10 +5671,11 @@
 
     const r = tile._refs;
     const arTarget = isPrimary ? (tile.parentElement || tile) : r.arEl;
-    tile.draggable = !isTakeover;
-    r.grip.draggable = !isTakeover;
+    tile.draggable = !state.takeoverId;
+    r.grip.draggable = !state.takeoverId;
     r.chipDot.className = `dot ${agentDotClass(s.agentName)}`;
     r.chipName.textContent = displayNameOf(s);
+    refreshTitle(s);
     r.chipAgent.textContent = s.agentName || "agent";
     r.hdBtn.classList.toggle("active", isHd);
     r.hdBtn.setAttribute("aria-pressed", String(isHd));
@@ -5396,7 +5750,7 @@
         slot.className = "spotlight-slot";
         outer = document.createElement("div");
         outer.className = "spotlight-primary";
-        attachDropZone(outer, (droppedId) => focusSession(droppedId, { promotePinned: true }));
+        attachDropZone(outer, id => swapSessions(id, sessionOrder()[0]));
         slot.append(outer);
         rail = document.createElement("div");
         rail.className = "spotlight-rail";
@@ -5999,14 +6353,30 @@
     listEl.scrollTop = atBottom ? listEl.scrollHeight : prevTop;
   }
 
-  function updateTimelineListInPlace(st) {
-    const listEl = document.getElementById("insp-timeline-list");
-    if (listEl) {
-      populateTimelineList(listEl, st);
-    } else {
-      renderInspectorBody();
+  const journal = document.getElementById("journal");
+  const journalBtn = document.getElementById("journal-btn");
+  function renderJournal() {
+    if (journal.hidden) return;
+    const s = byId(state.focusId);
+    const st = streams.get(state.focusId);
+    document.getElementById("journal-session").textContent = s ? displayNameOf(s) : "No session";
+    const list = document.getElementById("insp-timeline-list");
+    if (journal.stream !== st) {
+      journal.stream = st;
+      list.replaceChildren();
+      if (st?.ready) requestTimelineSnapshot(st);
     }
+    if (st) populateTimelineList(list, st);
+    else list.textContent = "No active stream";
   }
+  journalBtn.addEventListener("click", () => {
+    journal.hidden = !journal.hidden;
+    journalBtn.setAttribute("aria-expanded", String(!journal.hidden));
+    journal.stream = null;
+    renderJournal();
+  });
+  document.getElementById("close-journal-btn").onclick = () => journalBtn.click();
+  document.getElementById("refresh-journal").onclick = () => requestTimelineSnapshot(streams.get(state.focusId));
 
   function renderInspectorBody() {
     inspBodyEl.replaceChildren();
@@ -6137,29 +6507,6 @@
       return;
     }
 
-    if (state.inspectorTab === "timeline") {
-      if (!st.timelineLoaded && st.ready) {
-        requestTimelineSnapshot(st);
-      }
-      const sb = document.createElement("div");
-      sb.className = "insp-subbar";
-      const lbl = document.createElement("span");
-      lbl.textContent = "Agent actions & Takeover journal";
-      const refBtn = document.createElement("button");
-      refBtn.type = "button";
-      refBtn.className = "btn btn-ghost btn-xs";
-      refBtn.style.marginLeft = "auto";
-      refBtn.textContent = "Refresh";
-      refBtn.addEventListener("click", () => requestTimelineSnapshot(st));
-      sb.append(lbl, refBtn);
-
-      const list = document.createElement("div");
-      list.id = "insp-timeline-list";
-      list.className = "insp-content";
-      populateTimelineList(list, st);
-      inspBodyEl.append(sb, list);
-      return;
-    }
 
     // Storage & Session Tab
     const snap = st.storageSnapshot;
@@ -6434,6 +6781,7 @@
         gridStageEl.replaceChildren();
       }
     }
+    renderJournal();
     renderLayoutControls();
     renderVpsPill();
     if (state.openPopover === "vps") renderVpsPopover();
@@ -7239,6 +7587,7 @@
   });
 
   document.addEventListener("keydown", (e) => {
+    if (toolsDialog.open) return;
     if (e.key === "Escape" && state.shortcutsOpen) {
       e.preventDefault();
       setShortcutsOpen(false);
@@ -7392,8 +7741,6 @@
     const st = state.focusId ? streams.get(state.focusId) : null;
     if (state.inspectorOpen && state.inspectorTab === "storage" && st?.ready) {
       requestStorageSnapshot(st);
-    } else if (state.inspectorOpen && state.inspectorTab === "timeline" && st?.ready) {
-      requestTimelineSnapshot(st);
     }
   });
 
@@ -7418,8 +7765,6 @@
       const st = state.focusId ? streams.get(state.focusId) : null;
       if (state.inspectorOpen && state.inspectorTab === "storage" && st?.ready) {
         requestStorageSnapshot(st);
-      } else if (state.inspectorOpen && state.inspectorTab === "timeline" && st?.ready) {
-        requestTimelineSnapshot(st);
       }
     });
   });
