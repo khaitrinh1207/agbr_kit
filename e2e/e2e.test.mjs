@@ -332,9 +332,12 @@ test("E2E-4: Upload sandbox ($HOME/.env/symlink rejections), real upload & 0600 
       assert.ok(!upRes.error && !upRes.result?.isError, `browser_file_upload failed (clickChoose=${JSON.stringify(clickChoose)}): ${JSON.stringify(upRes)}`);
 
       const checkText = await client.callTool("browser_run_code_unsafe", {
-        code: `async (page) => page.locator('#upload-result').textContent()`,
+        code: `async (page) => {
+          await page.waitForFunction(() => document.querySelector('#upload-result').textContent !== "");
+          return (await page.locator('#upload-result').textContent()) === "invoice.txt:AMOUNT=4200";
+        }`,
       });
-      assert.ok(JSON.stringify(checkText).includes("AMOUNT=4200"), `uploaded content not seen in page: ${JSON.stringify(checkText)}`);
+      assert.ok(checkText.result?.content.some(item => /### Result\s+true\b/.test(item.text)), "expected exact Classic filename and contents");
 
       // 2. Trigger browser download via snapshot -> browser_click on "Download Report"
       const downloadSnap = await client.callTool("browser_snapshot", {});
@@ -827,11 +830,16 @@ test("E2E-10: Code Mode E2E (6-tool budget, 1-call workflow, jailed upload handl
       assert.ok(!flow.error && !flow.result?.isError, `Code Mode flow failed: ${JSON.stringify(flow)}`);
       const flowData = JSON.parse(flow.result.content[0].text);
       assert.equal(flowData.result.clicks, "1");
-      assert.ok(
-        flowData.result.uploadResult.endsWith("invoice.txt:AMOUNT=4200"),
-        `unexpected uploadResult: ${flowData.result.uploadResult}`
-      );
+      assert.equal(flowData.result.uploadResult, "invoice.txt:AMOUNT=4200");
       assert.equal(flowData.result.dlName, "report.csv");
+
+      await client.callTool("browser_execute", { code: `await browser.goto(${JSON.stringify(fixtureUrl)});` });
+      const direct = await client.callTool("browser_file_upload", { paths: ["invoice.txt"], target: "#file-input" });
+      assert.ok(!direct.error && !direct.result?.isError);
+      const attached = await client.callTool("browser_execute", {
+        code: 'await browser.waitForText("AMOUNT=4200"); return browser.text("#upload-result");',
+      });
+      assert.equal(JSON.parse(attached.result.content[0].text).result, "invoice.txt:AMOUNT=4200");
 
       // Verify downloaded report.csv arrived locally with 0600 mode and rewritten local path
       const csvFiles = fs.readdirSync(dlDir).filter((f) => f.endsWith(".csv"));

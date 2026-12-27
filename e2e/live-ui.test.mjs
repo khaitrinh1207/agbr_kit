@@ -45,6 +45,7 @@ function startIMEFixtureServer() {
   <h1>Takeover & Vietnamese IME Target</h1>
   <input id="vi-input" type="text" style="width:400px;height:40px;font-size:20px;" autofocus />
   <button id="target-btn" type="button">Target Button</button>
+  <input id="file-input" type="file" onchange="document.getElementById('vi-input').focus()" />
   <span id="btn-clicks">0</span>
   <script>
     let c = 0;
@@ -223,11 +224,11 @@ test("E2E-11: Zero-terminal browser_live_view MCP tool, mid-script Code Mode Tak
   try {
     await mcp.init();
 
-    // Navigate and focus #vi-input in Code Mode (no separate agbr ui terminal!)
+    // The fixture returns focus to the IME target after the human uploads a file.
     const nav = await mcp.callTool("browser_execute", {
       code: `
         await browser.goto(${JSON.stringify(fixtureUrl)});
-        await browser.click("#vi-input");
+        await browser.focus("#file-input");
         return await browser.title();
       `,
     });
@@ -267,6 +268,14 @@ test("E2E-11: Zero-terminal browser_live_view MCP tool, mid-script Code Mode Tak
     );
     assert.ok(abortMs < 2000, `expected fast mid-script Takeover abort, took ${abortMs.toFixed(1)}ms`);
 
+    const uploaded = viewer.waitForResponse(resp => resp.url().includes("/api/live/upload/"));
+    await viewer.locator("#live-file-input").setInputFiles({
+      name: "báo cáo.txt", mimeType: "text/plain", buffer: Buffer.from("fixture"),
+    });
+    const result = await (await uploaded).json();
+    assert.equal(result.via, "focused-input");
+    assert.equal(result.name, "báo cáo.txt");
+
     // Agent calls browser_wait_for_release while Takeover is held -> blocks until user clicks lit #takeover-btn to Release!
     const waitReleasePromise = mcp.callTool("browser_wait_for_release", { timeoutMs: 15000 });
     await viewer.waitForTimeout(150);
@@ -301,6 +310,10 @@ test("E2E-11: Zero-terminal browser_live_view MCP tool, mid-script Code Mode Tak
     });
     assert.ok(!readBack.error && !readBack.result?.isError);
     assert.equal(JSON.parse(readBack.result.content[0].text).result, "Tiếng Việt");
+    const file = await mcp.callTool("browser_execute", {
+      code: `return browser.eval(() => document.getElementById("file-input").files[0].name);`,
+    });
+    assert.equal(JSON.parse(file.result.content[0].text).result, "báo cáo.txt");
   } finally {
     if (browser) await browser.close();
     await mcp.closeGraceful();

@@ -72,7 +72,8 @@ test("FileStagingStore enforces upload limits, disk checks, download safety, and
       const upJson = await upResp.json();
       assert.equal(upJson.sizeBytes, payload.length);
       assert.equal(upJson.sha256, crypto.createHash("sha256").update(payload).digest("hex"));
-      assert.match(upJson.name, /^[0-9a-f]{8}-invoice\.pdf$/);
+      assert.equal(upJson.name, "invoice.pdf");
+      assert.equal(path.basename(upJson.remotePath), upJson.name);
       assert.equal(fs.readFileSync(upJson.remotePath).toString(), "invoice-content-12345");
 
       // 2. Traversal filename rejected
@@ -148,7 +149,7 @@ test("FileStagingStore enforces upload limits, disk checks, download safety, and
       });
       assert.equal(utf8Resp.status, 201);
       const utf8Json = await utf8Resp.json();
-      assert.ok(utf8Json.name.endsWith("-báo cáo.pdf"), `expected decoded UTF-8 filename, got ${utf8Json.name}`);
+      assert.equal(utf8Json.name, "báo cáo.pdf");
     });
 
     await store.removeSessionDir(sessionId);
@@ -156,4 +157,74 @@ test("FileStagingStore enforces upload limits, disk checks, download safety, and
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+function uploadFixture(t) {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-staged-"));
+  t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
+  const store = new FileStagingStore({ baseDir, readFreeMiB: () => 4096, maxSessionBytes: 8 });
+  const id = "test-upload";
+  const stage = (chunks, name = "báo cáo.pdf") => store.stageUploadRequest({
+    headers: { "x-agbr-filename": "UTF-8''" + encodeURIComponent(name) },
+    [Symbol.asyncIterator]: async function* () { yield* chunks; },
+  }, id);
+  return { store, id, stage };
+}
+
+test("same basename preserves bytes by handle even on ID collision", async (t) => {
+  const { store, id, stage } = uploadFixture(t);
+  const ids = [1, 1, 2];
+  t.mock.method(crypto, "randomBytes", size => Buffer.alloc(size, ids.shift() ?? 1));
+  const entries = await Promise.all([stage(["A"]), stage(["B"])]);
+  assert.notEqual(entries[0].handleId, entries[1].handleId);
+  for (const [index, entry] of entries.entries()) {
+    assert.equal(entry.name, "báo cáo.pdf");
+    assert.equal(path.basename(entry.remotePath), entry.name);
+    assert.equal(fs.statSync(path.dirname(entry.remotePath)).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(entry.remotePath).mode & 0o777, 0o600);
+    for (const key of [entry.handleId, entry.remotePath]) {
+      assert.equal(fs.readFileSync(store.resolveStagedUpload(id, key).remotePath, "utf8"), "AB"[index]);
+      assert.throws(() => store.resolveStagedUpload("other", key), /not staged/);
+    }
+  }
+  await assert.rejects(stage(["C"]), { code: "EEXIST" });
+  assert.equal(store.sessionUsage.get(id), 2);
+});
+
+test("an interrupted upload cannot erase a replacement session's file", async (t) => {
+  const { store, id, stage } = uploadFixture(t);
+  t.mock.method(crypto, "randomBytes", size => Buffer.alloc(size, 1));
+  let replacement;
+  async function* interrupted() {
+    yield "old";
+    await store.removeSessionDir(id);
+    replacement = await stage(["new", " file"]);
+  }
+  await assert.rejects(stage(interrupted()), { code: "context_closed" });
+  assert.equal(store.sessionUsage.get(id), 8);
+  assert.equal(fs.readFileSync(replacement.remotePath, "utf8"), "new file");
+});
+
+test("failed upload releases only its reservation", async (t) => {
+  const { store, id, stage } = uploadFixture(t);
+  const saved = await stage(["A"], ".tmp");
+  const list = () => fs.readdirSync(store.uploadsDir(id), { recursive: true }).sort();
+  const before = list();
+  async function* broken() { yield "B"; throw Error("interrupted"); }
+  await assert.rejects(stage(broken()), /interrupted/);
+  await assert.rejects(stage(["B", "1234567"]), { code: "session_quota_exceeded" });
+  await assert.rejects(stage(["B"], "x".repeat(256)), { code: "ENAMETOOLONG" });
+  assert.deepEqual(list(), before);
+  assert.equal(store.sessionUsage.get(id), 1);
+  assert.equal(store.stagedUploads.get(id).byHandle.size, 1);
+  assert.equal(fs.readFileSync(saved.remotePath, "utf8"), "A");
+  async function* closed() {
+    yield "C";
+    await store.removeSessionDir(id);
+    yield "D";
+  }
+  await assert.rejects(stage(closed()), { code: "context_closed" });
+  assert.equal(store.sessionUsage.has(id), false);
+  assert.equal(store.stagedUploads.has(id), false);
+  assert.equal(fs.existsSync(store.sessionDir(id)), false);
 });

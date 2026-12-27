@@ -90,6 +90,20 @@ function sanitizeFilename(raw) {
   return base;
 }
 
+// Playwright exposes the basename to the page. Reserve the handle in the parent directory instead.
+function reserveUploadDir(root) {
+  for (let attempt = 1; ; attempt++) {
+    const id = crypto.randomBytes(4).toString("hex");
+    const dir = path.join(root, id);
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+      return { id, dir };
+    } catch (err) {
+      if (err.code !== "EEXIST" || attempt >= 3) throw err;
+    }
+  }
+}
+
 function isTransientDownloadName(name) {
   return (
     name.startsWith(".") ||
@@ -256,35 +270,29 @@ export class FileStagingStore {
     }
 
     this.initSessionDir(sessionId);
-    const uploadsRoot = this.uploadsDir(sessionId);
-    const safeId = crypto.randomBytes(4).toString("hex");
-    const storedName = `${safeId}-${cleanName}`;
-    const finalPath = path.resolve(uploadsRoot, storedName);
-    if (!finalPath.startsWith(uploadsRoot + path.sep)) {
-      throw new StructuredError({
-        layer: LAYERS.SANDBOX,
-        code: ERROR_CODES.UPLOAD_OUTSIDE_ROOT,
-        message: "Resolved upload path escapes session uploads directory",
-        httpStatus: 400,
-      });
-    }
-
-    const tmpPath = path.join(uploadsRoot, `.tmp-${safeId}-${process.pid}`);
+    const registry = this.stagedUploads.get(sessionId);
+    const assertCurrent = () => {
+      if (this.stagedUploads.get(sessionId) !== registry) {
+        throw new StructuredError({
+          layer: LAYERS.BROWSER,
+          code: ERROR_CODES.CONTEXT_CLOSED,
+          message: "Session closed during file upload",
+          httpStatus: 404,
+        });
+      }
+    };
+    const { id, dir } = reserveUploadDir(this.uploadsDir(sessionId));
+    const finalPath = path.join(dir, cleanName);
+    const tmpPath = path.join(dir, cleanName === ".tmp" ? ".part" : ".tmp");
     const hash = crypto.createHash("sha256");
     let writtenBytes = 0;
     const maxFileMiB = Math.max(1, Math.floor(this.maxFileBytes / (1024 * 1024)));
 
-    const out = fs.createWriteStream(tmpPath, { mode: 0o600, flags: "wx" });
+    let out;
     try {
+      out = await fsp.open(tmpPath, "wx", 0o600);
       for await (const chunk of req) {
-        if (!this.sessionUsage.has(sessionId)) {
-          throw new StructuredError({
-            layer: LAYERS.BROWSER,
-            code: ERROR_CODES.CONTEXT_CLOSED,
-            message: "Session closed during file upload",
-            httpStatus: 404,
-          });
-        }
+        assertCurrent();
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         const nextFileBytes = writtenBytes + buf.length;
         if (nextFileBytes > this.maxFileBytes) {
@@ -309,49 +317,39 @@ export class FileStagingStore {
         this.sessionUsage.set(sessionId, currentTotal + buf.length);
         writtenBytes = nextFileBytes;
         hash.update(buf);
-        if (!out.write(buf)) {
-          await new Promise((resolve, reject) => {
-            out.once("drain", resolve);
-            out.once("error", reject);
-          });
-        }
+        await out.writeFile(buf);
       }
-      await new Promise((resolve, reject) => {
-        out.end((err) => (err ? reject(err) : resolve()));
-      });
-      if (!this.sessionUsage.has(sessionId)) {
-        throw new StructuredError({
-          layer: LAYERS.BROWSER,
-          code: ERROR_CODES.CONTEXT_CLOSED,
-          message: "Session closed before upload finished",
-          httpStatus: 404,
-        });
-      }
+      await out.close();
+      assertCurrent();
       await fsp.rename(tmpPath, finalPath);
+      assertCurrent();
     } catch (err) {
-      out.destroy();
-      if (this.sessionUsage.has(sessionId)) {
+      if (this.stagedUploads.get(sessionId) === registry) {
         const currentTotal = this.sessionUsage.get(sessionId) || 0;
         this.sessionUsage.set(sessionId, Math.max(0, currentTotal - writtenBytes));
       }
-      await fsp.rm(tmpPath, { force: true }).catch(() => {});
+      try {
+        await out?.close();
+      } finally {
+        // Session teardown owns the old tree. A new session may already be reusing this path.
+        if (this.stagedUploads.get(sessionId) === registry) {
+          await fsp.rm(dir, { recursive: true, force: true });
+        }
+      }
       throw err;
     }
 
     const sha256 = hash.digest("hex");
-    const handleId = `upload-${safeId}`;
+    const handleId = `upload-${id}`;
     const entry = {
       handleId,
       remotePath: finalPath,
-      name: storedName,
+      name: cleanName,
       sizeBytes: writtenBytes,
       sha256,
     };
-    const registry = this.stagedUploads.get(sessionId);
-    if (registry) {
-      registry.byHandle.set(handleId, entry);
-      registry.byPath.set(finalPath, entry);
-    }
+    registry.byHandle.set(handleId, entry);
+    registry.byPath.set(finalPath, entry);
     return entry;
   }
 
