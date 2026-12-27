@@ -13,6 +13,8 @@ For controlling the remote browser after MCP is connected, use `agbr-kit-mcp`.
 
 ## 1. Server Installation & Lifecycle (VPS or Docker Host)
 
+Check detected RAM, which can be lower than the advertised VM size. Setup needs at least 3,584 MiB. The browser gets the smaller of 75% of detected RAM and detected RAM minus 1,024 MiB, rounded down to whole MiB. An explicit `--ram-mib` must be at least 2,560 MiB and leave 1,024 MiB for the host. Check actual session load before recommending concurrency.
+
 Install the static `agbr` CLI (defaults to `~/.local/bin`, or `/usr/local/bin` if already writable — no `sudo` needed) and bootstrap the two-container stack (override the install target with `INSTALL_DIR=/usr/local/bin` on `sh`, not `AGBR_INSTALL_DIR`; non-root default `~/.agbr/server`, auto-sizes RAM/`/dev/shm`, mints a hashed `agbr_v1_<kid>_<secret>` key):
 
 ```bash
@@ -65,6 +67,7 @@ agbr setup -a
 - Capacity & egress: `BROWSER_MEM_LIMIT`, `BROWSER_SHM_SIZE`, `WARM_WORKERS`, `MAX_WORKERS`, `TARGET_SESSIONS_PER_WORKER`, `DIRECT_ALLOW_PORTS` (default `80,443`), `DIRECT_ALLOW_DOMAINS`, `DIRECT_DENY_DOMAINS`, `EGRESS_PROXY_URL` (`http://`, `https://`, `socks5://`, `socks5h://`).
 - Gateway security, TLS & observability: `GATEWAY_ALLOWED_HOSTS`, `GATEWAY_ALLOWED_ORIGINS`, `GATEWAY_TLS_CERT`, `GATEWAY_TLS_KEY`, `GATEWAY_TLS_CLIENT_CA` (mTLS), `TUNNEL_RESUME_GRACE_MS` (default `0`, e.g. `30000`), `GATEWAY_AUTH_MAX_FAILS_PER_MIN` (default `30`, keyed by the TCP peer address, so behind Caddy/Nginx it counts the proxy, not each client), `GATEWAY_AUDIT_LOG` (default `true`). The TLS variables are paths **inside the gateway container**: place the PEMs under `<stateDir>/keys/` and reference them as `/var/lib/agbr/keys/<file>`. Loopback-only Prometheus metrics live at `http://127.0.0.1:${GATEWAY_PORT}/metrics` (default port `9300`).
 - Queueing, admission & lifecycle: `MAX_QUEUE` (`16`), `QUEUE_TIMEOUT_MS` (`30000`), `MEMORY_ADMISSION_PCT` / `SHM_ADMISSION_PCT` (`80`), `MIN_FILES_FREE_MIB` (`1024`), `TAKEOVER_IDLE_MS` (`300000`, auto-release an idle Takeover), `MAX_MCP_RESPONSE_BYTES` (`10485760`), `WORKER_RECYCLE_AGE_MS` (`21600000`), `STARTUP_RESERVE_MIB` / `STARTUP_RESERVE_MS` (`250` / `20000`), `TZ`.
+- The startup reserve ends on the first HTTP(S) page load, session close, or timeout, whichever comes first. A blank tab keeps the reserve until navigation, close, or timeout. Check actual working set and queue depth when diagnosing slow starts. Reducing the timeout can admit more work before a slow page loads.
 
 ## 2. Zero-Downtime Connect Keys
 

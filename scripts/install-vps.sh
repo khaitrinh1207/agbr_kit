@@ -11,9 +11,6 @@ echo "[install-vps] Host: ${HOST_LABEL} | $(uname -srm) | CPUs=$(nproc 2>/dev/nu
 if command -v free >/dev/null 2>&1; then
   MEM_MB="$(free -m | awk '/^Mem:/ {print $2}')"
   echo "[install-vps] RAM: ${MEM_MB} MiB | Disk free: $(df -h / | awk 'NR==2 {print $4}')"
-  if [ -n "$MEM_MB" ] && [ "$MEM_MB" -lt 4096 ]; then
-    echo "[install-vps] warning: Host RAM is ${MEM_MB} MiB (<4096 MiB). agbr-kit requires at least 4 GiB RAM." >&2
-  fi
 fi
 
 if docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then

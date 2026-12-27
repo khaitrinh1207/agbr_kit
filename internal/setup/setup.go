@@ -227,7 +227,7 @@ func runPreflight(ctx context.Context, stateDir string, opts SetupOptions) (int6
 		}
 	}
 	if hostRAM < MinHostRAMMiB {
-		return 0, nil, fmt.Errorf("preflight failed: host has %d MiB RAM; agbr-kit requires at least %d MiB (4 GiB)", hostRAM, MinHostRAMMiB)
+		return 0, nil, fmt.Errorf("preflight failed: host has %d MiB RAM; agbr-kit requires at least %d MiB (%d MiB for the browser plus %d MiB for the host)", hostRAM, MinHostRAMMiB, MinBrowserMemMiB, HostReserveRAMMiB)
 	}
 
 	freeDisk := opts.FreeDiskOverride
@@ -293,8 +293,12 @@ func resolveSetupConfig(hostRAM int64, opts SetupOptions, p prompter) (resolvedS
 		keyLabel = "default"
 	}
 
+	maxBrowserMiB := int(hostRAM - HostReserveRAMMiB)
+	if ramCeiling > maxBrowserMiB {
+		return resolvedSetupConfig{}, fmt.Errorf("browser RAM ceiling %d MiB exceeds maximum %d MiB after reserving %d MiB for the host", ramCeiling, maxBrowserMiB, HostReserveRAMMiB)
+	}
 	if !opts.Auto {
-		ramCeiling = p.askInt(intPrompt{Label: "Browser RAM ceiling (MiB)", Default: ramCeiling, Min: MinBrowserMemMiB, Max: int(hostRAM)})
+		ramCeiling = p.askInt(intPrompt{Label: "Browser RAM ceiling (MiB)", Default: ramCeiling, Min: MinBrowserMemMiB, Max: maxBrowserMiB})
 		port = p.askInt(intPrompt{Label: "Gateway loopback port", Default: port, Min: 1024, Max: 65535})
 		ttlMin = p.askInt(intPrompt{Label: "Idle session TTL (minutes)", Default: ttlMin, Min: 1, Max: 1440})
 		keyLabel = p.askString("Initial connect key label", keyLabel)

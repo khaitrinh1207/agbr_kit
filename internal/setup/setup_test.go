@@ -20,7 +20,7 @@ import (
 
 func TestComputeAutoSizing(t *testing.T) {
 	if _, err := ComputeAutoSizing(2048); err == nil {
-		t.Fatal("expected error for < 4096 MiB RAM")
+		t.Fatal("expected error for insufficient browser and host memory")
 	}
 
 	smallHostSizing, err := ComputeAutoSizing(4096)
@@ -45,6 +45,32 @@ func TestComputeAutoSizing(t *testing.T) {
 	}
 	if largeHostSizing.BrowserShmSizeMiB != MaxShmMiB || largeHostSizing.WarmWorkers != 2 || largeHostSizing.MaxWorkers != 12 {
 		t.Fatalf("expected clamped upper bounds on 32 GiB host, got %+v", largeHostSizing)
+	}
+}
+
+func TestSetupMemoryBudget(t *testing.T) {
+	if _, err := resolveSetupConfig(3945, SetupOptions{Auto: true, RAMCeilingMiB: 2922}, prompter{}); err == nil || !strings.Contains(err.Error(), "2921 MiB") {
+		t.Fatalf("expected override to preserve the host reserve, got %v", err)
+	}
+	for _, tc := range []struct{ host, browser int64 }{
+		{3583, 0}, {3584, 2560}, {3945, 2921}, {4096, 3072}, {8192, 6144},
+	} {
+		opts := SetupOptions{Auto: true, StateDir: t.TempDir(), HostRAMOverride: tc.host,
+			FreeDiskOverride: 20480, SkipDockerCheck: true, SkipComposeUp: true,
+			Stdout: io.Discard, Stderr: io.Discard}
+		result, err := RunSetup(context.Background(), opts)
+		if tc.browser == 0 {
+			if err == nil || !strings.Contains(err.Error(), "3584 MiB") {
+				t.Fatalf("host %d: unexpected preflight error %v", tc.host, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("host %d: %v", tc.host, err)
+		}
+		if got := int64(result.Sizing.BrowserMemLimitMiB); got != tc.browser || tc.host-got < HostReserveRAMMiB {
+			t.Fatalf("host %d: got browser budget %d, want %d", tc.host, got, tc.browser)
+		}
 	}
 }
 

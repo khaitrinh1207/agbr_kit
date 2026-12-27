@@ -19,7 +19,7 @@ const (
 	DefaultGatewayGID        = 10000
 	DefaultGatewayPort       = 9300
 	DefaultSessionTTLMinutes = 30
-	MinHostRAMMiB            = 4096
+	MinHostRAMMiB            = MinBrowserMemMiB + HostReserveRAMMiB
 	MinFreeDiskMiB           = 12288
 	MinBrowserMemMiB         = 2560
 	HostReserveRAMMiB        = 1024
@@ -88,7 +88,7 @@ type SizingConfig struct {
 // ComputeAutoSizing calculates container memory and worker limits from host physical RAM.
 func ComputeAutoSizing(hostRAMMiB int64) (SizingConfig, error) {
 	if hostRAMMiB < MinHostRAMMiB {
-		return SizingConfig{}, fmt.Errorf("host RAM %d MiB is below minimum required %d MiB (4 GiB)", hostRAMMiB, MinHostRAMMiB)
+		return SizingConfig{}, fmt.Errorf("host RAM %d MiB is below minimum required %d MiB", hostRAMMiB, MinHostRAMMiB)
 	}
 	seventyFivePct := (hostRAMMiB * 3) / 4
 	leavingHostReserve := hostRAMMiB - HostReserveRAMMiB
