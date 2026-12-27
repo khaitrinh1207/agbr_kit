@@ -7,7 +7,7 @@ Thank you for contributing to **agbr-kit**!
 1. **100% Project-Agnostic:** Never introduce company names, internal domains, private IP ranges from real environments, hardcoded home directories, or credentials into code, tests, fixtures, or documentation.
 2. **Non-Negotiable Security Invariants:** Preserve `agbr-internal` (`internal: true`) isolation, loopback-locked `agbr-gateway`, fail-closed SSRF / `--local-ports` / Loopback Split-TLS / Mode B merging, Go 1.24 `os.OpenRoot` upload jailing, and `ignoreDefaultArgs: ["--disable-dev-shm-usage"]`. See [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md) for the complete list.
 3. **Playwright Lockstep Parity:** `server/package-lock.json` `playwright-core` version must match `deploy/Dockerfile.browser`.
-4. **Keep Documentation & README Synchronized:** Any change that adds, renames, or alters CLI flags, MCP tools, env vars, defaults, security behavior, or architecture **must** update [README.md](README.md) (and regenerate Light/Dark diagrams in `docs/assets/` when architecture or core flows change) plus the relevant guide (`docs/`, `skills/agbr-kit-mcp/`, `skills/agbr-kit-setup/`).
+4. **Keep Documentation & README Synchronized:** Any change that adds, renames, or alters CLI flags, MCP tools, env vars, defaults, security behavior, or architecture **must** update [README.md](README.md) (including its Mermaid diagram when the architecture changes, and the light and dark screenshots in `docs/assets/` when Live View changes) plus the relevant guide (`docs/`, `skills/agbr-kit-mcp/`, `skills/agbr-kit-setup/`).
 
 ## Local Development Setup
 

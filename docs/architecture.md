@@ -6,7 +6,7 @@
 server sizing and shows any newly minted key once. Repeated setup preserves the
 active key. The MCP host starts the stdio plugin from its own JSON or TOML entry.
 Registration is independent of setup and does not require pairing or a client daemon.
-See the [client examples](../README.md#2-register-the-mcp-plugin-in-your-ai-client).
+See the [client examples](../README.md#3-add-it-to-your-agent).
 
 Setup checks detected memory against the sum of the browser minimum (2,560 MiB)
 and the host reserve (1,024 MiB). It sizes the browser to the smaller of 75% of

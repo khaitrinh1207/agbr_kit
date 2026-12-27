@@ -13,4 +13,4 @@
 - [ ] Zero secrets, `.env*`, `.run/`, `keys.json`, personal paths, or company-specific references added
 - [ ] New `.go` / `.mjs` / `.sh` source files include the Apache-2.0 SPDX copyright header and preserve `LICENSE` / `NOTICE`
 - [ ] Security invariants preserved (`agbr-internal`, loopback gateway, fail-closed SSRF/`--local-ports`/Mode B, `os.OpenRoot`, Playwright lockstep parity)
-- [ ] Updated [README.md](README.md) (and `docs/assets/` diagrams if architecture or flows changed) plus relevant guides (`docs/`, `skills/`) to stay in sync
+- [ ] Updated [README.md](README.md) (and `docs/assets/` screenshots if Live View changed) plus relevant guides (`docs/`, `skills/`) to stay in sync
