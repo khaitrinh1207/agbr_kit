@@ -5,7 +5,7 @@ export const BROWSER_EXECUTE_DESCRIPTION = `Run async JS/TS against remote Chrom
 Targets: "css", {css,nth}, {ref}, {role,name}, {label}, {text}, {within,target}, {frame,target}. Match one element, or read many with allTexts. Prefer semantic targets.
 Chain steps: await browser.openLink("Tutorial"); return browser.read({query:["CREATE TABLE"]})
 Results are plain data. New tab: const p=browser.waitForPopup(); await browser.click(t); await p; // browser.* now acts on the new tab; p.title() fails
-Forms: fill, read values back, stop if one differs, submit, then return browser.text("body"), not just a heading.
+Forms: fill, read values back, stop if one differs, submit, then return browser.text("body",{pierce:true}).
 If an error lists actionsAlreadyRun, check the page; never resend them.
 browser methods:
 - openLink(goal): follow the best link; links(goal): ranked [{text,url}]
@@ -143,7 +143,8 @@ interface BrowserInspect {
   read(opts?: { selector?: Target; heading?: string; query?: string; offset?: number; maxChars?: number }): Promise<{ found: boolean; source: "page" | "heading" | "query" | "none"; text: string; nextOffset: number | null; headings?: string[]; links?: Link[] }>;
   // 1-8 queries in one call. found: all of them matched. maxChars applies to each passage (default 400).
   read(opts: { query: string[]; selector?: Target; heading?: string; maxChars?: number }): Promise<{ found: boolean; source: "page" | "heading"; passages: { query: string; found: boolean; text: string }[]; headings?: string[]; links?: Link[] }>;
-  text(target?: Target, opts?: { maxChars?: number }): Promise<string>;
+  // pierce: true includes visible text from open shadow roots and slots within the target. Default: native innerText.
+  text(target?: Target, opts?: { maxChars?: number; pierce?: boolean }): Promise<string>;
   html(target?: Target, opts?: { maxChars?: number }): Promise<string>;
   value(target: Target): Promise<string>;
   attr(target: Target, name: string): Promise<string | null>;
@@ -156,6 +157,9 @@ interface BrowserInspect {
   isDisabled(target: Target, opts?: { timeout?: number }): Promise<boolean>;
   isEditable(target: Target, opts?: { timeout?: number }): Promise<boolean>;
   // format="png" for lossless screenshots; save=true|"name.png" stages the image to --download-dir; mask hides dynamic locators.
+  // Unknown options throw. Use target for a crop. For a thumbnail, set remoteOnly: true on browser_execute:
+  // const shot = await browser.screenshot({save:true, attach:false}); return browser.previewFile(shot.download.name,{maxEdge:512});
+  // mouseClick uses viewport coordinates. Do not use thumbnail pixels directly.
   screenshot(opts?: { target?: Target; fullPage?: boolean; format?: "jpeg" | "png"; quality?: number; attach?: boolean; save?: boolean | string; mask?: Target[]; timeout?: number }): Promise<{ attached: boolean; index: number; bytes: number; format: "jpeg" | "png"; download?: DownloadEntry }>;
   // Runs inside Chromium page renderer (or inside an iframe when opts.frame selector is provided), never Node.
   eval<A = unknown, R = unknown>(fnOrExpr: ((arg: A) => R | Promise<R>) | string, arg?: A, opts?: { frame?: string }): Promise<R>;
@@ -208,6 +212,7 @@ interface BrowserTabs {
   files: `// Topic: files
 // Upload workflow (preserves client os.OpenRoot upload jail):
 //   Option A: Call browser_file_upload({ paths: ["invoice.pdf"], target: "#file-input" }) directly.
+//   Both upload methods preserve the sanitized basename. Each upload has its own handle.
 //   Option B: Call browser_file_upload({ paths: ["invoice.pdf"], stageOnly: true }) -> returns { uploadHandles: ["upload-..."] },
 //             then inside browser_execute call: await browser.setInputFiles("#file-input", ["upload-..."]);
 // Download & artifact workflow:

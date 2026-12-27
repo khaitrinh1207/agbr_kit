@@ -242,6 +242,64 @@ function asObj(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 
+const SCREENSHOT_OPTIONS = ["target", "fullPage", "format", "quality", "attach", "save", "mask", "timeout"];
+
+function validateScreenshotOptions(opts) {
+  const unknown = Object.keys(opts).filter(key => !SCREENSHOT_OPTIONS.includes(key));
+  if (!unknown.length) return;
+  const names = unknown.sort().join(", ").slice(0, 200).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, "?");
+  throw new TypeError(`Unknown screenshot options: ${names}. Valid options: ${SCREENSHOT_OPTIONS.join(", ")}`);
+}
+
+// Runs inside the target frame. Follow the composed tree once, replacing hosts and slots in place.
+function readOpenShadowText(root, maxChars) {
+  let text = "";
+  let separator = "";
+  const range = document.createRange();
+  const stack = [root];
+  const lineBreak = () => { if (text) separator = "\n"; };
+  while (stack.length && text.length <= maxChars) {
+    const node = stack.pop();
+    if (node === null) {
+      lineBreak();
+      continue;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      const style = getComputedStyle(node.assignedSlot || node.parentElement || node.getRootNode().host);
+      if (style.visibility !== "visible") continue;
+      range.selectNodeContents(node);
+      if (!range.getClientRects().length) continue;
+      const raw = node.data;
+      const preserve = /^(pre|pre-wrap|break-spaces)$/.test(style.whiteSpace);
+      const value = preserve ? raw : raw.replace(/[\t\n\r ]+/g, " ");
+      if (!preserve && text && !separator && value.startsWith(" ")) separator = " ";
+      const part = preserve ? value : value.trim();
+      if (part) {
+        text += separator + part.slice(0, maxChars + 1 - text.length);
+        separator = "";
+      }
+      if (!preserve && text && !separator && value.endsWith(" ")) separator = " ";
+      continue;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE || node.matches("script,style,template,input,textarea")) continue;
+    const style = getComputedStyle(node);
+    if (style.display === "none" || style.contentVisibility === "hidden") continue;
+    if (node.localName === "br") {
+      if (style.visibility === "visible") lineBreak();
+      continue;
+    }
+    if (!style.display.startsWith("inline") && style.display !== "contents") {
+      lineBreak();
+      stack.push(null);
+    }
+    const children = node instanceof HTMLSlotElement
+      ? node.assignedNodes({ flatten: true })
+      : (node.shadowRoot || node).childNodes;
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
+  return text;
+}
+
 function observeModeOf(method, args) {
   const index = OBSERVE_OPTS_INDEX[method];
   if (index === undefined) return null;
@@ -1397,6 +1455,7 @@ export class CodeModeSession {
 
   async #dispatchOperation(method, args, execCtx) {
     this.#assertOperational(execCtx.signal);
+    if (method === "screenshot") validateScreenshotOptions(asObj(args[0]));
     const detail = formatSafeActionDetail(method, args);
     const action = {
       name: sanitizeLabel(method, 64),
@@ -2107,9 +2166,15 @@ export class CodeModeSession {
       }
       case "text": {
         const opts = asObj(args[1]);
+        if (opts.pierce !== undefined && typeof opts.pierce !== "boolean") {
+          throw new TypeError("text option pierce must be a boolean");
+        }
         const maxChars = clampNumber(opts.maxChars, 100, 128_000, DEFAULT_TEXT_CAP);
         const loc = args[0] ? resolveTargetLocator(page, args[0]) : page.locator("body").first();
-        const raw = String((await loc.innerText({ timeout: DEFAULT_ACTION_TIMEOUT_MS })) || "");
+        const timeout = DEFAULT_ACTION_TIMEOUT_MS;
+        const raw = opts.pierce
+          ? await loc.evaluate(readOpenShadowText, maxChars, { timeout })
+          : String((await loc.innerText({ timeout })) || "");
         return raw.length > maxChars ? `${raw.slice(0, maxChars)}... [truncated]` : raw;
       }
       case "html": {

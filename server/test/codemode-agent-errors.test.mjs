@@ -23,7 +23,7 @@ const SHOP = `<!doctype html><title>Shop</title><h1>Shop</h1>
 
 test("the tool description tells agents how to use a popup and how to submit a form", () => {
   assert.match(BROWSER_EXECUTE_DESCRIPTION, /await p; \/\/ browser\.\* now acts on the new tab; p\.title\(\) fails/);
-  assert.match(BROWSER_EXECUTE_DESCRIPTION, /Forms: fill, read values back, stop if one differs, submit, then return browser\.text\("body"\)/);
+  assert.match(BROWSER_EXECUTE_DESCRIPTION, /Forms: fill, read values back, stop if one differs, submit, then return browser\.text\("body",\{pierce:true\}\)/);
   // tools/list through the stdio bridge must stay under 6,000 bytes (e2e E2E-10); everything except this text takes 4,362.
   const bytes = Buffer.byteLength(JSON.stringify(BROWSER_EXECUTE_DESCRIPTION));
   assert.ok(bytes <= 1_600, `${bytes} bytes`);
@@ -97,6 +97,21 @@ async function withShop(t, fn) {
     await new Promise((resolve) => web.close(resolve));
   }
 }
+
+test("invalid screenshot after click preserves action history", async (t) => {
+  await withShop(t, async ({ run, requests }) => {
+    const out = await run(`
+      await browser.click("#go");
+      await browser.waitForURL(/sent/);
+      return browser.screenshot({scale:0.4});`);
+    assert.equal(out.isError, true);
+    assert.match(JSON.stringify(out), /scale/);
+    assert.deepEqual(out.actionsAlreadyRun, ["click #go"]);
+    assert.equal(requests.filter(url => url.startsWith("/sent")).length, 1);
+    const next = await run('return browser.screenshot({target:"h1",attach:false,format:"png"})');
+    assert.ok(next.result.bytes > 0);
+  });
+});
 
 test("an error after a submit says the submit already ran", async (t) => {
   await withShop(t, async ({ run, base }) => {

@@ -1208,6 +1208,30 @@ test("Real Chromium Code Mode integration: multi-step script, cross-iframe aria-
   }
 });
 
+test("screenshot rejects unknown options before capture", async () => {
+  let captures = 0, saves = 0;
+  const page = {
+    url: () => "about:blank", on() {}, isClosed: () => false,
+    screenshot: async () => { captures++; return Buffer.from("image"); },
+  };
+  const cm = new CodeModeSession({
+    session: { id: "s-shot" },
+    ensureContext: async () => ({ pages: () => [page], on() {} }),
+    files: { commitDownload: async () => { saves++; return {name: "shot.png"}; } },
+  });
+  const ctx = { attachedImages: [], reservedImages: 0, signal: new AbortController().signal, deadlineAt: Date.now() + 5000 };
+  const shot = (opts) => cm.dispatch("screenshot", [opts], ctx);
+  await assert.rejects(shot({ scale: 0.4, bogusOption: "private-value", save: true }), err => {
+    assert.match(err.message, /screenshot.*bogusOption.*scale.*target.*fullPage.*format.*quality.*attach.*save.*mask.*timeout/);
+    assert.doesNotMatch(err.message, /private-value/);
+    return true;
+  });
+  await assert.rejects(shot({ ["bad\n" + "x".repeat(900)]: 1 }), err =>
+    err.message.length < 400 && !err.message.includes("\n"));
+  assert.deepEqual([captures, saves, ctx.reservedImages, ctx.attachedImages.length], [0, 0, 0, 0]);
+  assert.equal((await shot(undefined)).attached, true);
+});
+
 test("CodeModeSession parseTabIndex rejects non-numeric/empty/bool values and remediation covers goto/response/download", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-cm-tab-rem-"));
   const files = new FileStagingStore({ baseDir: tmpDir, readFreeMiB: () => 4096 });

@@ -74,6 +74,44 @@ async function withHarness(t, fn) {
   }
 }
 
+test("text pierces visible open roots on request", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent("<h1>Light</h1><div id=host></div>");
+    await page.locator("#host").evaluate(host => {
+      host.attachShadow({ mode: "open" }).innerHTML = "<p>ShadowText</p>";
+    });
+    assert.equal(await call("text", "body"), "Light");
+    assert.equal(await call("text", "body", { pierce: false }), "Light");
+    assert.equal(await call("text", "body", { pierce: true }), "Light\nShadowText");
+    assert.equal(await call("text", "#host", { pierce: true }), "ShadowText");
+    assert.equal(await call("text", "h1", { pierce: true }), "Light");
+    await assert.rejects(call("text", "body", { pierce: "yes" }), /pierce.*boolean/);
+  });
+});
+
+test("pierced text respects scope slots and cap", async (t) => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent('<div>Outside</div><section><span slot="x">Assigned</span>Unused</section>');
+    await page.locator("section").evaluate(host => {
+      const root = host.attachShadow({ mode: "open" });
+      root.innerHTML = '<slot name="x">Skip</slot><br><slot name="y">Fallback</slot><div id="nested"></div>' +
+        '<span hidden>Hidden</span><span style="visibility:hidden">Invisible</span><input value="Private">' +
+        '<script type="text/plain">Script</script><style>div {color:blue}</style>';
+      root.querySelector("#nested").attachShadow({ mode: "open" }).innerHTML = "<p>Deep <b>text</b>!</p>";
+    });
+    const read = (maxChars) => call("text", "section", { pierce: true, maxChars });
+    assert.equal(await read(), "Assigned\nFallback\nDeep text!");
+    await page.locator("section").evaluate(host => { host.shadowRoot.innerHTML = "Z".repeat(101); });
+    assert.equal(await read(100), "Z".repeat(100) + "... [truncated]");
+    await page.locator("section").evaluate(host => { host.shadowRoot.innerHTML = "Z".repeat(100); });
+    assert.equal(await read(100), "Z".repeat(100));
+    await page.locator("section").evaluate(host => { host.parentElement.style.display = "none"; });
+    assert.equal(await read(), "");
+  });
+});
+
 function fakeSession() {
   const page = { url: () => "about:blank", title: async () => "", on: () => {}, isClosed: () => false };
   const context = { pages: () => [page], newPage: async () => page, on: () => {} };
