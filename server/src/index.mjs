@@ -665,7 +665,10 @@ export function createBrowserServer(options = {}) {
     const clientWs = acceptWebSocket(req, socket, head);
     if (!clientWs) return;
 
-    const streamHandle = attachSessionStream({
+    // A context without an open tab makes the stream dispose itself before attachSessionStream returns.
+    let streamHandle = null;
+    let disposed = false;
+    streamHandle = attachSessionStream({
       clientWs,
       context: session.context,
       viewerId,
@@ -686,6 +689,8 @@ export function createBrowserServer(options = {}) {
           : null,
       getActionHistory: () => session.actionHistory || [],
       onDispose: () => {
+        disposed = true;
+        // Both are null when the stream disposes during attach; the viewer's Takeover still has to end.
         if (session.activeStream === streamHandle) {
           if (session.takeover.active && session.takeover.viewerId === viewerId) {
             // releaseTakeover captures the human page synchronously before stream is removed.
@@ -695,7 +700,7 @@ export function createBrowserServer(options = {}) {
         }
       },
     });
-    session.activeStream = streamHandle;
+    if (!disposed) session.activeStream = streamHandle;
   }
 
   const server = http.createServer((req, res) => {
