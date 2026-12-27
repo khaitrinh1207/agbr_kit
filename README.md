@@ -66,6 +66,10 @@ agbr setup -a
 irm https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.ps1 | iex
 ```
 
+Server setup requires at least **3,584 MiB of detected RAM**. Automatic sizing gives the browser up to 75% of RAM while leaving at least 1,024 MiB for the host. For example, a 4 GiB VM reporting 3,945 MiB gets a 2,921 MiB browser limit. The number of concurrent sessions depends on page load and available resources.
+
+When the first HTTP(S) page loads, the server stops counting that session's temporary startup reserve and checks whether queued sessions can start. The tab stays open. [Admission and memory sizing](docs/architecture.md#server-setup-and-client-registration) explain the fallback for slow pages.
+
 `install.sh` installs the CLI into `~/.local/bin` (or `/usr/local/bin` if already writable) without `sudo`. `agbr setup -a` runs non-root by default using `~/.agbr/server` — working seamlessly with `docker`-group users, macOS Docker Desktop/OrbStack/Colima, and Linux **Rootless Docker** (`AGBR_GATEWAY_UID=0`). On a blank Linux VPS without Docker yet, `setup -a` invokes `sudo` **once** to install Docker Engine + Compose v2 and add your user to `docker`, then completes in the same run (no re-login required). *(Root / cloud-init deployments continue to use `/var/lib/agbr`; see [`deploy/examples/`](deploy/examples/) for systemd, Caddy, Nginx, cloud-init, and Helm templates.)*
 
 Setup finishes after the server health check. Store a newly issued key securely when
@@ -173,7 +177,18 @@ browser image when upgrading. Source-only Linux installations need `python3` and
 `poppler-utils` in the server environment. Clients need neither package.
 See [preview limits and examples](skills/agbr-kit-mcp/SKILL.md#remote-file-previews).
 
+Read long pages with `browser.read({ heading: "Installation", maxChars: 800 })` and continue
+with `offset: nextOffset` until it returns null. For a crowded menu, use
+`browser.find("Documentation", { role: "link", preferExact: true, offset: 0 })`.
+Follow links by goal instead of position: `await browser.openLink("Querying a Table")` opens the link whose
+label or path contains every goal word, and `browser.links("install guide")` returns the ranked candidates.
+Check several phrases at once with `browser.read({ query: ["CREATE TABLE", "SELECT"] })`. When a call
+returns the same result as an earlier call on that page, the response carries a `repeat` notice.
+A script that fails after it clicked or typed reports `actionsAlreadyRun` with the current page, so the agent does not
+submit twice. A target that matches several elements is refused with the list of matches; add `nth` to pick one.
+Guest scripts also have `URL` and `URLSearchParams`.
 Use `browser.steps()` inside `browser_execute` to verify a short sequence without another model turn.
+The `select` step checks the selected value and `expect` checks the current trimmed text.
 For example, `return browser.steps([["fill", "#item", "Mouse"], ["click", "main button", "#qty", "1"]])`
 checks the field and requires an existing counter to change to 1. On uncertainty, inspect the
 current state before retrying. See the [workflow guide](skills/agbr-kit-mcp/SKILL.md#verified-batches).

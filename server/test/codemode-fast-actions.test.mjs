@@ -403,6 +403,51 @@ test("guest steps verify changes, stop on uncertainty and preserve the RPC budge
   } finally { await executor.close(); }
 });
 
+test("read scopes heading content, pages long text and finds late links without replay", async t => {
+  await withHarness(t, async ({ call, context }) => {
+    const page = context.pages()[0];
+    await page.setContent('<nav><a href="#toc">Panic</a></nav>' +
+      '<a href="#x">HTML Links intro</a>'.repeat(350) + '<a href="#y">HTML Links</a>' +
+      '<h2>Panic</h2><p>Stack unwind ' + 'z'.repeat(300) + '</p><h3>Details</h3><p>Last marker</p>' +
+      '<p style="display:none">Excluded hidden</p><h2>Recover</h2><p>Excluded</p>');
+    const first = await call("read", { heading: "panic", maxChars: 120 });
+    assert.equal(first.nextOffset, 120);
+    assert.match(first.text, /Stack unwind/);
+    const last = await call("read", { heading: "panic", offset: first.nextOffset });
+    assert.match(last.text, /Last marker/);
+    assert.doesNotMatch(last.text, /Excluded/);
+    assert.equal(last.nextOffset, null);
+    assert.equal((await call("read", { heading: "Panic", query: "Excluded" })).found, false);
+    assert.equal((await call("read", { heading: "absent" })).found, false);
+    assert.match((await call("read", { heading: "missing", query: "Last marker", maxChars: 100 })).text, /Last marker/);
+    assert.equal((await call("read", { query: "no such content" })).found, false);
+    assert.equal((await call("find", "HTML Links", { role: "link", offset: 350 })).matches[0].name, "HTML Links");
+    assert.equal((await call("find", "HTML Links", { role: "link", preferExact: true, maxResults: 1 })).matches[0].name, "HTML Links");
+  });
+});
+
+test("steps verify the selected value and stop on a failed text assertion", async t => {
+  await withHarness(t, async ({ cm, execCtx, context }) => {
+    const page = context.pages()[0];
+    await page.setContent('<select><option value="1">One</option><option value="2">Two</option></select><output>Ready</output><input>');
+    const executor = new CodeModeExecutor({ maxWorkers: 1 });
+    const run = code => executor.execute({ code, methods: SDK_METHODS,
+      dispatchRpc: (method, args) => cm.dispatch(method, args, execCtx) });
+    try {
+      await page.evaluate(() => document.querySelector("select").onchange = () => {
+        setTimeout(() => document.querySelector("output").textContent = "Updated", 90);
+      });
+      const out = await run('return browser.steps([["select","select","2"],["expect","output","Updated"]])');
+      assert.equal(out.result.verified, 2);
+      assert.equal(await page.inputValue("select"), "2");
+      await assert.rejects(run('return browser.steps([["expect","output","wrong"],["fill","input","bad"]])'), /unverified/);
+      assert.equal(await page.inputValue("input"), "");
+      await page.evaluate(() => document.querySelector("select").onchange = e => { e.target.value = "2"; });
+      await assert.rejects(run('return browser.steps([["select","select","1"]])'), /unverified/);
+    } finally { await executor.close(); }
+  });
+});
+
 test("guest steps stop after a no-op, verify nested forms and return a compact change", async (t) => {
   await withHarness(t, async ({ cm, execCtx, context }) => {
     const page = context.pages()[0];

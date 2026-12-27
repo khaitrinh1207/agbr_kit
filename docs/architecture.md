@@ -8,6 +8,22 @@ active key. The MCP host starts the stdio plugin from its own JSON or TOML entry
 Registration is independent of setup and does not require pairing or a client daemon.
 See the [client examples](../README.md#2-register-the-mcp-plugin-in-your-ai-client).
 
+Setup checks detected memory against the sum of the browser minimum (2,560 MiB)
+and the host reserve (1,024 MiB). It sizes the browser to the smaller of 75% of
+detected memory and the memory left after that reserve. Manual limits must also
+leave the reserve intact. This is a sizing rule, not a guaranteed session count.
+The browser pool can assign more contexts per worker than its packing target.
+Admission checks the current working set plus temporary startup reservations,
+shared memory pressure and staging disk space before granting a session slot.
+
+Each new slot temporarily adds 250 MiB to the measured working set for admission
+decisions. The first HTTP(S) page load in the current browser context removes
+that slot's reservation and rechecks the queue against live resource usage.
+Blank pages do not count. If the page never loads, the reservation expires after
+`STARTUP_RESERVE_MS` (20 seconds by default). Closing the session also clears it.
+This accounting change neither closes tabs nor frees memory held by Chromium.
+An application can still allocate more memory after the load event.
+
 Release builds select the browser `runtime` target with full Chromium. The `test`
 target adds Playwright's headless shell. A sandboxed runtime check exercises a real
 click and PDF generation with all container capabilities dropped. Document previews
@@ -80,6 +96,12 @@ With `remoteOnly: true`, the stdio client receives originals only on explicit ex
 - **Code Mode Engine (`codemode/`):** Default `MCP_TOOL_MODE=code` exposes `browser_execute`, `browser_docs`, `browser_file_upload`, and `browser_wait_for_release`. Guest JS/TS executes inside **QuickJS-NG WASM** hosted in an elastic `worker_threads` pool (`clamp(cpus, 2, 4)`):
   - `32 MiB` QuickJS heap cap, slice-accurate `2 s` guest CPU budget (paused across `await`), `200` RPC ops/call, `1 MiB` arg cap, `32 KiB` default compacted JSON cap (up to `256 KiB`).
   - Cross-iframe `aria-ref=` and chained `{ within, filter }` targets, route interception (`mockRoute`/`abortRoute`/`modifyRoute`), `storageState()`, `pdf()`, `startTracing()`/`stopTracing()`, device/media/geolocation emulation, `waitForPopup()`, queued `handleDialog()`, `dragAndDrop()`, additive-permission `clipboardRead()`/`clipboardWrite()`, opaque session-scoped upload handles, human-verification detection (`challenge.mjs`: `goto`/`reload` `challenge` field and `detectChallenge()`, read-only — it never interacts with a challenge), read-only `fingerprint()` diagnostics (`fingerprint.mjs`), automatic download flush before `X-AGBR-Downloads`, mid-script abort (`< 150 ms` grace) on Takeover, and automatic worker recycling (100 runs, 30 min idle, CPU interrupt, OOM, or abort).
+  - Code Mode reads text in the renderer with `browser.read()` (1,200 characters by default, 100–16,000 per page). Heading scope ends at the next peer or higher heading. A missing heading can fall back to a supplied query. Search offsets apply after matching and optional exact-name ranking. Verified batches read back select values and stop on failed text expectations without replaying writes.
+  - Goal navigation (`snapshot-tools.mjs`): `browser.links(goal)` collects visible `http(s)` links in the renderer (up to 5,000, URLs up to 2,048 characters) and ranks them on the server by exact label, full coverage of the goal words, then rarity-weighted matches in the label, URL path and section heading. `browser.openLink(goal)` navigates only to a link that covers every goal word. It refuses links whose label or URL names a state change (English and Vietnamese word list) unless the goal names it; this guard reduces accidents and is not a security boundary.
+  - Repeat notice (`repeat-tracker.mjs`): `browser_execute` adds `repeat` when the page URL, result, logs and size limit equal one of the last 64 results of the session. Results under 200 characters, and calls that also deliver an image, a download or a takeover report, are never flagged. The tracker stores SHA-256 digests only.
+  - Failed scripts: input calls (click, fill, type, press, select, check, drag, upload) are recorded per `browser_execute`. If the script then fails, the error adds `actionsAlreadyRun` (method and target, never the typed value; the last 10), `next`, `url` and `title`. An action that failed or was cut off after it was sent is marked "may have run"; input that Playwright rejected before sending is left out. Input sent by code inside `browser.eval()` is not recorded. Typed text is removed from Playwright's error log. Calls with `actionReceipt: true` return the receipt instead.
+  - Ambiguous targets: a call whose target matches several elements still fails, and the error lists up to 8 matches with their `nth`, text or requested attribute. Values of form fields are never listed.
+  - Guest `URL` and `URLSearchParams` (`guest-url.mjs`): the guest classes hold plain data and call Node's parser through one host function (64 KiB request cap). They give no network access.
 - **Classic Mode (`mcp-host.mjs`):** `/mcp?mode=classic` or `MCP_TOOL_MODE=classic` delegates directly to `@playwright/mcp@0.0.87` over `StreamableHTTPServerTransport`.
 - **Admission Control (`admission.mjs`):** Measures cgroup v2 working set (`memory.current - inactive_file + shmem`, cgroup v1 / `os.totalmem()` fallback), `/dev/shm` usage, and `/run/agbr-files` free space (`>= 1 GiB`), with a `20 s` / `250 MiB` startup reservation and bounded FIFO queue (`MAX_QUEUE=16`, `30 s` timeout).
 - **Elastic WorkerPool (`pool.mjs`):** Launches Chromium directly with `ignoreDefaultArgs: ["--disable-dev-shm-usage"]`, `proxy: { server: "http://per-context", bypass: "<-loopback>" }`, Playwright 1.66.0 lockstep flags enabling native `HttpsUpgrades` plus `AGBR_DISABLED_FEATURES` (`AcceptCHFrame`, so Google/YouTube load behind the authenticated per-context proxy), child `oom_score_adj=+600`, `MAX_PAGES_PER_SESSION=8`, staggered recycling, and an open-fd `/dev/shm` segment reaper.

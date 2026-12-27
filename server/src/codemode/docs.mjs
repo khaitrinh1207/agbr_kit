@@ -1,17 +1,23 @@
 // Copyright 2026 Khai Trinh
 // SPDX-License-Identifier: Apache-2.0
 
-export const BROWSER_EXECUTE_DESCRIPTION = `Run async JS/TS in isolated QuickJS against remote Chromium. Batch browser calls and return compact data.
-Targets: CSS, {ref}, {role,name}, {label}, {text}, {within,target}, {frame,target}. Prefer semantic targets. Use browser_docs for signatures.
+export const BROWSER_EXECUTE_DESCRIPTION = `Run async JS/TS against remote Chromium. Batch browser calls; return compact data. browser_docs has signatures and rarer methods.
+Targets: "css", {css,nth}, {ref}, {role,name}, {label}, {text}, {within,target}, {frame,target}. Match one element, or read many with allTexts. Prefer semantic targets.
+Chain steps: await browser.openLink("Tutorial"); return browser.read({query:["CREATE TABLE"]})
+Results are plain data. New tab: const p=browser.waitForPopup(); await browser.click(t); await p; // browser.* now acts on the new tab; p.title() fails
+Forms: fill, read values back, stop if one differs, submit, then return browser.text("body"), not just a heading.
+If an error lists actionsAlreadyRun, check the page; never resend them.
 browser methods:
-- steps: verified batch (topic interaction)
-- goto, reload, back, forward, url, title, setViewport, detectChallenge, fingerprint
-- find, snapshot({interactive:true}), text, html, value, attr, allTexts, allAttrs, boundingBox, count, isVisible, isChecked, isDisabled, isEditable
-- click, dblclick, fill, type, clear, focus, select, check, hover, press, scroll, dragAndDrop, mouseClick, mouseMove, clipboardRead, clipboardWrite
-- waitFor, waitForLoadState, waitForURL, waitForText, waitForResponse, waitForPopup, sleep, eval(fn,arg?,{frame?})
-- screenshot, pdf, setInputFiles, downloads, waitForDownload, saveResponseBody, previewFile, exportFile
-- console, network, websockets, dialogs, clearDiagnostics, mockRoute, abortRoute, modifyRoute, unroute, routes, setExtraHTTPHeaders, setOffline, startTracing, stopTracing, metrics
-- tabs, newTab, switchTab, closeTab, cookies, addCookies, clearCookies, storageState, emulateMedia, setGeolocation, grantPermissions, clearPermissions, handleDialog, setSessionName, resetContext`;
+- openLink(goal): follow the best link; links(goal): ranked [{text,url}]
+- read({heading?,query?}): section or passages; a miss lists headings and links
+- steps: verified batch
+- goto, reload, back, url, title, setViewport, detectChallenge
+- find, snapshot({interactive:true}), text, html, value, attr, allTexts, allAttrs, count, isVisible, isChecked, isDisabled
+- click, fill, type, clear, select, check, hover, press, scroll, dragAndDrop, mouseClick
+- waitFor, waitForLoadState, waitForURL, waitForText, waitForResponse, waitForPopup, waitForDownload, sleep, eval(fn,arg?,{frame?})
+- screenshot, pdf, setInputFiles, downloads, previewFile, exportFile
+- console, network, websockets, mockRoute, abortRoute
+- tabs, newTab, switchTab, closeTab, cookies, storageState, handleDialog, emulateMedia, resetContext`;
 
 const DOC_SECTIONS = Object.freeze({
   navigation: `// Topic: navigation
@@ -22,8 +28,15 @@ const DOC_SECTIONS = Object.freeze({
 type Challenge = { kind: "cloudflare" | "cloudflare_blocked" | "duckduckgo" | "google_sorry" | "recaptcha" | "hcaptcha" | "turnstile"; blocking: boolean; handoff: boolean; hint: string };
 // observe (see topic "interaction"): "interactive" or "diff" adds \`elements\`, the controls in view, so no snapshot is needed after goto.
 // timedOut: the new page never reached waitUntil but a blocking challenge is showing; hand off instead of retrying the goto.
+type Link = { text: string; url: string; section: string }; // section: the heading above the link
 interface BrowserNav {
   goto(url: string, opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number; observe?: Observe }): Promise<{ url: string; status: number | null; title: string; challenge?: Challenge; timedOut?: true } & Partial<Observed>>;
+  // Visible http(s) links, best match for the goal first (label, then URL path and section heading); page order without a goal.
+  links(goal?: string, opts?: { selector?: Target; maxResults?: number }): Promise<Link[]>;
+  // goto() the best link whose label or path contains every goal word (whole words or plurals), in the same tab.
+  // Otherwise throws with the closest links; pick one and goto() its url.
+  // Skips links that name a state change (delete, log out, buy...) unless the goal names it. alternatives: other full matches.
+  openLink(goal: string, opts?: { selector?: Target; waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; status: number | null; title: string; link: Link; alternatives?: { text: string; url: string }[]; challenge?: Challenge; timedOut?: true }>;
   reload(opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle"; timeout?: number }): Promise<{ url: string; title: string; challenge?: Challenge; timedOut?: true }>;
   detectChallenge(): Promise<Challenge | null>; // Re-check the current page, e.g. after a click or form submit
   // Facts the page can see (UA, webdriver, languages, timezone, locale, WebGL renderer, screen) plus notes on config
@@ -45,7 +58,7 @@ type TextPattern = string | RegExp;
 type TargetFilter = { hasText?: TextPattern; hasNotText?: TextPattern; has?: Target; hasNot?: Target; nth?: number };
 type Target =
   | string // CSS or Playwright selector (e.g. "#submit", "text=Save")
-  | ({ selector: string } & TargetFilter)
+  | ({ selector: string } & TargetFilter) // { css: string } means the same
   | ({ ref: string } & TargetFilter) // Ref from browser.find() / snapshot() / observe / error Candidates, incl. cross-iframe refs like "f1e2"
   | ({ role: string; name?: TextPattern; exact?: boolean } & TargetFilter)
   | ({ label: TextPattern; exact?: boolean } & TargetFilter)
@@ -53,10 +66,13 @@ type Target =
   | ({ testId: TextPattern } & TargetFilter)
   | ({ text: TextPattern; exact?: boolean } & TargetFilter)
   | { within: Target; target: Target; nth?: number } // Chained scoping inside a container locator
-  | { frame: string; target: Target };
+  | { frame: string; target: Target; nth?: number }; // { frame: "#editor", css: "p" } means the same
 
 type KeyModifier = "Alt" | "Control" | "ControlOrMeta" | "Meta" | "Shift";
 
+// A target must match one element. Otherwise the call fails and lists the matches ("nth 0: ..."): add nth or narrow the target.
+// When a script fails after input was sent, the error has actionsAlreadyRun, url and title. Those actions are not undone:
+// check the page and continue from there instead of running the script again. Input sent by browser.eval() code is not listed.
 // For duplicate controls, scope by the intended item before acting, e.g.
 // await browser.click({ within: "main", target: { role: "button", name: "Add" } }, { observe: "diff" });
 // Verify the item and quantity against the prior cart. A dispatched click alone proves no outcome.
@@ -78,7 +94,7 @@ interface BrowserInteract {
   // Sequential, 1–32 tuples. Stops on first failure. Each underlying operation counts toward the RPC limit.
   // Click requires existing status text to change to the expected trimmed string. No automatic replay.
   // Optional final inspect returns text, or attaches a cropped screenshot for an empty region.
-  steps(plan: (["fill", Target, string] | ["check", Target, boolean] | ["click", Target, Target, string] | ["inspect", Target])[], opts?: { diff?: boolean }): Promise<{ verified: number; changes?: [number,string,string][]; text?: string; image?: number }>;
+  steps(plan: (["fill" | "select" | "expect", Target, string] | ["check", Target, boolean] | ["click", Target, Target, string] | ["inspect", Target])[], opts?: { diff?: boolean }): Promise<{ verified: number; changes?: [number,string,string][]; text?: string; image?: number }>;
   click(target: Target, opts?: ActOpts & { observe?: Observe; button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: KeyModifier[]; position?: { x: number; y: number }; delay?: number; force?: boolean }): Promise<{ ok: true } | Observed>;
   dblclick(target: Target, opts?: ActOpts & { observe?: Observe; button?: "left" | "right" | "middle"; modifiers?: KeyModifier[]; position?: { x: number; y: number }; delay?: number; force?: boolean }): Promise<{ ok: true } | Observed>;
   fill(target: Target, value: string, opts?: ActOpts & { observe?: Observe }): Promise<{ ok: true } | Observed>;
@@ -121,7 +137,12 @@ interface BrowserInspect {
   // Text inside an editable region WITHOUT role=textbox (bare contenteditable) shows like any page text, as in snapshot().
   snapshot(opts?: { selector?: Target; maxChars?: number; depth?: number; interactive?: boolean; viewport?: boolean; collapse?: boolean; maxItems?: number; diff?: boolean }): Promise<string>;
   // Search names and visible text (case-insensitive substring or RegExp); far cheaper than reading a full snapshot.
-  find(query: string | RegExp, opts?: { role?: string; selector?: Target; maxResults?: number }): Promise<{ total: number; matches: Array<{ ref: string; role: string; name: string; text?: string; path: string }> }>;
+  find(query: string | RegExp, opts?: { role?: string; selector?: Target; maxResults?: number; offset?: number; preferExact?: boolean }): Promise<{ total: number; matches: Array<{ ref: string; role: string; name: string; text?: string; path: string }> }>;
+  // Read a section or a passage. Missing heading with query falls back to page search. Reuse the same options with nextOffset.
+  // A miss adds the page's headings and up to 3 matching links.
+  read(opts?: { selector?: Target; heading?: string; query?: string; offset?: number; maxChars?: number }): Promise<{ found: boolean; source: "page" | "heading" | "query" | "none"; text: string; nextOffset: number | null; headings?: string[]; links?: Link[] }>;
+  // 1-8 queries in one call. found: all of them matched. maxChars applies to each passage (default 400).
+  read(opts: { query: string[]; selector?: Target; heading?: string; maxChars?: number }): Promise<{ found: boolean; source: "page" | "heading"; passages: { query: string; found: boolean; text: string }[]; headings?: string[]; links?: Link[] }>;
   text(target?: Target, opts?: { maxChars?: number }): Promise<string>;
   html(target?: Target, opts?: { maxChars?: number }): Promise<string>;
   value(target: Target): Promise<string>;

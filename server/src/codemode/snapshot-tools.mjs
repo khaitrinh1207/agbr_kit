@@ -38,6 +38,7 @@ export const DEFAULT_MAX_ITEMS = 200;
 export const DEFAULT_MAX_DIFF_LINES = 40;
 export const DEFAULT_MAX_CANDIDATES = 8;
 export const DEFAULT_MAX_FIND_RESULTS = 10;
+export const DEFAULT_MAX_LINKS = 8;
 export const MAX_FIND_RESULTS = 50;
 
 function isNode(value) {
@@ -206,13 +207,19 @@ function textMatcher(query) {
   return (value) => Boolean(value) && value.toLowerCase().includes(needle);
 }
 
-export function findElements(entries, query, { role = "", maxResults = DEFAULT_MAX_FIND_RESULTS } = {}) {
+export function findElements(entries, query, { role = "", maxResults = DEFAULT_MAX_FIND_RESULTS, offset = 0, preferExact = false } = {}) {
   const matches = textMatcher(query);
   const hits = entries.filter((entry) => (!role || entry.role === role) && (matches(entry.name) || matches(entry.text)));
+  if (preferExact && typeof query === "string") {
+    const needle = query.trim().toLowerCase();
+    const exact = e => (e.name || e.text || "").trim().toLowerCase() === needle;
+    hits.sort((a, b) => Number(exact(b)) - Number(exact(a)));
+  }
+  const start = Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
   const limit = Math.min(MAX_FIND_RESULTS, Math.max(1, Math.trunc(Number(maxResults)) || DEFAULT_MAX_FIND_RESULTS));
   return {
     total: hits.length,
-    matches: hits.slice(0, limit).map((entry) => ({
+    matches: hits.slice(start, start + limit).map((entry) => ({
       ref: entry.ref,
       role: entry.role,
       name: entry.name,
@@ -220,6 +227,79 @@ export function findElements(entries, query, { role = "", maxResults = DEFAULT_M
       path: entry.path,
     })),
   };
+}
+
+// Function words say nothing about a goal, yet they are rare in link labels and would otherwise score high.
+const GOAL_STOPWORDS = new Set(["a", "an", "and", "at", "by", "for", "from", "in", "into", "of", "on", "or", "the", "to", "with"]);
+const UNSEGMENTED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
+const FULL_MATCH = 0.9;
+
+// Version numbers ("2.5") and one-letter names with a symbol ("C++", "C#") stay whole.
+function wordsOf(text) {
+  return String(text).normalize("NFC").toLowerCase()
+    .match(/\p{N}+(?:\.\p{N}+)+|(?<![\p{L}\p{M}\p{N}])\p{L}[+#]+|[\p{L}\p{M}\p{N}]+/gu) || [];
+}
+
+function goalTerms(goal) {
+  const words = [...new Set(wordsOf(goal))];
+  const terms = words.filter((word) => !GOAL_STOPWORDS.has(word));
+  return terms.length ? terms : words;
+}
+
+// "table" ~ "tables", but not "new" ~ "news".
+function isPluralPair(a, b) {
+  const [short, long] = a.length < b.length ? [a, b] : [b, a];
+  return short.length > MIN_TERM_LENGTH && long === `${short}s`;
+}
+
+// 1 exact, 0.9 plural, 0.6 longer form ("java" ~ "javascript"), 0.4 shared beginning ("querying" ~ "queries"), 0 none.
+function termStrength(term, words) {
+  if (words.includes(term)) return 1;
+  if (words.some((word) => isPluralPair(term, word))) return FULL_MATCH;
+  if (UNSEGMENTED_SCRIPT.test(term) && words.some((word) => word.includes(term))) return FULL_MATCH;
+  if (term.length >= MIN_TERM_LENGTH && words.some((word) => word.startsWith(term))) return 0.6;
+  return term.length >= 5 && words.some((word) => word.startsWith(term.slice(0, 4))) ? 0.4 : 0;
+}
+
+function urlWords(url) {
+  try {
+    return wordsOf(decodeURIComponent(new URL(url).pathname));
+  } catch {
+    return wordsOf(url);
+  }
+}
+
+/** Links that match the goal, best first. `covers`: the label or URL path contains every goal word. */
+export function scoreLinks(links, goal) {
+  const terms = goalTerms(goal);
+  const exactLabel = wordsOf(goal).join(" ");
+  const items = links.map((link, index) => {
+    const label = wordsOf(link.text);
+    const [text, path, section] = [label, urlWords(link.url), wordsOf(link.section)].map((words) =>
+      terms.map((term) => termStrength(term, words))
+    );
+    return {
+      link,
+      index,
+      exact: exactLabel !== "" && label.join(" ") === exactLabel,
+      covers: terms.length > 0 && terms.every((_, i) => Math.max(text[i], path[i]) >= FULL_MATCH),
+      strengths: terms.map((_, i) => text[i] * 3 + path[i] + section[i] / 2),
+    };
+  });
+  // Words found on few links identify the target; words on every link do not.
+  const weights = terms.map((_, i) => 1 + Math.log((items.length + 1) / (items.filter((item) => item.strengths[i] > 0).length + 1)));
+  const seenUrls = new Set();
+  return items
+    .map((item) => ({ ...item, score: item.strengths.reduce((sum, strength, i) => sum + strength * weights[i], 0) }))
+    .filter((item) => terms.length === 0 || item.score > 0)
+    .sort((a, b) => b.exact - a.exact || b.covers - a.covers || b.score - a.score
+      || (terms.length ? a.link.text.length - b.link.text.length : 0) || a.index - b.index)
+    .filter(({ link }) => !seenUrls.has(link.url) && seenUrls.add(link.url));
+}
+
+export function rankLinks(links, goal, { maxResults = DEFAULT_MAX_LINKS } = {}) {
+  const limit = Math.min(MAX_FIND_RESULTS, Math.max(1, Math.trunc(Number(maxResults)) || DEFAULT_MAX_LINKS));
+  return scoreLinks(links, goal).slice(0, limit).map((item) => item.link);
 }
 
 export function elementStateMap(entries) {
@@ -258,7 +338,7 @@ function targetHints(target) {
   if (target.target && (target.frame || target.within)) return targetHints(target.target);
   const patterns = [];
   const terms = [];
-  for (const key of ["name", "label", "placeholder", "text", "testId", "selector", "hasText"]) {
+  for (const key of ["name", "label", "placeholder", "text", "testId", "selector", "css", "hasText"]) {
     const value = target[key];
     const re = toRegExp(value);
     if (re) patterns.push(re);

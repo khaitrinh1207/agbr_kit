@@ -10,6 +10,7 @@ import { BROWSER_EXECUTE_DESCRIPTION, DOC_TOPICS, searchBrowserDocs } from "./do
 import { acquireExecuteLease } from "./writer-lease.mjs";
 import { openWriterFence, observeRawOperation, untilAbort, toolBudget } from "./execution-lifetime.mjs";
 import { trackActionReceipt } from "./action-receipt.mjs";
+import { REPEAT_NOTICE, RepeatTracker } from "./repeat-tracker.mjs";
 import { CodeModeSession, SDK_METHODS } from "./sdk.mjs";
 
 const require = createRequire(import.meta.url);
@@ -262,10 +263,17 @@ export function compactJsonPayload(payload, requestedMaxBytes = DEFAULT_RESULT_C
   if (originalBytes <= cap) {
     return full;
   }
+  if (payload.repeat) {
+    const { repeat, ...rest } = payload;
+    const withoutNotice = JSON.stringify(rest);
+    if (Buffer.byteLength(withoutNotice, "utf8") <= cap) return withoutNotice;
+  }
 
   const previewSource = JSON.stringify(payload.result ?? null) || "null";
   const trimmedLogs = Array.isArray(payload.logs) ? payload.logs.slice(-20) : [];
   const envelope = {
+    // A tiny cap leaves no room for advice.
+    ...(payload.repeat && cap >= 4096 ? { repeat: payload.repeat } : {}),
     resultPreview: "",
     truncated: true,
     originalBytes,
@@ -318,6 +326,13 @@ function remediationForToolError(message) {
   const msg = String(message || "");
   if (/Execution context was destroyed|Cannot find context with specified id/i.test(msg)) {
     return "Page navigated while eval or action ran. Wait for navigation to settle via browser.waitForURL() or browser.waitForLoadState('domcontentloaded') before calling browser.eval().";
+  }
+  if (/Timeout/i.test(msg) && /waiting for event\s+["']popup["']/i.test(msg)) {
+    return "No new tab opened while waiting. Start the wait before the click: const popup = browser.waitForPopup(); await browser.click(target); await popup; If the tab opened earlier, use browser.tabs() and browser.switchTab().";
+  }
+  // Only errors of the guest script itself; code inside browser.eval() reports "page.evaluate: ...".
+  if (/^(?:TypeError: not a function|ReferenceError: (?:page|context) is not defined)/.test(msg)) {
+    return "browser.* calls return plain data, not Playwright Page or Locator objects, and there is no `page`. Call browser.* methods directly (after waitForPopup() or newTab() the new tab is already active); browser_docs lists them.";
   }
   if (/strict mode violation/i.test(msg)) {
     return "Locator matched multiple elements. Narrow the target or pass { nth: 0 } (e.g. { role: 'button', name: /Save/i, nth: 0 }).";
@@ -384,6 +399,22 @@ function formatToolError(err) {
   };
 }
 
+const MAX_REPORTED_ACTIONS = 10;
+
+// A script that fails halfway keeps its effects. Without this list an agent repeats the whole script and submits twice.
+function describeActions(recorded) {
+  const actions = recorded.filter(({ state }) => state !== "waiting");
+  if (!actions.length) return null;
+  const earlier = actions.length - MAX_REPORTED_ACTIONS;
+  return {
+    actionsAlreadyRun: [
+      ...(earlier > 0 ? [`${earlier} earlier actions`] : []),
+      ...actions.slice(-MAX_REPORTED_ACTIONS).map(({ label, state }) => (state === "done" ? label : `${label} (interrupted; may have run)`)),
+    ],
+    next: "Do not repeat these actions. Check the current page first, then continue from there.",
+  };
+}
+
 export function createCodeModeServer({
   session,
   ensureContext,
@@ -416,8 +447,9 @@ export function createCodeModeServer({
     recordAction,
     journalBegin,
   });
+  const repeats = new RepeatTracker();
   if (session && typeof session === "object") {
-    session.flushDownloads = (timeoutMs) => cmSession.flushDownloads(timeoutMs);
+    session.flushDownloads =(timeoutMs) => cmSession.flushDownloads(timeoutMs);
     session.codeModeSession = cmSession;
   }
 
@@ -512,7 +544,7 @@ export function createCodeModeServer({
         remediation:"Inspect current state before retrying any action.",
       })),effectiveTimeoutMs);
       clock.unref?.();
-      const execCtx={signal,deadline,attachedImages:[],reservedImages:0,previewRenderer:{}};
+      const execCtx={signal,deadline,attachedImages:[],reservedImages:0,previewRenderer:{},actions:[]};
       if (args.remoteOnly === true) execCtx.exports = new Map();
       const dispatchRpc=(method,rpcArgs)=>observeRawOperation(cmSession.dispatch(method,rpcArgs,execCtx),signal);
       const receipt=args.actionReceipt===true?trackActionReceipt(dispatchRpc,SDK_METHODS,signal):null;
@@ -554,8 +586,12 @@ export function createCodeModeServer({
           ackPendingTakeoverSummary(pendingHumanTakeover.takeoverId);
         }
 
+        // The size limit is part of the key: asking again with a larger maxBytes does return more.
+        const seenBefore = repeats.seen(pageMeta.url, JSON.stringify([effectiveMaxBytes, execOut.result ?? null, execOut.logs || []]));
+        const hasOtherNews = attachHumanTakeover || newDownloads.length > 0 || execCtx.attachedImages.length > 0;
         const text = compactJsonPayload(
           {
+            ...(seenBefore && !hasOtherNews ? { repeat: REPEAT_NOTICE } : {}),
             result: execOut.result ?? null,
             logs: execOut.logs || [],
             url: pageMeta.url,
@@ -576,17 +612,20 @@ export function createCodeModeServer({
           message:"Execution interrupted; inspect current state before retrying.",
           actionReceipt:receipt.snapshot(),
         })}]}:formatToolError(err);
-        if (!receipt && canDeliverHumanTakeover() && errResp?.content?.[0]?.text) {
-          if (useDeferredAck && typeof ackPendingTakeoverSummary === "function") {
-            ackPendingTakeoverSummary(pendingHumanTakeover.takeoverId);
-          }
-          try {
-            const parsed = JSON.parse(errResp.content[0].text);
-            parsed.humanTakeover = pendingHumanTakeover;
-            errResp.content[0].text = JSON.stringify(parsed);
-          } catch {
-            /* ignore */
-          }
+        const ran = receipt ? null : describeActions(execCtx.actions);
+        const attachHumanTakeover = !receipt && canDeliverHumanTakeover();
+        if (attachHumanTakeover && useDeferredAck && typeof ackPendingTakeoverSummary === "function") {
+          ackPendingTakeoverSummary(pendingHumanTakeover.takeoverId);
+        }
+        if (ran || attachHumanTakeover) {
+          // The page may show the outcome of those actions, for example a confirmation URL.
+          const { url, title } = ran && !signal.aborted ? await cmSession.currentPageSummary(deadline).catch(() => ({})) : {};
+          errResp.content[0].text = JSON.stringify({
+            ...JSON.parse(errResp.content[0].text),
+            ...ran,
+            ...(url ? { url, title } : {}),
+            ...(attachHumanTakeover ? { humanTakeover: pendingHumanTakeover } : {}),
+          });
         }
         return errResp;
       }finally{

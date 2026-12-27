@@ -26,6 +26,8 @@ import {
   flattenAriaTree,
   formatElements,
   rankCandidates,
+  rankLinks,
+  scoreLinks,
 } from "./snapshot-tools.mjs";
 
 export { maskSensitiveText, maskSensitiveUrl };
@@ -52,7 +54,14 @@ const CANDIDATE_PROBE_MS = 1_000;
 const MAX_CALL_LOG_LINES = 3;
 const WAIT_FOR_ABSENCE_STATES = new Set(["hidden", "detached"]);
 const MAX_SNAPSHOT_ITEMS = 5_000;
-const VALID_OBSERVE_MODES = new Set([true, "diff", "interactive"]);
+const MAX_READ_QUERIES = 8;
+const STATE_CHANGING_WORDS = new RegExp(
+  "(?<!\\p{L})(?:(?:log|sign)[\\s_-]?(?:out|off)|delete|remove|revoke|reset|unsubscribe|deactivate|cancel|check[\\s_-]?out|buy|purchase|pay" +
+    "|xóa|xoá|hủy|huỷ|đăng xuất|thanh toán|mua)(?!\\p{L})",
+  "gu"
+);
+const MAX_LINK_URL_CHARS = 2_048;
+const VALID_OBSERVE_MODES =new Set([true, "diff", "interactive"]);
 // Index of the options argument for actions that accept { observe }.
 const OBSERVE_OPTS_INDEX = Object.freeze({ goto: 1, click: 1, dblclick: 1, fill: 2, type: 2 });
 // Index of the target argument for calls whose locator timeouts get closest-match candidates.
@@ -72,6 +81,24 @@ const TARGET_ARG_INDEX = Object.freeze({
   text: 0,
   value: 0,
 });
+// Calls that take their target inside an options argument: [argument index, option name].
+const TARGET_OPTION = Object.freeze({
+  read: [0, "selector"],
+  snapshot: [0, "selector"],
+  find: [1, "selector"],
+  links: [1, "selector"],
+  openLink: [1, "selector"],
+  screenshot: [0, "target"],
+  scroll: [0, "target"],
+});
+// Input that a page may already have acted on; an error later in the script must not make an agent send it again.
+const INPUT_ACTIONS = new Set([
+  "click", "dblclick", "fill", "type", "clear", "select", "check", "press", "dragAndDrop", "mouseClick", "setInputFiles",
+]);
+const POINTER_ACTIONS = new Set(["click", "dblclick", "check", "dragAndDrop"]);
+const INPUT_REJECTED_RE =
+  /strict mode violation|Element is not (?:an?|visible)\b|Cannot type text|Input of type|Malformed value|Unknown key|Not a checkbox|Node is not|Non-multiple/;
+const MAX_LISTED_MATCHES = 8;
 
 const VALID_REGEXP_FLAGS_RE = /^[gimsuvy]*$/;
 const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "networkidle"]);
@@ -132,6 +159,9 @@ export const SDK_METHODS = Object.freeze([
   "setViewport",
   "snapshot",
   "find",
+  "read",
+  "links",
+  "openLink",
   "text",
   "html",
   "value",
@@ -223,6 +253,29 @@ function observeModeOf(method, args) {
   return mode;
 }
 
+function readQueries(query) {
+  const list = Array.isArray(query) ? query : query === undefined || query === null || query === "" ? [] : [query];
+  const valid = Array.isArray(query)
+    ? list.length >= 1 && list.length <= MAX_READ_QUERIES && list.every((q) => typeof q === "string" && q.trim())
+    : typeof query !== "object" || query === null;
+  if (!valid) throw new TypeError(`read({ query }) takes a string or an array of 1–${MAX_READ_QUERIES} non-empty strings`);
+  return list.map((q) => String(q).trim()).filter(Boolean);
+}
+
+// openLink() follows a fuzzy match, so it never picks a link that names an action the goal did not ask for.
+function changesState(link, goal) {
+  let url = link.url;
+  try {
+    url = decodeURIComponent(url);
+  } catch {
+    // A malformed escape: check the raw URL.
+  }
+  const plain = (text) => text.normalize("NFC").replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2").toLowerCase();
+  const joined = (text) => text.replace(/[\s_-]+/g, "");
+  const asked = joined(plain(goal));
+  return (plain(`${link.text} ${url}`).match(STATE_CHANGING_WORDS) || []).some((verb) => !asked.includes(joined(verb)));
+}
+
 function missTimeoutOf(opts) {
   return clampNumber(opts.missTimeout, 0, DEFAULT_NAV_TIMEOUT_MS, 0);
 }
@@ -256,6 +309,27 @@ const PAGE_MARKER_SCRIPT = `(() => ({
 
 function isLocatorTimeout(err) {
   return err?.name === "TimeoutError" || /Timeout \d+ms exceeded/i.test(String(err?.message || ""));
+}
+
+// True only when Playwright shows that it gave up before the input reached the page. Any doubt counts as sent.
+function inputRejected(method, err) {
+  const [head, log = ""] = String(err?.message || "").split(/Call log:/i);
+  if (INPUT_REJECTED_RE.test(head)) return true;
+  if (!isLocatorTimeout(err)) return false;
+  // The line start matters: "waiting for getByText('performing ...')" quotes the agent's own target.
+  const steps = log.split("\n").map((line) => line.replace(/^[\s-]*(?:\d+ × )?/, ""));
+  if (POINTER_ACTIONS.has(method)) return !steps.some((step) => step.startsWith("performing "));
+  const lastState = steps.findLast((step) => /^(?:element is|did not find)\b/.test(step)) ?? "";
+  return /^(?:element is (?:not|inert|outside|inside)\b|did not find)/.test(lastState);
+}
+
+// Playwright quotes typed text in its call log.
+function hideTypedText(err, method, args) {
+  const typed = method === "press" ? args[0] : method === "fill" || method === "type" ? args[1] : "";
+  const text = String(typed ?? "");
+  if (!text || !(err instanceof Error)) return;
+  err.message = err.message.replaceAll(`("${text}")`, '("…")');
+  if (method !== "press" && text.length >= 4) err.message = err.message.replaceAll(text, "…");
 }
 
 async function withinMs(promise, ms, fallback) {
@@ -403,17 +477,20 @@ function summarizeTargetForHud(target, depth = 0) {
     return sanitizeLabel(target, 64);
   }
   if (typeof target !== "object" || Array.isArray(target)) return "";
-  if (typeof target.frame === "string" && target.target) {
-    const inner = summarizeTargetForHud(target.target, depth + 1);
-    return sanitizeLabel(inner ? `${target.frame} > ${inner}` : target.frame, 64);
+  if (target.frame) {
+    const { frame, target: nested, ...own } = target;
+    const outer = summarizeTargetForHud(frame, depth + 1);
+    const inner = summarizeTargetForHud(nested ?? own, depth + 1);
+    return sanitizeLabel(outer && inner ? `${outer} > ${inner}` : inner || outer, 64);
   }
   if (target.within && target.target) {
     const outer = summarizeTargetForHud(target.within, depth + 1);
     const inner = summarizeTargetForHud(target.target, depth + 1);
     return sanitizeLabel(outer && inner ? `${outer} >> ${inner}` : inner || outer, 64);
   }
-  if (typeof target.selector === "string" && target.selector) {
-    return sanitizeLabel(target.selector, 64);
+  const selector = target.selector || target.css;
+  if (typeof selector === "string" && selector) {
+    return sanitizeLabel(selector, 64);
   }
   if (typeof target.ref === "string" && target.ref) {
     return sanitizeLabel(`ref:${target.ref}`, 32);
@@ -455,6 +532,13 @@ export function formatSafeActionDetail(method, args) {
   return "";
 }
 
+// Ignoring a frame that cannot be used would silently read or click the outer page instead.
+function frameSelector(frame) {
+  const selector = typeof frame === "string" ? frame : frame?.selector || frame?.css;
+  if (typeof selector === "string" && selector.trim()) return selector.trim();
+  throw new Error('frame must be the selector of the iframe, e.g. { frame: "#editor", target: "body" }');
+}
+
 function resolveTargetLocator(root, target, depth = 0) {
   if (depth > 8) {
     throw new Error("Target nesting exceeds maximum depth (8)");
@@ -465,10 +549,15 @@ function resolveTargetLocator(root, target, depth = 0) {
   if (!target || typeof target !== "object") {
     throw new Error("Target must be a selector string or structured locator object");
   }
-  if (typeof target.frame === "string" && target.frame) {
-    const inner = target.target;
-    if (!inner) throw new Error("Frame target requires an inner `target`");
-    return resolveTargetLocator(root.frameLocator(target.frame), inner, depth + 1);
+  if (target.frame !== undefined && target.frame !== null) {
+    const { frame, target: nested, ...own } = target;
+    const frameRoot = root.frameLocator(frameSelector(frame));
+    if (!nested) {
+      if (!Object.keys(own).length) throw new Error("Frame target requires an inner `target`");
+      return resolveTargetLocator(frameRoot, own, depth + 1);
+    }
+    const loc = resolveTargetLocator(frameRoot, nested, depth + 1);
+    return typeof own.nth === "number" && Number.isFinite(own.nth) ? loc.nth(Math.trunc(own.nth)) : loc;
   }
   if (target.within !== undefined && target.within !== null) {
     const inner = target.target;
@@ -482,8 +571,9 @@ function resolveTargetLocator(root, target, depth = 0) {
   }
 
   let locator;
-  if (typeof target.selector === "string" && target.selector) {
-    locator = root.locator(target.selector);
+  const selector = target.selector || target.css;
+  if (typeof selector === "string" && selector) {
+    locator = root.locator(selector);
   } else if (typeof target.ref === "string" && target.ref) {
     locator = root.locator(`aria-ref=${target.ref}`);
   } else if (typeof target.role === "string" && target.role) {
@@ -503,7 +593,8 @@ function resolveTargetLocator(root, target, depth = 0) {
     locator = root.getByText(revivePattern(target.text), { exact: Boolean(target.exact) });
   } else {
     throw new Error(
-      "Unsupported target descriptor; expected selector string, ref, role, label, placeholder, testId, text, selector, within, or frame"
+      "Unsupported target descriptor; expected selector string, ref, role, label, placeholder, testId, text, selector, within, or frame. " +
+        'Examples: "#id", { css: "#id" }, { role: "button", name: "Save" }, { text: "Total" }'
     );
   }
 
@@ -533,6 +624,12 @@ function resolveTargetLocator(root, target, depth = 0) {
     return locator.nth(Math.trunc(target.nth));
   }
   return locator;
+}
+
+// The part of the page that read(), snapshot(), find() and links() look at.
+function scopeLocator(page, opts) {
+  const scope = opts.selector || opts.css;
+  return scope ? resolveTargetLocator(page, scope) : page.locator("body").first();
 }
 
 function normalizeModifiers(raw) {
@@ -1182,7 +1279,11 @@ export class CodeModeSession {
     this.#assertOperational(signal);
     if (target) {
       const loc = resolveTargetLocator(page, target);
-      await loc.setInputFiles(realPaths, { timeout: DEFAULT_ACTION_TIMEOUT_MS });
+      try {
+        await loc.setInputFiles(realPaths, { timeout: DEFAULT_ACTION_TIMEOUT_MS });
+      } catch (err) {
+        throw /strict mode violation/i.test(String(err?.message)) ? await this.#withMatches(err, "setInputFiles", [target], page, signal) : err;
+      }
       return { attached: realPaths.length, uploadHandles: handles };
     }
     if (this.pendingFileChooser && !this.pendingFileChooser.page.isClosed?.()) {
@@ -1414,11 +1515,82 @@ export class CodeModeSession {
   }
 
   async #dispatchWithCandidates(method, args, execCtx, pageCtx) {
+    const action = INPUT_ACTIONS.has(method) && execCtx.actions
+      ? { label: `${method} ${method === "press" ? "" : summarizeTargetForHud(args[0])}`.trim(), state: "waiting" }
+      : null;
+    if (action) execCtx.actions.push(action);
+    const report = (state) => {
+      if (action) action.state = state;
+    };
     try {
-      return await this.#raceAbort(this.#dispatchOnPage(method, args, execCtx, pageCtx), pageCtx.signal);
+      const result = await this.#raceAbort(this.#dispatchOnPage(method, args, execCtx, { ...pageCtx, report }), pageCtx.signal);
+      report("done");
+      return result;
     } catch (err) {
+      if (action?.state === "sent" && !pageCtx.signal?.aborted && inputRejected(method, err)) report("waiting");
+      hideTypedText(err, method, args);
+      if (/strict mode violation/i.test(String(err?.message))) {
+        throw await this.#withMatches(err, method, args, pageCtx.page, pageCtx.signal);
+      }
       throw await this.#withCandidates(err, method, args, pageCtx.page, pageCtx.signal);
     }
+  }
+
+  // The call stays refused, because picking one match silently could be wrong, but the agent sees what it matched.
+  async #withMatches(err, method, args, page, signal) {
+    if (signal?.aborted || this.session.takeover?.active) return err;
+    const [index, option] = TARGET_OPTION[method] ?? [];
+    const opts = asObj(args[index]);
+    const targets = option ? [option === "selector" ? opts.selector || opts.css : opts[option]] : method === "dragAndDrop" ? args.slice(0, 2) : [args[TARGET_ARG_INDEX[method] ?? 0]];
+    const attrName = method === "attr" ? String(args[1] || "") : "";
+    for (const target of targets) {
+      let probe;
+      try {
+        probe = resolveTargetLocator(page, target).evaluateAll((els, { attrName, max }) => ({
+          total: els.length,
+          values: els.slice(0, max).map((el) => {
+            // Never list what someone typed into a field.
+            const field = el.matches("input,textarea,select") || el.isContentEditable;
+            const text = attrName && !(field && attrName.toLowerCase() === "value")
+              ? el.getAttribute(attrName)
+              : (field ? "" : el.innerText) || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.title || el.alt || el.name || el.id;
+            const hidden = el.checkVisibility({ visibilityProperty: true }) ? "" : " (hidden)";
+            return `${hidden}: ${String(text || `<${el.localName}>`).replace(/\s+/g, " ").trim().slice(0, 80)}`;
+          }),
+        }), { attrName, max: MAX_LISTED_MATCHES });
+      } catch {
+        continue;
+      }
+      const matches = await withinMs(probe, CANDIDATE_PROBE_MS, null);
+      if (!(matches?.total > 1) && target.frame) {
+        const selector = frameSelector(target.frame);
+        const frames = await withinMs(page.locator(selector).count(), CANDIDATE_PROBE_MS, 0);
+        if (frames > 1) {
+          return new StructuredError({
+            layer: LAYERS.PLAYWRIGHT_MCP,
+            code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+            message: `frame ${sanitizeLabel(selector, 64)} matches ${frames} iframes but ${method}() needs one.`,
+            remediation: `Pick one in the frame selector, e.g. frame: ${JSON.stringify(`${selector} >> nth=0`)}.`,
+            httpStatus: 400,
+          });
+        }
+      }
+      if (!(matches?.total > 1)) continue;
+      const list = matches.values.map((value, nth) => `nth ${nth}${value}`).join("; ");
+      const more = matches.total > matches.values.length ? `; +${matches.total - matches.values.length} more` : "";
+      const pick = typeof target === "string"
+        ? `Pass one, e.g. { selector: ${JSON.stringify(target)}, nth: 0 }`
+        : "Add nth to the target, e.g. nth: 0";
+      const all = method === "text" ? "; browser.allTexts(target) returns every text" : method === "attr" ? "; browser.allAttrs(target, name) returns every value" : "";
+      return new StructuredError({
+        layer: LAYERS.PLAYWRIGHT_MCP,
+        code: ERROR_CODES.TOOL_EXECUTION_FAILED,
+        message: `${summarizeTargetForHud(target) || "Target"} matches multiple elements (${matches.total}) but ${method}() needs one. ${list}${more}`,
+        remediation: `${pick}, or use a narrower target${all}.`,
+        httpStatus: 400,
+      });
+    }
+    return err;
   }
 
   // Listens from before the action so navigations and popups that start after it returns are still seen.
@@ -1501,9 +1673,29 @@ export class CodeModeSession {
     return entries;
   }
 
+  #pageLinks(root, { wholeDocument = false } = {}) {
+    return root.evaluate((target, { maxLinks, maxUrl, wholeDocument }) => {
+      const el = wholeDocument ? target.ownerDocument.body : target;
+      const clean = (s, max) => String(s || "").replace(/\s+/g, " ").trim().slice(0, max);
+      const links = [];
+      let section = "";
+      for (const node of el.querySelectorAll("a[href],h1,h2,h3,h4,h5,h6,[role=heading]")) {
+        if (links.length >= maxLinks) break;
+        if (!node.checkVisibility({ visibilityProperty: true })) continue;
+        if (!node.matches("a")) {
+          section = clean(node.innerText, 60);
+          continue;
+        }
+        const text = clean(node.innerText || node.getAttribute("aria-label") || node.title || node.querySelector("img[alt]")?.alt, 120);
+        if (text && /^https?:$/.test(node.protocol) && node.href.length <= maxUrl) links.push({ text, url: node.href, section });
+      }
+      return links;
+    }, { maxLinks: MAX_SNAPSHOT_ITEMS, maxUrl: MAX_LINK_URL_CHARS, wholeDocument }, { timeout: DEFAULT_ACTION_TIMEOUT_MS });
+  }
+
   async #snapshotElements(page, root, opts, depth, signal) {
     const entries = await this.#ariaEntries(root, { boxes: Boolean(opts.viewport), depth, signal });
-    if (!opts.selector && !depth) {
+    if (!opts.selector && !opts.css && !depth) {
       this.lastElementStates.set(page, { url: page.url(), map: elementStateMap(entries) });
     }
     return formatElements(entries, {
@@ -1644,7 +1836,7 @@ export class CodeModeSession {
 
   #inputSessions = new WeakMap();
 
-  async #tryTextInsert(context, page, loc, target, value, signal, timeout) {
+  async #tryTextInsert(context, page, loc, target, value, signal, timeout, report) {
     // Frame locators, refs, rich controls and replacements keep Playwright semantics.
     if (typeof target !== "string" || !/^#[A-Za-z_][\w-]*$/.test(target) || !value ||
         /[\r\n]/.test(value) || !context.newCDPSession || !loc.evaluate) return false;
@@ -1672,6 +1864,7 @@ export class CodeModeSession {
     if (status !== "ready") throw new Error("Input lost focus or changed before insertion. Refresh the form.");
     this.#assertOperational(signal);
     // Never replay an insert after dispatch, even if the transport fails.
+    report("sent");
     await this.#raceAbort(cdp.send("Input.insertText", { text: value }), signal);
     return true;
   }
@@ -1697,7 +1890,8 @@ export class CodeModeSession {
     if (blocked) throw new Error("Blocked by a modal. Inspect the dialog and resolve it before retrying the target.");
   }
 
-  async #dispatchOnPage(method, args, execCtx, { context, page, pages, signal, stopPageLoad }) {
+  // report("sent") goes right before each call that sends input, so a failure can tell "never sent" from "may have run".
+  async #dispatchOnPage(method, args, execCtx, { context, page, pages, signal, stopPageLoad, report = () => {} }) {
     switch (method) {
       case "goto": {
         const opts = asObj(args[1]);
@@ -1778,7 +1972,7 @@ export class CodeModeSession {
         if (opts.diff) {
           return truncateWithHint(await this.#snapshotDiff(page, signal), maxChars);
         }
-        const loc = opts.selector ? resolveTargetLocator(page, opts.selector) : page.locator("body").first();
+        const loc = scopeLocator(page, opts);
         if (opts.interactive || opts.viewport) {
           return truncateWithHint(await this.#snapshotElements(page, loc, opts, depth, signal), maxChars);
         }
@@ -1802,11 +1996,114 @@ export class CodeModeSession {
           throw new TypeError("find(query) requires a non-empty string or RegExp");
         }
         const opts = asObj(args[1]);
-        const root = opts.selector ? resolveTargetLocator(page, opts.selector) : page.locator("body").first();
+        const root = scopeLocator(page, opts);
         return findElements(await this.#ariaEntries(root, { signal }), revivePattern(query), {
           role: typeof opts.role === "string" ? opts.role : "",
           maxResults: opts.maxResults,
+          offset: opts.offset,
+          preferExact: opts.preferExact === true,
         });
+      }
+      case "read": {
+        const opts = asObj(args[0]);
+        const root = scopeLocator(page, opts);
+        const heading = String(opts.heading ?? "").trim();
+        const batch = Array.isArray(opts.query);
+        const queries = readQueries(opts.query);
+        const offset = !batch && Number.isSafeInteger(opts.offset) && opts.offset > 0 ? opts.offset : 0;
+        const maxChars = Math.trunc(clampNumber(opts.maxChars, 100, 16000, batch ? 400 : 1200));
+        // Slice in the renderer so a long manual never crosses the RPC boundary in full.
+        const result = await root.evaluate((el, { heading, queries, batch, offset, maxChars }) => {
+          const headings = [...el.querySelectorAll("h1,h2,h3,h4,h5,h6,[role=heading]")]
+            .filter(h => h.getClientRects().length && !h.closest('nav,[role=navigation]'));
+          const labels = () => headings.slice(0, 12).map(h => h.innerText.trim().slice(0, 80)).filter(Boolean);
+          const miss = () => ({ found: false, text: "", nextOffset: null, source: "none", headings: labels() });
+          let source = "page";
+          let text;
+          if (heading) {
+            const key = heading.toLowerCase();
+            const names = headings.map(h => h.innerText.slice(0, 300).trim().toLowerCase());
+            // A trailing # or ¶ is usually a permalink, but "C#" is a name: try the full heading first.
+            const matches = [name => name === key, name => name.replace(/[\s¶#]{1,3}$/u, "") === key, name => name.includes(key)];
+            const title = headings[matches.map(match => names.findIndex(match)).find(at => at >= 0) ?? -1];
+            if (title) {
+              const level = h => Number(h.getAttribute("aria-level") || h.tagName[1]) || 2;
+              const end = headings.slice(headings.indexOf(title) + 1).find(h => level(h) <= level(title));
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              range.setStartBefore(title);
+              if (end) range.setEndBefore(end);
+              const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+              walker.currentNode = title;
+              const chunks = [];
+              let block;
+              for (let node = walker.nextNode(); node && range.intersectsNode(node); node = walker.nextNode()) {
+                const parent = node.parentElement;
+                if (!parent.getClientRects().length || getComputedStyle(parent).visibility !== "visible") continue;
+                const current = parent.closest("p,div,li,pre,tr,h1,h2,h3,h4,h5,h6");
+                if (block !== current) chunks.push("\n");
+                chunks.push(node.data);
+                block = current;
+              }
+              text = chunks.join("").trim();
+              source = "heading";
+            } else if (!queries.length) return miss();
+          }
+          text ??= el.innerText;
+          // Words may be split by line breaks or repeated spaces in code blocks.
+          const passage = query => {
+            const words = query.split(/\s+/).map(word => word.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&"));
+            const at = text.search(new RegExp(words.join("\\s+"), "iu"));
+            return at < 0 ? null : text.slice(Math.max(0, at - Math.floor(maxChars / 4)));
+          };
+          if (batch) {
+            const passages = queries.map(query => {
+              const part = passage(query);
+              return { query, found: part !== null, text: (part ?? "").slice(0, maxChars) };
+            });
+            const found = passages.every(p => p.found);
+            return { found, source, passages, ...(found ? {} : { headings: labels() }) };
+          }
+          if (queries.length) {
+            text = passage(queries[0]);
+            if (text === null) return miss();
+            if (source === "page") source = "query";
+          }
+          if (offset >= text.length) return miss();
+          const end = offset + maxChars;
+          return { found: true, source, text: text.slice(offset, end), nextOffset: end < text.length ? end : null };
+        }, { heading, queries, batch, offset, maxChars }, { timeout: DEFAULT_ACTION_TIMEOUT_MS });
+        if (result.found) return result;
+        const missing = result.passages ? result.passages.filter((p) => !p.found).map((p) => p.query) : [heading, ...queries];
+        const links = rankLinks(await this.#pageLinks(root, { wholeDocument: true }).catch(() => []), missing.join(" "), { maxResults: 3 });
+        return links.length ? { ...result, links } : result;
+      }
+      case "links": {
+        const goal = args[0] ?? "";
+        if (typeof goal !== "string") throw new TypeError("links(goal?) takes a string such as \"installation guide\"");
+        const opts = asObj(args[1]);
+        const root = scopeLocator(page, opts);
+        return rankLinks(await this.#pageLinks(root), goal, { maxResults: opts.maxResults });
+      }
+      case "openLink": {
+        const goal = typeof args[0] === "string" ? args[0].trim() : "";
+        if (!goal) throw new TypeError("openLink(goal) requires a non-empty string");
+        const opts = asObj(args[1]);
+        const root = scopeLocator(page, opts);
+        const ranked = scoreLinks(await this.#pageLinks(root), goal);
+        const matches = ranked.filter((item) => item.covers).map((item) => item.link);
+        const [link, ...others] = matches.filter((item) => !changesState(item, goal));
+        if (!link) {
+          const closest = (matches.length ? matches : ranked.map((item) => item.link)).slice(0, 5)
+            .map(({ text, url }) => (url.length > 300 ? text : `${text} (${url})`)).join("; ");
+          throw new Error(matches.length
+            ? `${closest} looks state-changing; name that action in the goal to follow it`
+            : `No link matches "${goal.slice(0, 80)}". ${closest ? `Closest: ${closest}` : "No related links on this page"}`);
+        }
+        this.#assertOperational(signal);
+        const nav = await this.#dispatchOnPage("goto", [link.url, opts], execCtx, { context, page, pages, signal, stopPageLoad });
+        const alternatives = others.slice(0, 3).map(({ text, url }) => ({ text, url }));
+        return { ...nav, link, ...(alternatives.length ? { alternatives } : {}) };
       }
       case "text": {
         const opts = asObj(args[1]);
@@ -2063,6 +2360,7 @@ export class CodeModeSession {
         if (opts.delay !== undefined && opts.delay !== null) {
           clickOpts.delay = clampNumber(opts.delay, 0, 2000, 0);
         }
+        report("sent");
         await this.#raceAbort(loc.click(clickOpts), signal);
         return { ok: true };
       }
@@ -2084,6 +2382,7 @@ export class CodeModeSession {
         if (opts.delay !== undefined && opts.delay !== null) {
           dblOpts.delay = clampNumber(opts.delay, 0, 2000, 0);
         }
+        report("sent");
         await this.#raceAbort(loc.dblclick(dblOpts), signal);
         return { ok: true };
       }
@@ -2094,16 +2393,21 @@ export class CodeModeSession {
         const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal, missTimeoutOf(opts));
         await this.#guardModal(loc, signal, rem);
         const value = String(args[1] ?? "");
-        if (!(await this.#tryTextInsert(context, page, loc, args[0], value, signal, rem))) {
+        if (!(await this.#tryTextInsert(context, page, loc, args[0], value, signal, rem, report))) {
           this.#assertOperational(signal);
+          report("sent");
           await this.#raceAbort(loc.fill(value, { timeout: rem }), signal);
         }
+        report("done");
         this.#assertOperational(signal);
         if (typeof loc.evaluate === "function") {
           const matched = await this.#raceAbort(loc.evaluate((el, expected) => {
             if (!el.matches('textarea,input:is([type=text],[type=search],[type=email],[type=tel],[type=url],:not([type]))')) return true;
             return el.value === expected.replace(/\r\n?/g, "\n");
-          }, value, { timeout: Math.min(rem, 500) }), signal);
+          }, value, { timeout: Math.min(rem, 500) }), signal).catch((err) => {
+            if (signal?.aborted) throw err;
+            throw new Error("The field was filled and is now gone, so its value cannot be verified. Check the page before retrying.");
+          });
           if (!matched) throw new Error("Fill value mismatch. Verify the form state before retrying; the field may have formatted the input.");
         }
         return { ok: true };
@@ -2113,6 +2417,7 @@ export class CodeModeSession {
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
         const rem = await this.#waitLocatorAbortable(loc, "visible", timeout, signal, missTimeoutOf(opts));
+        report("sent");
         await this.#raceAbort(
           loc.pressSequentially(String(args[1] ?? ""), {
             delay: clampNumber(opts.delay, 0, 200, 0),
@@ -2127,6 +2432,7 @@ export class CodeModeSession {
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_ACTION_TIMEOUT_MS);
         const loc = resolveTargetLocator(page, args[0]);
         const rem = await this.#waitLocatorAbortable(loc, opts.force ? "attached" : "visible", timeout, signal, missTimeoutOf(opts));
+        report("sent");
         await this.#raceAbort(loc.clear({ force: Boolean(opts.force), timeout: Math.max(100, rem) }), signal);
         return { ok: true };
       }
@@ -2141,6 +2447,7 @@ export class CodeModeSession {
       case "select": {
         const loc = resolveTargetLocator(page, args[0]);
         const rem = await this.#waitLocatorAbortable(loc, "attached", DEFAULT_ACTION_TIMEOUT_MS, signal);
+        report("sent");
         return this.#raceAbort(loc.selectOption(args[1], { timeout: Math.max(100, rem) }), signal);
       }
       case "check": {
@@ -2148,6 +2455,7 @@ export class CodeModeSession {
         const loc = resolveTargetLocator(page, args[0]);
         const rem = await this.#waitLocatorAbortable(loc, "visible", DEFAULT_ACTION_TIMEOUT_MS, signal);
         await this.#guardModal(loc, signal, rem);
+        report("sent");
         await this.#raceAbort(loc.setChecked(checked, { timeout: Math.max(100, rem) }), signal);
         return { ok: true };
       }
@@ -2162,8 +2470,10 @@ export class CodeModeSession {
         if (target) {
           const loc = resolveTargetLocator(page, target);
           const rem = await this.#waitLocatorAbortable(loc, "visible", DEFAULT_ACTION_TIMEOUT_MS, signal);
+          report("sent");
           await this.#raceAbort(loc.press(String(key), { timeout: Math.max(100, rem) }), signal);
         } else {
+          report("sent");
           await this.#raceAbort(page.keyboard.press(String(key)), signal);
         }
         return { ok: true };
@@ -2237,6 +2547,7 @@ export class CodeModeSession {
         if (sp) dragOpts.sourcePosition = sp;
         const tp = normalizePosition(opts.targetPosition);
         if (tp) dragOpts.targetPosition = tp;
+        report("sent");
         await this.#raceAbort(sourceLoc.dragTo(targetLoc, dragOpts), signal);
         return { ok: true };
       }
@@ -2247,6 +2558,7 @@ export class CodeModeSession {
           throw new TypeError("mouseClick requires finite numeric x and y coordinates");
         }
         const opts = asObj(args[2]);
+        report("sent");
         await this.#raceAbort(
           page.mouse.click(x, y, {
             button: opts.button || "left",
@@ -2280,6 +2592,7 @@ export class CodeModeSession {
         const entries = uploadHandles.map((h) => this.files.resolveStagedUpload(this.session.id, h));
         const loc = resolveTargetLocator(page, target);
         const rem = await this.#waitLocatorAbortable(loc, "attached", DEFAULT_ACTION_TIMEOUT_MS, signal);
+        report("sent");
         await this.#raceAbort(
           loc.setInputFiles(
             entries.map((e) => e.remotePath),
@@ -2496,15 +2809,16 @@ export class CodeModeSession {
         const callArg = args.length >= 2 ? (arg === undefined ? "undefined" : JSON.stringify(arg)) : "";
         // Evaluate via Playwright's string expression path (CDP Runtime.evaluate) so strict page CSP without 'unsafe-eval' never blocks it.
         const script = `(() => {\n  const __bbTarget = (\n${expr}\n  );\n  return typeof __bbTarget === "function" ? __bbTarget(${callArg}) : __bbTarget;\n})()`;
-        if (typeof opts.frame === "string" && opts.frame.trim()) {
-          const handle = await page.locator(opts.frame.trim()).first().elementHandle({ timeout: DEFAULT_ACTION_TIMEOUT_MS });
+        if (opts.frame !== undefined && opts.frame !== null) {
+          const selector = frameSelector(opts.frame);
+          const handle = await page.locator(selector).first().elementHandle({ timeout: DEFAULT_ACTION_TIMEOUT_MS });
           if (!handle) {
-            throw new Error(`Frame element not found for selector "${opts.frame.trim()}"`);
+            throw new Error(`Frame element not found for selector "${selector}"`);
           }
           try {
             const frame = await handle.contentFrame();
             if (!frame) {
-              throw new Error(`Element "${opts.frame.trim()}" does not have an accessible contentFrame`);
+              throw new Error(`Element "${selector}" does not have an accessible contentFrame`);
             }
             return await frame.evaluate(script);
           } finally {

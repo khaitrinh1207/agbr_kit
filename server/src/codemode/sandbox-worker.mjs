@@ -5,6 +5,7 @@ import module from "node:module";
 import { parentPort } from "node:worker_threads";
 import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";
 import variant from "@jitl/quickjs-ng-wasmfile-release-sync";
+import { GUEST_URL_SOURCE, guestUrlRequest } from "./guest-url.mjs";
 
 const DEFAULT_CPU_BUDGET_MS = 2_000;
 const DEFAULT_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
@@ -36,6 +37,7 @@ async function steps(plan, { diff = false } = {}) {
     const [op, to, arg, expected] = Array.isArray(row) ? row : [];
     const valid = target(to) && (
       (op === "fill" && row.length === 3 && typeof arg === "string") ||
+      ((op === "select" || op === "expect") && row.length === 3 && typeof arg === "string" && arg.trim()) ||
       (op === "check" && row.length === 3 && typeof arg === "boolean") ||
       (op === "click" && row.length === 4 && target(arg) && typeof expected === "string" && expected.trim()) ||
       (op === "inspect" && row.length === 2 && i === plan.length - 1)
@@ -52,19 +54,27 @@ async function steps(plan, { diff = false } = {}) {
       else result.image = (await browser.screenshot({ target: to, attach: true })).index;
       return result;
     }
-    if (op === "click") {
-      const expected = rawExpected.trim();
-      const before = (await browser.text(arg)).trim();
-      if (before === expected) throw Error("Step " + n + " already satisfied; click withheld");
-      await browser.click(to);
+    if (op === "click" || op === "expect") {
+      const click = op === "click";
+      const status = click ? arg : to;
+      const expected = (click ? rawExpected : arg).trim();
+      let before;
+      if (click) {
+        before = (await browser.text(status)).trim();
+        if (before === expected) throw Error("Step " + n + " already satisfied; click withheld");
+        await browser.click(to);
+      }
       let after;
       for (let attempt = 0; attempt < 6; attempt++) {
         if (attempt) await browser.sleep(60);
-        after = (await browser.text(arg)).trim();
+        after = (await browser.text(status)).trim();
         if (after === expected) break;
       }
       if (after !== expected) throw Error("Step " + n + " unverified; inspect before retrying");
-      if (diff) result.changes.push([n, before.slice(0, 120), after.slice(0, 120)]);
+      if (click && diff) result.changes.push([n, before.slice(0, 120), after.slice(0, 120)]);
+    } else if (op === "select") {
+      await browser.select(to, arg);
+      if (await browser.value(to) !== arg) throw Error("Step " + n + " unverified");
     } else if (op === "check") {
       await browser.check(to, arg);
       if (await browser.isChecked(to) !== arg) throw Error("Step " + n + " unverified");
@@ -79,7 +89,7 @@ async function steps(plan, { diff = false } = {}) {
 
 const installSteps = "browser.steps = " + steps.toString() + ";";
 
-const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
+const GUEST_ARG_SERIALIZER_SOURCE = `((hrefOf) => {
   const jsonStringify = JSON.stringify;
   const fnToString = Function.prototype.toString;
   const regExpProto = RegExp.prototype;
@@ -195,7 +205,7 @@ const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
   // Maps pattern/target-accepting SDK methods to the argument indices that accept RegExp values.
   const PATTERN_ARG_INDICES = objectCreate(null);
   const patternArg0 = [
-    "snapshot", "find", "text", "html", "value", "attr", "count", "isVisible",
+    "snapshot", "find", "read", "text", "html", "value", "attr", "count", "isVisible",
     "allTexts", "allAttrs", "boundingBox", "isChecked", "isDisabled", "isEditable",
     "screenshot", "click", "dblclick", "fill", "type", "clear", "focus",
     "select", "check", "hover", "scroll", "setInputFiles", "waitFor",
@@ -205,8 +215,16 @@ const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
   for (let i = 0; i < patternArg0.length; i += 1) {
     PATTERN_ARG_INDICES[patternArg0[i]] = [0];
   }
-  PATTERN_ARG_INDICES.press = [1];
+  PATTERN_ARG_INDICES.press = PATTERN_ARG_INDICES.links = PATTERN_ARG_INDICES.openLink = [1];
   PATTERN_ARG_INDICES.dragAndDrop = [0, 1];
+
+  function functionArgError(methodName) {
+    const event = methodName === "waitForPopup" ? "popup" : methodName === "waitForDownload" ? "download" : "";
+    return new IntrinsicTypeError("browser." + methodName + "() " + (event
+      ? "takes no callback. Start it before the action and await it after: const " + event + " = browser." + methodName + "(); await browser.click(target); await " + event + ";" +
+        (event === "popup" ? " The new tab is then active: call browser.text(), browser.title() and other browser methods on it." : "")
+      : "does not accept function arguments (only browser.eval(fn, arg?) accepts a function as arg 0)"));
+  }
 
   function serializeEvalFunction(fn) {
     const raw = strTrim.call(fnToString.call(fn));
@@ -243,13 +261,13 @@ const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
     if (val === null || val === undefined) return val;
     const t = typeof val;
     if (t === "string" || t === "number" || t === "boolean") return val;
-    if (t === "function") {
-      throw new IntrinsicTypeError("browser." + methodName + "() does not accept function arguments (only browser.eval(fn, arg?) accepts a function as arg 0)");
-    }
+    if (t === "function") throw functionArgError(methodName);
     if (t === "bigint") {
       throw new IntrinsicTypeError("browser." + methodName + "() cannot serialize BigInt arguments");
     }
     if (t !== "object") return undefined;
+    const href = hrefOf(val);
+    if (href !== undefined) return href;
 
     const re = tryExtractRegExp(val);
     if (re !== null) {
@@ -316,7 +334,7 @@ const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
           out[i] = serializeEvalFunction(arg);
           continue;
         }
-        throw new IntrinsicTypeError("browser." + methodName + "() does not accept function arguments (only browser.eval(fn, arg?) accepts a function as arg 0)");
+        throw functionArgError(methodName);
       }
       let allowRegExp = false;
       if (patternPositions) {
@@ -332,7 +350,7 @@ const GUEST_ARG_SERIALIZER_SOURCE = `(() => {
     }
     return encodeCleanJson(out);
   };
-})()`;
+})`;
 
 function tryStripTypeScript(src) {
   if (typeof module.stripTypeScriptTypes !== "function") {
@@ -438,15 +456,30 @@ async function runExecution(msg) {
   const intrinsicJsonObj = trackHandle(vm.getProp(vm.global, "JSON"));
   const intrinsicJsonParse = trackHandle(vm.getProp(intrinsicJsonObj, "parse"));
   const intrinsicJsonStringify = trackHandle(vm.getProp(intrinsicJsonObj, "stringify"));
-  const serializerEval = vm.evalCode(GUEST_ARG_SERIALIZER_SOURCE, "agbr-arg-serializer.js");
-  if (serializerEval.error) {
+  // Evaluates a trusted factory source and calls it with host-provided handles; null when either step fails.
+  const evalFactory = (source, file, arg) => {
+    const factory = vm.evalCode(source, file);
+    if (factory.error) {
+      factory.error.dispose();
+      return null;
+    }
+    const out = vm.callFunction(factory.value, vm.undefined, arg);
+    factory.value.dispose();
+    if (out.error) {
+      out.error.dispose();
+      return null;
+    }
+    return trackHandle(out.value);
+  };
+  const urlRequestFn = trackHandle(vm.newFunction("urlRequest", (h) => vm.newString(guestUrlRequest(vm.getString(h)))));
+  const hrefOf = evalFactory(GUEST_URL_SOURCE, "agbr-url.js", urlRequestFn);
+  const intrinsicSerializeArgs = hrefOf && evalFactory(GUEST_ARG_SERIALIZER_SOURCE, "agbr-arg-serializer.js", hrefOf);
+  if (!intrinsicSerializeArgs) {
     const errMsg = "Failed initializing sandbox arg serializer";
-    serializerEval.error.dispose();
     disposeAll(true);
     parentPort.postMessage({ type: "done", execId, ok: false, error: errMsg, errorCode: "tool_execution_failed", logs: [], dirty: true });
     return;
   }
-  const intrinsicSerializeArgs = trackHandle(serializerEval.value);
 
   function disposeAll(skipRuntimeFree = false) {
     if (activeExecution && activeExecution.execId === execId) {

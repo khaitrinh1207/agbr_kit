@@ -39,6 +39,51 @@ return browser.steps([
 ], { diff: true });
 ```
 
+Use `["select", "#size", "m"]` for an option value and `["expect", "#message", "Received!"]`
+after waiting for a new confirmation. A mismatch stops the batch. Never repeat a submit to recover missing text.
+
+Without `steps`, compare the values before you submit, then read the whole confirmation, not only its heading:
+
+```js
+const values = [await browser.value("#name"), await browser.isChecked("#terms")];
+if (values[0] !== "Ada" || !values[1]) return { values, submitted: false };
+await browser.click({ role: "button", name: "Submit" });
+await browser.waitForURL(/thanks/);
+return { values, confirmation: await browser.text("body") };
+```
+
+For long documents call `browser.read({ heading: "Getting Started", query: "example", maxChars: 800 })`.
+Check `found` and `source`. A missing heading falls back to the query across the selected root.
+Keep the same options and set `offset` to each non-null `nextOffset`. For late links, use
+`browser.find(label, { role: "link", preferExact: true, offset })` and advance by matches.length until total.
+
+Follow links by goal and check the facts in the same script:
+
+```js
+await browser.goto("https://www.postgresql.org/docs/current/tutorial-sql.html");
+await browser.openLink("Querying a Table");
+return browser.read({ query: ["SELECT * FROM weather", "WHERE"] });
+```
+
+`openLink` needs every goal word in the link label or URL path. Otherwise it throws with the closest links:
+pick one and `goto()` its url. It skips links such as Delete or Log out unless the goal names that action.
+An array query returns `passages` in order, and `found` is true only when all of them matched.
+A missed read lists the page's `headings` and matching `links`; use those instead of scrolling.
+If the response has `repeat`, the page gave you nothing new: change the query, open another link, or finish.
+
+If an error has `actionsAlreadyRun`, those clicks and inputs were sent and are not undone ("may have run" marks one that
+was cut off). Read `url` and the page, then continue from there; never run the whole script again. Clicks made inside
+`browser.eval()` are not listed. If an error lists `nth 0: ...; nth 1: ...`, the target
+matched several elements: take the value from the list, or retry with `{ selector, nth }`.
+Calls return plain data, not Playwright objects. For a new tab, start the wait before the click:
+
+```js
+const popup = browser.waitForPopup();
+await browser.click({ role: "link", name: "Open report" });
+await popup; // browser.* now acts on the new tab; popup.title() fails
+return browser.title();
+```
+
 The guest checks 1–32 tuples in order. A fill reads back the exact field value and a check
 reads back the checkbox. A click requires a change to the expected trimmed text. It is withheld
 if the result already matches. After dispatch, only reads are retried (up to six probes).
