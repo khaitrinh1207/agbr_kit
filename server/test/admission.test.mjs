@@ -16,6 +16,77 @@ import {
 
 const MIB = 1024 * 1024;
 
+test("startup fallback, shutdown and disabled reservations keep the session lifetime independent", async () => {
+  const options = {
+    readMemory: () => ({ workingSetBytes: 100 * MIB, limitBytes: 1000 * MIB, workingSetPct: 10 }),
+    readShmPct: () => 0, readFilesFreeMiB: () => 4096,
+  };
+  const ctrl = new AdmissionController({ ...options, startupReserveMs: 30 });
+  const disabled = new AdmissionController({ ...options, startupReserveMs: 0 });
+  const keepAlive = setInterval(() => {}, 1000);
+  try {
+    const release = await ctrl.acquireSlot();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(release.startupDone.aborted, true);
+    assert.equal(ctrl.snapshot().startingReservations, 0);
+    assert.equal(ctrl.snapshot().activeSessions, 1);
+    release.finishStartup();
+    release();
+    const closed = await ctrl.acquireSlot();
+    ctrl.close();
+    assert.equal(closed.startupDone.aborted, true);
+    closed();
+    const noReserve = await disabled.acquireSlot();
+    assert.equal(noReserve.startupDone, undefined);
+    noReserve.finishStartup();
+    assert.equal(disabled.snapshot().startingReservations, 0);
+    noReserve();
+  } finally {
+    clearInterval(keepAlive);
+    disabled.close();
+    ctrl.close();
+  }
+});
+
+test("startup completion wakes waiters only when actual memory allows, without closing a session", async () => {
+  let used = 600;
+  const ctrl = new AdmissionController({
+    readMemory: () => ({ workingSetBytes: used * MIB, limitBytes: 1000 * MIB, workingSetPct: used / 10 }),
+    readShmPct: () => 0, readFilesFreeMiB: () => 4096,
+    startupReserveMiB: 250, startupReserveMs: 20000, queuePollMs: 60000,
+  });
+  try {
+    const first = await ctrl.acquireSlot();
+    const pending = ctrl.acquireSlot();
+    pending.catch(() => {});
+    assert.equal(ctrl.snapshot().queuedSessions, 1);
+    used = 810;
+    first.finishStartup();
+    assert.equal(ctrl.snapshot().startingReservations, 0);
+    assert.equal(ctrl.snapshot().queuedSessions, 1);
+    assert.equal(ctrl.snapshot().activeSessions, 1);
+    used = 600;
+    first();
+    const second = await pending;
+    const next = ctrl.acquireSlot();
+    next.catch(() => {});
+    assert.equal(ctrl.snapshot().queuedSessions, 1);
+    second.finishStartup();
+    assert.equal(ctrl.snapshot().queuedSessions, 0);
+    const third = await next;
+    first.finishStartup();
+    second.finishStartup();
+    assert.equal(ctrl.snapshot().startingReservations, 1);
+    assert.equal(ctrl.snapshot().activeSessions, 2);
+    second();
+    third();
+    assert.equal(ctrl.snapshot().activeSessions, 0);
+    assert.equal(ctrl.snapshot().startingReservations, 0);
+  } finally {
+    ctrl.close();
+  }
+});
+
 test("readCgroupMemory parses cgroup v2 working set preserving unreclaimable shmem and max fallback", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agbr-cg2-"));
   try {

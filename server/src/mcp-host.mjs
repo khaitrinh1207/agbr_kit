@@ -234,6 +234,24 @@ function sendExecuteError(res,body,session,err,receipt=null){
   sendJsonResponse(res,{statusCode:structured?200:err.httpStatus,payload,headers:{"Mcp-Session-Id":session.id}});
 }
 
+function watchStartup(session) {
+  const { context, releaseSlot } = session;
+  const done = releaseSlot?.startupDone;
+  if (!done || done.aborted || !context.on) return;
+  const onLoad = (page) => {
+    if (session.closed || context !== session.context || page.isClosed?.()) return;
+    if (/^https?:\/\//i.test(page.url())) releaseSlot.finishStartup();
+  };
+  const detach = () => {
+    context.off("pageload", onLoad);
+    context.off("close", detach);
+    done.removeEventListener("abort", detach);
+  };
+  context.on("pageload", onLoad);
+  context.on("close", detach);
+  done.addEventListener("abort", detach, { once: true });
+}
+
 export class McpHost {
   constructor({
     admission,
@@ -471,6 +489,7 @@ export class McpHost {
         session.releaseContext = acquired.release;
         session.setLoopbackPermission = acquired.setLoopbackPermission || null;
         session.context = acquired.context;
+        watchStartup(session);
         const latestAllow = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
         if (latestAllow !== allowLoopback && session.setLoopbackPermission) {
           await this.#enqueueLoopbackPermission(session, latestAllow);
@@ -758,6 +777,7 @@ export class McpHost {
       }
 
       session.context = acquired.context;
+      watchStartup(session);
       session.releaseContext = acquired.release;
       session.setLoopbackPermission = acquired.setLoopbackPermission || null;
 

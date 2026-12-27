@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -680,11 +681,12 @@ test("McpHost protects in-flight initialize tunnel from reapExpiredSessions prun
   });
 
   const acquiredFlags = [];
+  const context = Object.assign(new EventEmitter(), { pages: () => [], close: async () => {} });
   const mockPool = {
     acquireContext: async ({ allowLoopbackNetwork }) => {
       acquiredFlags.push(allowLoopbackNetwork);
       return {
-        context: { pages: () => [], on: () => {}, off: () => {}, close: async () => {} },
+        context,
         workerIndex: 0,
         setLoopbackPermission: async () => true,
         release: async () => {},
@@ -781,6 +783,18 @@ test("McpHost protects in-flight initialize tunnel from reapExpiredSessions prun
     });
     assert.equal(callResp.status, 200);
     assert.deepEqual(acquiredFlags, [true]);
+    assert.equal(admission.snapshot().startingReservations, 1);
+    context.emit("pageload", { url: () => "about:blank" });
+    context.emit("pageload", { url: () => "https://closed.example/", isClosed: () => true });
+    const session = host.getSessionForClient(sid, "c1");
+    session.context = null;
+    context.emit("pageload", { url: () => "https://stale.example/" });
+    session.context = context;
+    assert.equal(admission.snapshot().startingReservations, 1);
+    context.emit("pageload", { url: () => "https://example.org/" });
+    assert.equal(admission.snapshot().startingReservations, 0);
+    assert.equal(admission.snapshot().activeSessions, 1);
+    assert.equal(context.listenerCount("pageload"), 0);
   } finally {
     await srv.close();
     await host.close();

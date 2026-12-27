@@ -349,28 +349,33 @@ export class AdmissionController {
 
   #grantSlot() {
     this.activeSessions += 1;
-    const reservation = { timer: null };
-    if (this.startupReserveMs > 0 && this.startupReserveMiB > 0) {
-      reservation.timer = setTimeout(() => {
-        this.reservations.delete(reservation);
-        this.#drainQueue();
-      }, this.startupReserveMs);
-      reservation.timer.unref?.();
-      this.reservations.add(reservation);
-    }
-
+    const reservation = { timer: null, done: new AbortController() };
+    const clearStartup = () => {
+      if (!this.reservations.delete(reservation)) return false;
+      clearTimeout(reservation.timer);
+      reservation.timer = null;
+      reservation.done.abort();
+      return true;
+    };
     let released = false;
-    return () => {
+    const release = () => {
       if (released) return;
       released = true;
-      if (reservation.timer) {
-        clearTimeout(reservation.timer);
-        reservation.timer = null;
-      }
-      this.reservations.delete(reservation);
+      clearStartup();
       this.activeSessions = Math.max(0, this.activeSessions - 1);
       this.#drainQueue();
     };
+    // Startup headroom and the active session have independent lifetimes.
+    release.finishStartup = () => {
+      if (clearStartup()) this.#drainQueue();
+    };
+    if (this.startupReserveMs > 0 && this.startupReserveMiB > 0) {
+      release.startupDone = reservation.done.signal;
+      reservation.timer = setTimeout(release.finishStartup, this.startupReserveMs);
+      reservation.timer.unref?.();
+      this.reservations.add(reservation);
+    }
+    return release;
   }
 
   #ensurePollTimer() {
@@ -514,6 +519,7 @@ export class AdmissionController {
     }
     for (const r of this.reservations) {
       if (r.timer) clearTimeout(r.timer);
+      r.done.abort();
     }
     this.reservations.clear();
     while (this.waitQueue.length > 0) {
