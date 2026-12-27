@@ -160,6 +160,26 @@ func (h *labelHarness) stop(t *testing.T) {
 	}
 }
 
+func requireRecoveryFirst(t *testing.T, response, owner string) {
+	t.Helper()
+	var reply struct {
+		Error struct {
+			Code    int
+			Message string
+		}
+	}
+	if err := json.Unmarshal([]byte(response), &reply); err != nil {
+		t.Fatal(err)
+	}
+	hint := fmt.Sprintf("pass context: %q", owner)
+	if owner == "" {
+		hint = "omit `context`"
+	}
+	if reply.Error.Code != -32602 || !strings.HasPrefix(reply.Error.Message, "To continue in that browser, "+hint+".") {
+		t.Fatalf("expected recovery advice first for owner %q, got %s", owner, response)
+	}
+}
+
 func execLine(id int, args string) string {
 	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"browser_execute","arguments":%s}}`, id, args)
 }
@@ -179,6 +199,7 @@ func TestBridgeRejectsSessionNameOwnedByNamedContext(t *testing.T) {
 	before := srv.totalCalls()
 
 	dup := h.send(t, execLine(3, `{"session_name":"overlay-check","code":"b"}`))
+	requireRecoveryFirst(t, dup, "overlay")
 	if !strings.Contains(dup, `"error"`) || !strings.Contains(dup, `overlay-check`) || !strings.Contains(dup, `context: \"overlay\"`) {
 		t.Fatalf("expected an error naming the owning context, got %s", dup)
 	}
@@ -215,6 +236,7 @@ func TestBridgeRejectsSessionNameOwnedByDefaultContext(t *testing.T) {
 
 	_ = h.send(t, execLine(2, `{"session_name":"reload-subform","code":"a"}`))
 	dup := h.send(t, execLine(3, `{"context":"reload-sub","session_name":"reload-subform","code":"b"}`))
+	requireRecoveryFirst(t, dup, "")
 	if !strings.Contains(dup, `"error"`) || !strings.Contains(dup, "default context") {
 		t.Fatalf("expected rejection naming the default context, got %s", dup)
 	}
@@ -228,6 +250,7 @@ func TestBridgeLiveViewRejectsSessionNameOwnedByAnotherContext(t *testing.T) {
 
 	_ = h.send(t, execLine(2, `{"context":"overlay","session_name":"overlay-check","code":"a"}`))
 	dup := h.send(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser_live_view","arguments":{"open":false,"session_name":"overlay-check"}}}`)
+	requireRecoveryFirst(t, dup, "overlay")
 	if !strings.Contains(dup, `"error"`) || strings.Contains(dup, "Live View ready") || !strings.Contains(dup, `context: \"overlay\"`) {
 		t.Fatalf("expected browser_live_view to reject the duplicate name, got %s", dup)
 	}
@@ -308,6 +331,7 @@ func TestBridgeRejectsNamedContextWhoseDefaultLabelIsTaken(t *testing.T) {
 	_ = h.send(t, execLine(2, `{"session_name":"overlay","code":"a"}`))
 	before := srv.totalCalls()
 	dup := h.send(t, execLine(3, `{"context":"overlay","code":"b"}`))
+	requireRecoveryFirst(t, dup, "")
 	if !strings.Contains(dup, `"error"`) || !strings.Contains(dup, "default context") {
 		t.Fatalf("expected rejection of context overlay whose label is taken, got %s", dup)
 	}

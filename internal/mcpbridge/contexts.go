@@ -350,11 +350,11 @@ func (b *Bridge) claimSessionName(slot *contextSlot, name string, explicit bool)
 			routeHint = "omit `context`"
 		}
 		if !explicit {
-			return fmt.Errorf("context %q would show in Live View as %q, which %s already uses as its session_name in this MCP connection. "+
-				"Pass a different session_name with this context, use another context ID, or %s to keep working in that browser", slot.key, trimmed, owner, routeHint)
+			return fmt.Errorf("To continue in that browser, %s. Context %q would show in Live View as %q, which %s already uses as its session_name. "+
+				"For a separate browser, pass a different session_name or use another context ID", routeHint, slot.key, trimmed, owner)
 		}
-		return fmt.Errorf("session_name %q is already used by %s in this MCP connection; "+
-			"reusing it would show two Live View sessions with the same name. Choose a different session_name, or %s to keep working in that browser", trimmed, owner, routeHint)
+		return fmt.Errorf("To continue in that browser, %s. The session_name %q is already used by %s in this MCP connection. "+
+			"For a separate browser, choose a different session_name", routeHint, trimmed, owner)
 	}
 	slot.setSessionName(trimmed)
 	return nil
