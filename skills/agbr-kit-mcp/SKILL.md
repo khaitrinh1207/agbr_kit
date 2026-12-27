@@ -49,7 +49,7 @@ const values = [await browser.value("#name"), await browser.isChecked("#terms")]
 if (values[0] !== "Ada" || !values[1]) return { values, submitted: false };
 await browser.click({ role: "button", name: "Submit" });
 await browser.waitForURL(/thanks/);
-return { values, confirmation: await browser.text("body") };
+return { values, confirmation: await browser.text("body", { pierce: true }) };
 ```
 
 For long documents call `browser.read({ heading: "Getting Started", query: "example", maxChars: 800 })`.
@@ -111,7 +111,9 @@ safe to share. It does not verify image contents or parse PDF bytes.
    - `browser.eval(fn, arg?, { frame? })` accepts plain/arrow functions directly (or expression strings) and runs inside the Chromium page (or matching `frame`) renderer.
    - `browser.waitForURL(pattern, { timeout?, waitUntil? })`: plain schemeless string matches as URL substring; strings with `*`, `{a,b}`, or a URL scheme use Playwright native matching; `RegExp` tests `href` (default `15000 ms`, `waitUntil: "domcontentloaded"`).
    - `browser.scroll({ target?, x?, y?, block?, inline? })` scrolls an element into view (`block: "center", inline: "nearest"`) or scrolls a container/window by `(x, y)`.
-   - Network & diagnostics: `mockRoute`, `abortRoute`, `modifyRoute`, `unroute`, `routes`, `setExtraHTTPHeaders`, `setOffline`, `clearDiagnostics`, `metrics`, `pdf`, `startTracing` / `stopTracing`, and `screenshot({ format, save, mask, attach, timeout })`.
+   - Network & diagnostics: `mockRoute`, `abortRoute`, `modifyRoute`, `unroute`, `routes`, `setExtraHTTPHeaders`, `setOffline`, `clearDiagnostics`, `metrics`, `pdf`, `startTracing` / `stopTracing`, and `screenshot({ target, fullPage, format, quality, save, mask, attach, timeout })`.
+   - Unknown screenshot options throw before capture. Use `target` for a crop. For a smaller image, set `remoteOnly: true` on `browser_execute` and run `const shot = await browser.screenshot({ save: true, attach: false }); return browser.previewFile(shot.download.name, { maxEdge: 512 });`. Use viewport coordinates for `mouseClick`, never pixels from a scaled preview.
+   - For web components, `browser.text("body", { pierce: true })` reads visible text through open shadow roots and slots. Scope the first argument to a particular form when possible. The default remains native `innerText`.
    - Interaction & emulation: `dragAndDrop`, `mouseClick`, `mouseMove`, `dblclick`, `clear`, `focus`, `allTexts`, `allAttrs`, `boundingBox`, `isChecked`, `isDisabled`, `isEditable`, `waitForPopup`, `dialogs` / queued `handleDialog`, `clipboardRead` / `clipboardWrite`, `emulateMedia`, `setGeolocation`, `grantPermissions` / `clearPermissions`, `addCookies`, `clearCookies(filter?)`, `storageState()`, and `resetContext({ storageState, device, viewport, userAgent, isMobile, hasTouch, deviceScaleFactor, timezoneId, locale, colorScheme, geolocation, permissions })`.
    - Unscoped `browser.snapshot()`, `browser.text()`, and `browser.html()` resolve `.first()` automatically so multi-`<body>` pages never fail strict mode.
 
@@ -158,6 +160,7 @@ When multiple in-process subagents or `/swarm` workers share a single parent std
 ## File Uploads, Downloads & Response Capture
 
 - **Direct upload**: `browser_file_upload({ paths: ["fixtures/invoice.pdf"], target: "#file-input" })` (omit `target` to satisfy an open file chooser; pass `paths: []` to clear a pending chooser).
+- The page receives the sanitized basename for both upload methods. Keep handles separate even when filenames match.
 - **Two-step Code Mode upload**:
   1. Call `browser_file_upload({ paths: ["fixtures/invoice.pdf"], stageOnly: true })` → receives opaque `uploadHandles`.
   2. Inside `browser_execute`, call `await browser.setInputFiles("#file-input", uploadHandles)`.
@@ -258,7 +261,7 @@ return intl;
   - Visual inspection or manual troubleshooting
 - **Non-blocking, cold-start safe & reconnect-resilient**: `browser_live_view` and `browser_docs` dispatch out-of-band over stdio MCP without waiting on an in-flight `browser_execute`. Links include `#session=<id>&name=<sessionName>` (when named) so Live View focuses the calling session immediately and automatically re-attaches to the replacement session matching `sessionName` after a `tunnel_closed` reconnect (and recovers cleanly when returning to a pinned tab after idle).
 - **Naming sessions for multi-agent Live View**: Pass `session_name` in `browser_live_view` or `browser_execute({ code, session_name })`, call `await browser.setSessionName("checkout-payment")` (metadata-only — never eagerly launches Chromium), or configure `--session-name` / `AGBR_SESSION_NAME` / `.agbr.json`.
-  - A `session_name` belongs to one context per MCP connection. Reusing it from another context (most often a call that forgot `context`) is rejected (error `-32602`, "session_name ... is already used by context ..."): pass the context it names and retry, or choose another name. A named context's ID is also its default name, and a name configured with `--session-name` / `AGBR_SESSION_NAME` belongs to the default context. Names set from inside a script with `browser.setSessionName()`, and names used by other MCP connections, are not checked; Live View tells those apart with a short id suffix.
+  - A `session_name` belongs to one context per MCP connection. On error `-32602` for a duplicate name, follow the first sentence. Pass the owning `context` exactly or omit it for the default browser. Choose another name only for a separate browser. A named context's ID is also its default name, and a name configured with `--session-name` / `AGBR_SESSION_NAME` belongs to the default context. Names set from inside a script with `browser.setSessionName()`, and names used by other MCP connections, are not checked; Live View tells those apart with a short id suffix.
   - The first call that lands on the default context because `context` was omitted, while named contexts are open, returns an extra note. It means that call opened a separate browser (an extra Live View tile): keep passing `context` on every call, or pass `context: ""` when you really mean the default context.
   - Live View appends a short session id when two agents pick the same name, shows `idle Nm` on sessions no agent has touched for a minute, and follows the tab the agent makes active (`newTab`, `switchTab`, `closeTab`, `waitForPopup`) unless a human holds Takeover.
   - Live View arranges tiles by the number of live browser sessions, like a video call: one session fills the screen, two or more share an equal grid, so do not ask the user to pick a layout. A layout the user picks from the layout presets persists and turns this off (picking Auto Fit turns it back on); the Focus/Grid buttons and `Alt+1`/`Alt+2` only pause it until the page reloads, and it waits while a human holds Takeover.
@@ -288,7 +291,7 @@ Use `browser.console({ level: "error", tab: "current" })`, `browser.network({ fa
 | `max_pages_exceeded` / `tab_gone` | Call `browser.tabs()`: close unused tabs via `browser.closeTab(index)`, or `switchTab` to one that is still open. |
 | `upload_disabled_unsafe_root` / `upload_outside_root` / `upload_secret_denied` / `upload_symlink_escape` | Use a non-secret regular file inside `--upload-dir`, or reconfigure `--upload-dir` via `agbr-kit-setup`. |
 | `ssrf_ip_blocked` / `direct_port_denied` / `vpn_not_allowlisted` / `vpn_port_denied` | Blocked by fail-closed proxy; allowlist `--local-ports` or Mode B VPN rules via `agbr-kit-setup`. |
-| `ssh_connect_failed` / `local_connect_failed` | The server cannot be reached. The tools are listed even when it is down, so this can first appear on a browser call. Tell the user the reason in the message and use `agbr-kit-setup`; once the server is reachable, later calls connect again. Only a change to the MCP entry itself (host, port, key file path) needs an MCP restart. |
+| `ssh_connect_failed` / `local_connect_failed` | For `sandbox not found`, check that the sandbox exists and the SSH target still points to it after a move. The tools are listed even when it is down, so this can first appear on a browser call. Tell the user the reason in the message and use `agbr-kit-setup`; once the server is reachable, later calls connect again. Only a change to the MCP entry itself (host, port, key file path) needs an MCP restart. |
 | `ssh_auth_denied` / `ssh_passphrase_locked` / `ssh_host_key_unknown` | SSH refused the connection. Tell the user what the message advises; once it is fixed, call the tool again (no MCP restart needed; the client tries at most every 15 s). |
 | `key_missing` / `key_revoked` / `key_invalid` / `protocol_mismatch` | Permanent auth/protocol errors fail fast (no retry); switch to `agbr-kit-setup` (`doctor`, key rotation, or server `status`). |
 | `memory_limit_reached` / `shm_limit_reached` / `disk_limit_reached` / `queue_full` / `queue_timeout` | Server capacity or admission limit, not auth: close idle tabs or contexts (`browser_close_context`) and retry, or raise `BROWSER_MEM_LIMIT` / `MAX_QUEUE` via `agbr-kit-setup`. |

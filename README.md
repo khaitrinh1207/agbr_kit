@@ -187,7 +187,7 @@ Scripts run in a [QuickJS](https://github.com/quickjs-ng/quickjs) sandbox on the
 |---|---|
 | `browser_execute` | Run a script against the browser |
 | `browser_docs` | Look up the script API by topic |
-| `browser_file_upload` | Send a file from your upload folder to the page |
+| `browser_file_upload` | Send a file to the page with its original basename, even when two files share a name |
 | `browser_live_view` | Get the Live View link |
 | `browser_wait_for_release` | Wait until you hand control back |
 | `browser_close_context` | Close one agent's browser |
@@ -206,6 +206,10 @@ What a script can do:
 | **Files** | `screenshot`, `pdf`, `downloads`, `previewFile`, `exportFile`, `saveResponseBody` |
 
 It also helps agents avoid common mistakes:
+
+- For forms built with web components, `browser.text("body", { pierce: true })` includes visible text inside open shadow roots.
+- `browser.screenshot()` reports unknown options such as `scale`. Use `target` to capture a region, or save the screenshot and call `previewFile` for a smaller copy.
+- If two contexts claim the same session name, the error first explains how to return to the original browser.
 
 - `steps` runs a sequence and checks the result of each step. It stops at the first one that cannot be confirmed.
 - If a script fails after it clicked or typed, the error lists the actions that already ran, so the agent does not submit twice.
