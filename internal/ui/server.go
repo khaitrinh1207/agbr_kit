@@ -8,7 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	_ "embed"
+	"embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -35,6 +35,9 @@ var liveHTML []byte
 
 //go:embed assets/logo-mark.png
 var logoMarkPNG []byte
+
+//go:embed assets/agents/*.png assets/agents/*.svg
+var agentLogos embed.FS
 
 const (
 	SessionCookieName       = "agbr_ui"
@@ -670,7 +673,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/assets/logo.png" || r.URL.Path == "/favicon.ico" {
-		s.handleLogoAsset(w, r)
+		serveStaticImage(w, r, "image/png", logoMarkPNG)
+		return
+	}
+	if name, ok := strings.CutPrefix(r.URL.Path, "/assets/agents/"); ok {
+		logo, err := agentLogos.ReadFile("assets/agents/" + name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		contentType := "image/png"
+		if path.Ext(name) == ".svg" {
+			contentType = "image/svg+xml"
+		}
+		serveStaticImage(w, r, contentType, logo)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/live/") {
@@ -680,17 +696,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-func (s *Server) handleLogoAsset(w http.ResponseWriter, r *http.Request) {
+func serveStaticImage(w http.ResponseWriter, r *http.Request, contentType string, body []byte) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(logoMarkPNG)
+	_, _ = w.Write(body)
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {

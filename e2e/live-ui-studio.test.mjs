@@ -44,6 +44,20 @@ function loadPlaywright() {
 const { chromium } = loadPlaywright();
 const LIVE_HTML = fs.readFileSync(path.join(REPO_ROOT, "internal", "ui", "assets", "live.html"), "utf8");
 const LOGO_PNG = fs.readFileSync(path.join(REPO_ROOT, "internal", "ui", "assets", "logo-mark.png"));
+const AGENT_LOGO_DIR = path.join(REPO_ROOT, "internal", "ui", "assets", "agents");
+
+function serveStaticAsset(pathname, res) {
+  if (pathname === "/assets/logo.png" || pathname === "/favicon.ico") {
+    res.writeHead(200, { "Content-Type": "image/png" });
+    res.end(LOGO_PNG);
+    return true;
+  }
+  const file = /^\/assets\/agents\/([a-z0-9-]+\.(png|svg))$/.exec(pathname);
+  if (!file || !fs.existsSync(path.join(AGENT_LOGO_DIR, file[1]))) return false;
+  res.writeHead(200, { "Content-Type": file[2] === "svg" ? "image/svg+xml" : "image/png" });
+  res.end(fs.readFileSync(path.join(AGENT_LOGO_DIR, file[1])));
+  return true;
+}
 
 async function makeRealTestImageBytes(browser, width, height, color, format) {
   const page = await browser.newPage({ viewport: { width, height } });
@@ -284,11 +298,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
       res.end(html);
       return;
     }
-    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
-      res.writeHead(200, { "Content-Type": "image/png" });
-      res.end(LOGO_PNG);
-      return;
-    }
+    if (serveStaticAsset(u.pathname, res)) return;
     if (u.pathname === "/api/live/sessions") {
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify({
@@ -1200,11 +1210,7 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
       res.end(html);
       return;
     }
-    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
-      res.writeHead(200, { "Content-Type": "image/png" });
-      res.end(LOGO_PNG);
-      return;
-    }
+    if (serveStaticAsset(u.pathname, res)) return;
     if (u.pathname === "/api/live/sessions") {
       if (holdFirstPoll) {
         await new Promise((resolve) => { releaseFirstPoll = resolve; });
@@ -1594,11 +1600,7 @@ test("Live View UI regressions (P2-1, P2-8 & toast dedup): hidden tab pauses WS 
       res.end(html);
       return;
     }
-    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
-      res.writeHead(200, { "Content-Type": "image/png" });
-      res.end(LOGO_PNG);
-      return;
-    }
+    if (serveStaticAsset(u.pathname, res)) return;
     if (u.pathname === "/api/live/sessions") {
       pollHits += 1;
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -1790,11 +1792,7 @@ test("Live View Wave 1 & user features: hide unused sessions, stable 502 reconne
       res.end(html);
       return;
     }
-    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
-      res.writeHead(200, { "Content-Type": "image/png" });
-      res.end(LOGO_PNG);
-      return;
-    }
+    if (serveStaticAsset(u.pathname, res)) return;
     if (u.pathname === "/api/live/sessions") {
       if (failSessionsWith502) {
         res.writeHead(502, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -2180,11 +2178,7 @@ test("Live View real Chromium E2E: live.html <-> attachSessionStream <-> Chromiu
 </html>`);
       return;
     }
-    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
-      res.writeHead(200, { "Content-Type": "image/png" });
-      res.end(LOGO_PNG);
-      return;
-    }
+    if (serveStaticAsset(u.pathname, res)) return;
     if (u.pathname === "/api/live/sessions") {
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify({
@@ -2504,11 +2498,7 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
       res.end(LIVE_HTML.replaceAll("__AGBR_CSP_NONCE__", "w3-nonce"));
       return;
     }
-    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
-      res.writeHead(200, { "Content-Type": "image/png" });
-      res.end(LOGO_PNG);
-      return;
-    }
+    if (serveStaticAsset(u.pathname, res)) return;
     if (u.pathname === "/api/live/sessions") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ sessions, health: { ok: true, workers: { active: 1, warm: 1, max: 4 }, sessions: { active: sessions.length, queued: 0 }, memoryWorkingSetPct: 22, shmPct: 5, filesFreeMiB: 4096 } }));
@@ -2729,11 +2719,7 @@ async function startAutoLayoutServer(sessions, jpeg) {
       res.end(LIVE_HTML.replaceAll("__AGBR_CSP_NONCE__", nonce));
       return;
     }
-    if (u.pathname === "/assets/logo.png" || u.pathname === "/favicon.ico") {
-      res.writeHead(200, { "Content-Type": "image/png" });
-      res.end(LOGO_PNG);
-      return;
-    }
+    if (serveStaticAsset(u.pathname, res)) return;
     if (u.pathname === "/api/live/sessions") {
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify({ sessions, health: { ok: true, protocolVersion: 1 } }));
@@ -2976,6 +2962,66 @@ test("Live View auto layout follows the number of live browsers like a video cal
     const stage = await page.locator("#grid-stage").boundingBox();
     const last = await page.locator("#grid-stage > .tile").last().boundingBox();
     assert.ok(Math.abs(last.x + last.width / 2 - stage.x - stage.width / 2) < 1, "Auto centers the incomplete last row");
+  } finally {
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Live View marks each session with the logo of its agent, not with its place in the list", async () => {
+  // MCP clientInfo names, in the spelling the clients send, plus unknown and missing ones.
+  const expected = [
+    ["claude-code", "Claude Code"],
+    ["codex-mcp-client", "Codex"],
+    ["claude-ai", "Claude"],
+    ["cursor-vscode", "Cursor"],
+    ["Visual Studio Code", "VS Code"],
+    ["antigravity-client", "Antigravity"],
+    ["opencode", "OpenCode"],
+    ["Zed", "Zed"],
+    ["authorized-bot", "authorized-bot"],
+    ["unknown", "Unknown agent"],
+    ["Claude-Code", "Claude Code"],
+    ["openclaude", "OpenClaude"],
+    ["github-copilot-developer", "GitHub Copilot"],
+  ];
+  // The table in live.html and the bundled files must not drift apart.
+  const listed = [...new Set([...LIVE_HTML.matchAll(/"([a-z0-9-]+\.(?:png|svg))"/g)].map((m) => m[1]))].sort();
+  assert.deepEqual(listed, fs.readdirSync(AGENT_LOGO_DIR).sort());
+  const sessions = expected.map(([name], i) => makeAutoLayoutSession(`sess-${i}`, name));
+  const browser = await launchTestChromium();
+  const jpeg = await makeRealTestImageBytes(browser, 960, 540, "#2563eb", "jpeg");
+  const { server, port } = await startAutoLayoutServer(sessions, jpeg);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction((n) => document.querySelectorAll(".session-row .agent-mark").length === n, expected.length);
+    const readMarks = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll(".session-row")].map((row) => {
+      const mark = row.querySelector(".agent-mark");
+      return [row.dataset.sessionId, { label: mark.title, logo: mark.innerHTML }];
+    })));
+    const marks = await readMarks();
+    assert.deepEqual(expected.map((_, i) => marks[`sess-${i}`].label), expected.map(([, label]) => label));
+    assert.deepEqual(marks["sess-10"], marks["sess-0"], "two sessions of one agent share its logo");
+    assert.equal(marks["sess-8"].logo, marks["sess-9"].logo, "unknown agents share the neutral mark");
+    const files = expected.map((_, i) => /[a-z0-9-]+\.(?:png|svg)/.exec(marks[`sess-${i}`].logo)?.[0]);
+    assert.deepEqual(files, [
+      "claude.svg", "codex.svg", "claude.svg", "cursor.png", "vscode.svg", "antigravity.png", "opencode.svg", "zed.svg",
+      undefined, undefined, "claude.svg", "openclaude.png", "copilot.svg",
+    ]);
+    await page.waitForFunction(() => [...document.querySelectorAll(".agent-mark img")].every((img) => img.complete && img.naturalWidth > 0));
+
+    const titled = await page.locator(".tile").evaluateAll((tiles) => tiles.map((tile) => [
+      tile.dataset.sessionId, tile.querySelector(".browser-title .agent-mark").innerHTML,
+    ]));
+    assert.ok(titled.length > 0);
+    for (const [id, logo] of titled) assert.equal(logo, marks[id].logo, `title bar and sidebar agree for ${id}`);
+
+    // The first session closes: the others move up and keep their logo.
+    sessions.shift();
+    await page.waitForFunction(() => !document.querySelector('.session-row[data-session-id="sess-0"]'), null, { timeout: 9000 });
+    const { "sess-0": _closed, ...kept } = marks;
+    assert.deepEqual(await readMarks(), kept);
   } finally {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));

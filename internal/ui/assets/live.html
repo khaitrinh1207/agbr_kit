@@ -1632,8 +1632,11 @@
   .session-row.focused { background:var(--accent-soft); color:var(--accent); }
   .session-row.focused:before { display:none; }
   .session-row.drop-over { outline:2px solid var(--accent); background:var(--accent-soft); }
-  .agent-mark { display:grid; place-items:center; color:white; font-size:15px; font-weight:650; border-radius:9px; flex:none; }
-  .session-row .agent-mark { position:absolute; left:10px; top:10px; width:31px; height:31px; }
+  .agent-mark { display:grid; color:var(--text); flex:none; }
+  .agent-mark > * { width:100%; height:100%; border-radius:20%; object-fit:contain; }
+  .agent-mark > span { background:currentColor; mask:center / contain no-repeat; }
+  .agent-mark svg.ic { width:100%; height:100%; color:var(--text-muted); }
+  .session-row .agent-mark { position:absolute; left:12px; top:12px; width:27px; height:27px; }
   .session-row .srow-name { font-size:14px; line-height:1.4; font-weight:600; color:inherit; letter-spacing:-.02em; }
   .session-row .srow-sub { display:none; }
   .session-row .agent-tag { min-width:50px; }
@@ -1712,7 +1715,7 @@
     .browser-title .agent-mark { display:none; }
     .browser-title .tile-grip { inset:0; height:100%; }
   }
-  .browser-title .agent-mark { width:19px; height:19px; font-size:11px; border-radius:6px; }
+  .browser-title .agent-mark { width:18px; height:18px; }
   .browser-title .tile-chip:hover .tile-grip { opacity:1; background:var(--bg-chrome); }
   .browser-title .tile-badges { display:none; }
   .browser-title .nav-group { margin-left:clamp(8px,2.8cqw,14px); }
@@ -5396,15 +5399,82 @@
       imeProxyEl.focus({ preventScroll: true });
     }
   });
+  // Agent logos: [words in the MCP client name, label, file in assets/agents]. The first match wins,
+  // so "cursor-vscode" is Cursor. Sources and trademarks: see NOTICE.
+  const AGENT_LOGOS = [
+    ["claude-code", "Claude Code", "claude.svg"],
+    ["claude", "Claude", "claude.svg"],
+    ["openclaude", "OpenClaude", "openclaude.png"],
+    ["codex", "Codex", "codex.svg"],
+    ["cursor", "Cursor", "cursor.png"],
+    ["antigravity", "Antigravity", "antigravity.png"],
+    ["opencode", "OpenCode", "opencode.svg"],
+    ["copilot", "GitHub Copilot", "copilot.svg"],
+    ["windsurf", "Windsurf", "windsurf.svg"],
+    ["zed", "Zed", "zed.svg"],
+    ["gemini", "Gemini", "gemini.png"],
+    ["grok", "Grok", "grok.svg"],
+    ["cline", "Cline", "cline.png"],
+    ["kilo", "Kilo Code", "kilo.svg"],
+    ["kilocode", "Kilo Code", "kilo.svg"],
+    ["kiro", "Kiro", "kiro.png"],
+    ["goose", "Goose", "goose.png"],
+    ["amp", "Amp", "amp.png"],
+    ["droid", "Droid", "droid.svg"],
+    ["devin", "Devin", "devin.png"],
+    ["trae", "Trae", "trae.png"],
+    ["qwen", "Qwen Code", "qwen-code.png"],
+    ["kimi", "Kimi", "kimi.png"],
+    ["mistral", "Mistral Vibe", "mistral-vibe.png"],
+    ["auggie", "Auggie", "aug.png"],
+    ["augment", "Auggie", "aug.png"],
+    ["continue", "Continue", "continue.png"],
+    ["aider", "Aider", "aider.svg"],
+    ["crush", "Crush", "crush.png"],
+    ["rovo", "Rovo Dev", "rovo.png"],
+    ["codebuddy", "CodeBuddy", "codebuddy.png"],
+    ["codebuff", "Codebuff", "codebuff.png"],
+    ["freebuff", "Freebuff", "freebuff.png"],
+    ["command-code", "Command Code", "command-code.png"],
+    ["qoder", "Qoder", "qoder.png"],
+    ["minimax", "MiniMax Code", "minimax-code.png"],
+    ["mimo", "MiMo Code", "mimo-code.png"],
+    ["deepseek", "DeepSeek", "dsh.png"],
+    ["zcode", "ZCode", "zcode.png"],
+    ["muse", "Muse", "muse.png"],
+    ["ante", "Ante", "ante.png"],
+    ["autohand", "Autohand Code", "autohand.png"],
+    ["openclaw", "OpenClaw", "openclaw.png"],
+    ["hermes", "Hermes", "hermes.png"],
+    ["jcode", "Jcode", "jcode.png"],
+    ["reasonix", "Reasonix", "reasonix.png"],
+    ["prime-agent", "Prime Agent", "prime-agent.png"],
+    ["omp", "OMP", "omp.svg"],
+    ["pi", "Pi", "pi.svg"],
+    ["visual-studio-code", "VS Code", "vscode.svg"],
+    ["vscode", "VS Code", "vscode.svg"],
+  ];
+  // One-color logos are drawn as a mask, so they follow the text color of the theme.
+  const MONO_LOGOS = /^(aider|codex|copilot|grok|opencode|pi|windsurf|zed)\./;
+
   function setMark(el, s) {
-    const colors = ["#12443b","#af5535","#39518a","#6557cf","#3e6492","#7c4564","#503f75"];
-    const index = Math.max(0, state.sessions.findIndex(item => item.id === s.id));
-    el.style.backgroundColor = colors[index % colors.length];
-    el.replaceChildren();
-    if (index === 0) el.append(makeSvg([{tag:"path",attrs:{fill:"currentColor",stroke:"none",d:"M1 11a11 11 0 0 1 22 0ZM1 13a11 11 0 0 0 22 0Z"}}]));
-    else if (index === 1) el.textContent = displayNameOf(s).slice(0,1).toUpperCase();
-    else if (index === 2 || index === 3) el.append(makeSvg([{tag:"path",attrs:{fill:"currentColor",stroke:"none","fill-rule":"evenodd",d:index === 2 ? "M2 20 11 3l5 10 3-5 5 12Z" : "M0 12 12 0l12 12-12 12zM6 12l6 6 6-6-6-6z"}}]));
-    else el.textContent = displayNameOf(s).slice(0,1).toUpperCase();
+    const raw = String(s.agentName || "").trim();
+    if (el.dataset.agent === raw) return;
+    el.dataset.agent = raw;
+    const words = `-${raw.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-`;
+    const [, label, file] = AGENT_LOGOS.find(([key]) => words.includes(`-${key}-`)) || [];
+    el.title = label || (raw && raw !== "unknown" ? raw : "Unknown agent");
+    if (!file) {
+      el.replaceChildren(makeSvg([
+        {tag:"rect",attrs:{x:3,y:8,width:18,height:12,rx:3.5}},{tag:"path",attrs:{d:"M12 8V4M9 13v2M15 13v2"}},
+      ]));
+      return;
+    }
+    const src = `/assets/agents/${file}`;
+    const logo = document.createElement(MONO_LOGOS.test(file) ? "span" : "img");
+    if (logo.localName === "img") Object.assign(logo, { src, alt: "", draggable: false });
+    else logo.style.maskImage = `url("${src}")`;
+    el.replaceChildren(logo);
   }
 
   function iconButton(label, cls, svg, action) {

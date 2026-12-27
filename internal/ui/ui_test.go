@@ -154,6 +154,32 @@ func TestUINonceCookieAndOriginGuards(t *testing.T) {
 		}
 	}
 
+	// 4d. Agent logos serve with their own type; anything else under the prefix is 404.
+	for assetPath, want := range map[string]string{
+		"/assets/agents/claude.svg":       "image/svg+xml",
+		"/assets/agents/cursor.png":       "image/png",
+		"/assets/agents/":                 "",
+		"/assets/agents/missing.svg":      "",
+		"/assets/agents/%2e%2e/live.html": "",
+	} {
+		aResp, err := noRedirectClient.Get(srv.BaseURL() + assetPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aBytes, _ := io.ReadAll(aResp.Body)
+		_ = aResp.Body.Close()
+		if want == "" {
+			if aResp.StatusCode == http.StatusOK {
+				t.Fatalf("%s must not be served, got 200 (%d bytes)", assetPath, len(aBytes))
+			}
+			continue
+		}
+		if aResp.StatusCode != http.StatusOK || aResp.Header.Get("Content-Type") != want ||
+			aResp.Header.Get("X-Content-Type-Options") != "nosniff" || len(aBytes) < 100 {
+			t.Fatalf("unexpected agent logo %s: status=%d ct=%q len=%d", assetPath, aResp.StatusCode, aResp.Header.Get("Content-Type"), len(aBytes))
+		}
+	}
+
 	// 5. GET /api/live/sessions requires Sec-Fetch-Site: same-origin.
 	reqBadFetch, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/api/live/sessions", nil)
 	reqBadFetch.AddCookie(authCookie)
