@@ -42,16 +42,18 @@ registration to the user unless they explicitly request a config write.
 agbr status [--json]            # Compose state + live /health telemetry
 agbr logs -f                    # Stream logs (--service agbr-gateway|agbr-browser, --tail N)
 agbr stop && agbr start         # Or `agbr restart` to recreate containers after .env changes
-agbr upgrade --version <tag>    # Prints prior digests, pulls images, verifies /health (auto-rollback on fail)
+agbr upgrade [--version <tag>]  # Prints prior digests, pulls images, verifies /health (auto-rollback on fail)
 agbr config get|set|list        # Safely read or update <stateDir>/.env
 agbr backup [--output <path>]   # Create 0600 tar.gz backup (`agbr restore <archive>` restores safely)
 agbr support-bundle             # Collect redacted diagnostics archive (zero secrets/keys/hashes)
 agbr destroy [--purge]          # Stop & remove volumes (--purge deletes state dir)
 ```
 
-To upgrade **both** the CLI binary and Compose template (keeping existing active connect keys): re-run `install.sh | sh`, then `agbr setup -a`.
+**To upgrade, update the CLI first:** re-run `install.sh | sh`, then `agbr upgrade` without `--version`. It installs the images and Compose template that belong to that CLI and keeps connect keys and `.env` settings. `--version <tag>` changes only the images; the template still comes from the installed CLI.
 
-To migrate a legacy `sudo` (`/var/lib/agbr`) install once to non-root `~/.agbr/server` without rotating keys:
+Do not use `agbr setup -a` to upgrade a tuned server. It keeps the keys and most `.env` values, but resets the port, session TTL, browser RAM, `/dev/shm` and worker counts unless you pass `--port`, `--ttl-min` and `--ram-mib` again (`/dev/shm` and workers follow the RAM value).
+
+To migrate a legacy `sudo` (`/var/lib/agbr`) install once to non-root `~/.agbr/server` without rotating keys (only the keys move: note custom settings in the old `.env` first, pass `--port`, `--ttl-min` and `--ram-mib` to the last command, and set the others with `agbr config set`, then `agbr restart`):
 
 ```bash
 sudo agbr stop --state-dir /var/lib/agbr
@@ -77,8 +79,10 @@ agbr setup -a
 agbr keys create --label ci-runner --expires 90d --no-direct-http --max-tunnels 2 --print-config
 agbr keys list [--json]
 agbr keys rotate <kid> [--grace 24h] [--expires 90d]   # Mints replacement keeping clientId & scopes
-agbr keys revoke <kid>                                 # Immediately drops active tunnels & direct HTTP sessions
+agbr keys revoke <kid>                                 # Drops active tunnels & direct HTTP sessions within 2 s
 ```
+
+`create` and `rotate` print the new key once: have the operator run them and save the key to an owner-only file. Other `keys create` limits: `--allowed-modes code,classic`, `--no-local-ports`, `--no-mode-b`, `--max-direct-sessions N`.
 
 ## 3. Workstation MCP Integration
 
@@ -107,7 +111,7 @@ Save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key
 }
 ```
 
-- `@agbr-kit/mcp` is published on npm with prebuilt platform binaries (`darwin/{arm64,x64}`, `linux/{x64,arm64}`, `win32/{x64,arm64}`) — no workstation CLI install is required. Passthrough commands work via `npx` too (e.g., `npx -y -q @agbr-kit/mcp doctor --ssh user@your-vps --json`, `npx -y -q @agbr-kit/mcp sessions list --ssh user@your-vps`, `npx -y -q @agbr-kit/mcp vpn test https://app.internal/`).
+- `@agbr-kit/mcp` is published on npm with prebuilt platform binaries (`darwin/{arm64,x64}`, `linux/{x64,arm64}`, `win32/{x64,arm64}`) — no workstation CLI install is required. Passthrough commands work via `npx` too (e.g., `npx -y -q @agbr-kit/mcp doctor --ssh user@your-vps --json`, `npx -y -q @agbr-kit/mcp sessions list --ssh user@your-vps`, `npx -y -q @agbr-kit/mcp vpn test https://app.internal/ --ssh user@your-vps`); each also needs the key, from `--key-file`, `AGBR_KEY_FILE` or `--env-file`, unless a saved profile holds it.
 - **HTTPS/WSS Tunnel without SSH (`--url`):** connect via `--url wss://browser.example.com/v1/tunnel-ws` (or `AGBR_URL`) with optional `--tls-ca`, `--tls-client-cert`, and `--tls-client-key` (`AGBR_TLS_CA`, `AGBR_TLS_CLIENT_CERT`, `AGBR_TLS_CLIENT_KEY`) behind Caddy/Nginx (see `deploy/examples/`) while keeping full `yamux` Mode B, `--local-ports`, Live View, and Tunnel Resume support.
 - **Load from a workspace `.env` file (no wrapper scripts):** pass `--env-file /path/to/.env` (repeatable) to `mcp`, `doctor`, `ui`, `vpn list|test`, or `sessions` (`vpn add|remove` only edit `.agbr.json` and take no `--env-file`; `mcp-config --env-file <path>` only embeds the path in the generated entry) — reads only `AGBR_*` variables (including `AGBR_UI_NONCE_TTL_SEC`, `AGBR_UI_IDLE_TIMEOUT`, `AGBR_TIMEZONE`, `AGBR_LOCALE`), ignores unrelated secrets, keeps them out of child process env, and falls back to the `.env` file's parent directory for `.agbr.json` discovery.
 - Use `--ssh local` (or `AGBR_SSH=local`) when Docker runs on the same workstation (dials `127.0.0.1:9300` without SSH).
@@ -130,7 +134,7 @@ Save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key
 | `opencode` | `~/.config/opencode/opencode.json` | JSON (`mcp`, `type: "local"|"remote"`) |
 
 ```bash
-agbr mcp-config --ssh user@your-vps --client claude --local-ports 3000,5173 [--write]
+agbr mcp-config --ssh user@your-vps --key-file ~/.agbr/vps.key --client claude --local-ports 3000,5173 [--write]
 agbr mcp-config --url wss://browser.example.com/v1/tunnel-ws --key-file ~/.agbr/vps.key --client vscode --write
 agbr mcp-config --transport http --url https://browser.example.com/mcp --client antigravity
 agbr init --ssh user@your-vps --client claude --write   # or --url wss://...; manage via `agbr profile list|use|show|remove|rename`
@@ -160,6 +164,8 @@ agbr vpn list [--json]
 agbr vpn test https://staging.internal.corp/ [--json]
 ```
 
+`vpn list` and `vpn test` need a saved profile (`agbr init`). Without one, pass the connection as in the MCP entry: `--ssh user@your-vps --key-file ~/.agbr/vps.key`, or `--env-file`.
+
 - **Fail-closed merge rules**: Project `.agbr.json` can **never** widen `allowPorts` or `localPorts`, configure `localCa`/`localTlsSpki`/`localTlsInsecurePorts`, or introduce TLD wildcards (`*.com`, `*`). Safe project fields (`profile`, `sessionName`, `timezone`, `locale`, `vpnDomains`, `vpnCidrs`, subset `localPorts`) are preserved across `vpn add`/`remove`.
 - **Client flags & env vars**:
   - `--timezone` / `AGBR_TIMEZONE` (IANA timezone, e.g. `Asia/Ho_Chi_Minh`) & `--locale` / `AGBR_LOCALE` (BCP-47 locale, e.g. `vi-VN`), `.agbr.json` `timezone` / `locale`, or server-wide `DEFAULT_TIMEZONE` / `DEFAULT_LOCALE` in `<stateDir>/.env`.
@@ -181,6 +187,8 @@ agbr doctor --ssh user@your-vps --local-ports 3000 --test-url https://127.0.0.1:
 |---|---|
 | `found existing agbr-kit stack at /var/lib/agbr` | Legacy `sudo` install detected — either keep running with `sudo agbr ... --state-dir /var/lib/agbr` or migrate once to `~/.agbr/server` (see §1). |
 | `Docker daemon socket permission denied` | Add user to `docker` (`sudo usermod -aG docker "$USER" && newgrp docker`) or install Rootless Docker (`https://docs.docker.com/engine/security/rootless/`). |
+| MCP client shows agbr-kit as connected, but browser calls fail | The client answers startup within about 8 s even when the server is unreachable, so "connected" does not prove the server works. Read the error of the first browser call, or run `agbr doctor`. |
+| `ssh_connect_failed` / `local_connect_failed` | Host or gateway not reachable. Check `agbr status` on the server and that `--port` matches its `GATEWAY_PORT`. `malformed HTTP status code` in the message means another program answers on that port. |
 | `tunnel_closed` | Transient drops auto-reconnect for up to 5 minutes and keep the open browsers when they reconnect within `TUNNEL_RESUME_GRACE_MS` (client and server must both be newer than v1.5.0); the message says whether the browser was kept or is fresh. If calls keep failing, check SSH reachability (`ssh <target> true`), VPS `agbr status`, or key status (`agbr keys list`). |
 | `ssh_passphrase_locked` / `ssh_host_key_unknown` / `ssh_auth_denied` | SSH refused the connection; the next call tries again after 15 s, no restart needed — follow the advice in the message, load key via `ssh-add`, accept host key once with `ssh <target> true`, verify `~/.ssh/config`. |
 | `key_missing` / `key_invalid` / `key_revoked` | Permanent auth error (fail-fast, no retry) — verify `AGBR_KEY_FILE` (`chmod 600`) and check active `kid` via `keys list`. |
