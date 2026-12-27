@@ -554,11 +554,10 @@
     height: 34px; display: flex; align-items: center; gap: 10px; padding: 0 10px;
     border-bottom: 1px solid var(--line);
     background: var(--bg-chrome);
-    transition: background 150ms var(--ease-ui), box-shadow 150ms var(--ease-ui);
+    transition: background 150ms var(--ease-ui);
   }
   .browser-chrome.grid-takeover-only .stage-header-row { border-bottom: none; }
   .stage-header-row.is-takeover {
-    box-shadow: inset 3px 0 0 var(--amber);
     background: linear-gradient(90deg, rgba(251, 191, 36, 0.07) 0%, var(--bg-chrome) 38%);
   }
   :root[data-theme="light"] .stage-header-row.is-takeover {
@@ -1549,14 +1548,15 @@
   }
 
   .toast {
-    position: fixed; bottom: 36px; left: 50%; z-index: 50;
+    position: fixed; bottom: var(--toast-bottom, 36px); left: 50%; z-index: 50;
+    max-width: calc(100vw - 24px); overflow-wrap: anywhere;
     background: var(--bg-elevated); color: var(--text);
     border: 1px solid var(--line-strong); padding: 8px 13px; border-radius: 9px;
     box-shadow: var(--shadow-md); font-size: 12px; font-weight: 500;
-    opacity: 0; pointer-events: none; transform: translateX(-50%) translateY(6px);
-    transition: opacity 160ms var(--ease-ui), transform 160ms var(--ease-ui);
+    opacity: 0; pointer-events: none; transform: translateX(-50%);
+    transition: opacity 160ms var(--ease-ui);
   }
-  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .toast.show { opacity: 1; }
 
   #ime-proxy {
     position: fixed; left: -9999px; top: 0; width: 1px; height: 1px;
@@ -2374,6 +2374,7 @@
 
   let dragSessionId = null;
   let toastTimer = null;
+  let toastFrame = null;
   let isComposing = false;
   let reqIdSeq = 1;
   let didInitialHeartbeat = false;
@@ -2592,9 +2593,34 @@
     }
   }
 
+  // Docks can move, expand, or change rows while the same notification is visible.
+  function positionToast() {
+    toastFrame = null;
+    if (!toastEl.classList.contains("show") && getComputedStyle(toastEl).opacity === "0") return;
+    const toast = toastEl.getBoundingClientRect();
+    const docks = [...document.querySelectorAll(".tile-dock")]
+      .filter(dock => dock.offsetWidth && getComputedStyle(dock).opacity !== "0")
+      .map(dock => dock.getBoundingClientRect())
+      .filter(box => box.left < toast.right && box.right > toast.left)
+      .sort((a, b) => b.top - a.top);
+    let bottom = 36;
+    for (const dock of docks) {
+      const edge = innerHeight - bottom;
+      if (edge > dock.top - 8 && edge - toast.height < dock.bottom + 8) {
+        bottom = innerHeight - dock.top + 8;
+      }
+    }
+    const value = bottom + "px";
+    if (toastEl.style.getPropertyValue("--toast-bottom") !== value) {
+      toastEl.style.setProperty("--toast-bottom", value);
+    }
+    toastFrame = requestAnimationFrame(positionToast);
+  }
+
   function showToast(msg) {
     toastEl.textContent = msg;
     toastEl.classList.add("show");
+    if (toastFrame === null) toastFrame = requestAnimationFrame(positionToast);
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2800);
   }

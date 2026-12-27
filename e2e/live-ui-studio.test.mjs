@@ -2803,6 +2803,60 @@ async function waitForScreens(page, count, timeoutMs = 9000) {
   return last;
 }
 
+test("Live View 2x2 Takeover keeps the toast clear of docks and the tab strip free of inset shadows", async () => {
+  const sessions = ["a", "b", "c", "d"].map(id => makeAutoLayoutSession(id, "codex"));
+  const browser = await chromium.launch();
+  const jpeg = await makeRealTestImageBytes(browser, 960, 540, "#2563eb", "jpeg");
+  const { server, port } = await startAutoLayoutServer(sessions, jpeg);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.route("**/api/live/takeover/*", route => route.fulfill({ json: route.request().postDataJSON() }));
+    await page.goto(`http://127.0.0.1:${port}/`);
+    assert.equal((await waitForScreens(page, 4)).length, 4);
+    const tile = page.locator("#grid-stage > .tile").nth(2);
+    const toggle = tile.locator(".btn-takeover");
+    const issues = [];
+    for (const [width, height, action] of [
+      [1440, 900], [1280, 800], [1920, 1080], [1024, 768, "#theme-btn"],
+      [820, 720], [1280, 800, "#journal-btn"], [1440, 900, "#inspect-btn"],
+      [1024, 768, "#journal-btn"],
+    ]) {
+      await page.setViewportSize({ width, height });
+      if (action) await page.click(action);
+      await tile.hover();
+      await tile.locator(".tile-dock").hover();
+      await toggle.click();
+      await page.mouse.move(5, 5);
+      await page.waitForSelector("#stage-header-row.is-takeover");
+      await tile.locator('.btn-takeover[aria-pressed="true"]').waitFor();
+      await page.waitForTimeout(200);
+      const result = await page.evaluate(() => {
+        const row = document.getElementById("stage-header-row");
+        const toast = document.querySelector(".toast.show").getBoundingClientRect();
+        const docks = [...document.querySelectorAll(".tile-dock")].filter(dock =>
+          dock.offsetWidth && Number(getComputedStyle(dock).opacity) > 0);
+        const overlap = docks.some(dock => {
+          const box = dock.getBoundingClientRect();
+          return toast.left < box.right && toast.right > box.left && toast.top < box.bottom && toast.bottom > box.top;
+        });
+        return {
+          overlap, shadow: getComputedStyle(row).boxShadow, theme: document.documentElement.dataset.theme,
+          visible: docks.length > 0 && toast.width > 0 && toast.top >= 0 && toast.bottom <= innerHeight,
+          centered: Math.abs(toast.left + toast.width / 2 - innerWidth / 2) < 1,
+        };
+      });
+      if (result.overlap || result.shadow !== "none" || !result.visible || !result.centered) issues.push({ width, action, ...result });
+      await tile.locator(".tile-dock").hover();
+      await toggle.click();
+      await page.waitForSelector("#stage-header-row.is-takeover", { state: "hidden" });
+    }
+    assert.deepEqual(issues, []);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("Live View auto layout follows the number of live browsers like a video call; a hand-picked layout wins", async () => {
   const sessions = [makeAutoLayoutSession("sess-a", "claude-code")];
   const browser = await chromium.launch();
