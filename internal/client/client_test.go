@@ -123,11 +123,19 @@ func TestClassifySSHErrorNamesTheFixThatApplies(t *testing.T) {
 		{"name lookup by ssh", "ssh: Could not resolve hostname box: nodename nor servname provided, or not known", "DNS"},
 		{"mismatched key pair", "identity_sign: private key /k/id contents do not match public key\nbox: Permission denied (publickey).", "do not belong together"},
 		{"no hint", "ssh: connect to host example.com port 22: Connection refused", "ssh <target>"},
+		{"missing sandbox", "channel 0: open failed: administratively prohibited: sandbox not found", "SSH target"},
+		{"mixed case", "Sandbox Not Found", "SSH target"},
+		{"provider hint wins", "sandbox not found\ntry: boxctl status", "boxctl status"},
+		{"unrelated file", "file not found", "ssh <target>"},
 		{"an empty hint is ignored", "try:\nConnection closed", "ssh <target>"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ClassifySSHError(tc.stderr, nil).Remediation; !strings.Contains(got, tc.want) {
+			se := ClassifySSHError(tc.stderr, nil)
+			if tc.want == "SSH target" && (se.Code != protocol.CodeSSHConnectFailed || strings.Contains(se.Remediation, "9300")) {
+				t.Errorf("wrong missing sandbox error: %v", se)
+			}
+			if got := se.Remediation; !strings.Contains(got, tc.want) {
 				t.Errorf("remediation %q does not mention %q", got, tc.want)
 			}
 		})

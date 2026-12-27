@@ -678,6 +678,9 @@ func specificSSHRemediation(stderrText string) string {
 	if strings.Contains(lower, "contents do not match public key") {
 		return "The private and public key files named above do not belong together: restore or regenerate that key pair with the tool that created it, then retry"
 	}
+	if strings.Contains(lower, "sandbox not found") {
+		return "Check that the sandbox still exists and that the configured SSH target points to the active sandbox after a move. Retry once the target is reachable."
+	}
 	return ""
 }
 
