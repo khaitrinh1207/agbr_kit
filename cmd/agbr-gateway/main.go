@@ -87,7 +87,7 @@ func runServer() error {
 	allowedOrigins := parseCommaStrings(os.Getenv("GATEWAY_ALLOWED_ORIGINS"))
 	sessionTTLMs := envInt("SESSION_TTL_MS", 1800000)
 	directSessionTTL := time.Duration(sessionTTLMs)*time.Millisecond + 60*time.Second
-	resumeGraceMs := envNonNegInt("TUNNEL_RESUME_GRACE_MS", 0)
+	resumeGraceMs := envNonNegInt("TUNNEL_RESUME_GRACE_MS", 30_000)
 	authMaxFails := envNonNegInt("GATEWAY_AUTH_MAX_FAILS_PER_MIN", 30)
 	var auditOut io.Writer = os.Stderr
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("GATEWAY_AUDIT_LOG"))); v == "0" || v == "false" || v == "off" {

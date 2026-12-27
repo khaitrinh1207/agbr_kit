@@ -126,7 +126,9 @@ Host your-vps
 
 Put Caddy or Nginx in front of the gateway and use `--url wss://browser.example.com/v1/tunnel-ws`. All features keep working. See the [Caddy](../deploy/examples/caddy/) and [Nginx](../deploy/examples/nginx/) examples, and set `GATEWAY_ALLOWED_HOSTS` on the server.
 
-Set `TUNNEL_RESUME_GRACE_MS` on the server, for example to `30000`, to keep browsers open while a dropped connection reconnects.
+## When the connection drops
+
+The client reconnects on its own, over SSH and over WSS. The server keeps the agent's browsers open for 30 seconds so it can pick them up again. Those browsers keep using memory for that time. Change it with `TUNNEL_RESUME_GRACE_MS` on the server; `0` closes them at once. This needs a client and a server newer than v1.5.0; with an older one the agent gets a new browser after a drop, as before.
 
 ## Direct HTTP
 
@@ -171,7 +173,7 @@ Settings live in `.env` in the state directory: `~/.agbr/server` for a normal us
 | `GATEWAY_TLS_CERT`, `GATEWAY_TLS_KEY`, `GATEWAY_TLS_CLIENT_CA` | | TLS and mTLS in the gateway |
 | `GATEWAY_AUTH_MAX_FAILS_PER_MIN` | `30` | Limits failed logins per address |
 | `GATEWAY_AUDIT_LOG` | `true` | JSON audit log |
-| `TUNNEL_RESUME_GRACE_MS` | `0` | Keeps sessions during a reconnect |
+| `TUNNEL_RESUME_GRACE_MS` | `30000` | How long browsers stay open while a dropped connection reconnects |
 
 The [setup guide](../skills/agbr-kit-setup/SKILL.md) covers the rest. Prometheus metrics are at `http://127.0.0.1:9300/metrics` on the server.
 
@@ -219,8 +221,9 @@ Start with `npx -y @agbr-kit/mcp doctor --ssh user@your-vps`. It checks SSH, the
 |---|---|
 | `ssh_host_key_unknown` | Run `ssh user@your-vps true` once and accept the host key |
 | `ssh_passphrase_locked` | Unlock the key with `ssh-add` |
+| `ssh_auth_denied` | Follow the advice in the message and fix the SSH key or `~/.ssh/config`. No restart needed: a later call connects again, at most every 15 seconds |
 | `key_missing`, `key_invalid`, `key_revoked` | Check the key file, then `agbr keys list` on the server |
-| `tunnel_closed` | The client retries after 1, 2, 4 and 8 seconds. If it gives up, check SSH and `agbr status` |
+| `tunnel_closed` | The client retries after 1, 2, 4 and 8 seconds and says whether the browser was kept. If it gives up, check SSH and `agbr status` |
 | `ssrf_ip_blocked`, `vpn_not_allowlisted` | Add the port to `--local-ports` or the site with `vpn add` |
 | `human_takeover_active` | A person has control in Live View. The agent can wait with `browser_wait_for_release` |
 | `Docker daemon socket permission denied` | Add your user to the `docker` group, or use [rootless Docker](https://docs.docker.com/engine/security/rootless/) |

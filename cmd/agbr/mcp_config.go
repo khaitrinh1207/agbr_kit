@@ -244,6 +244,8 @@ func (f *inlineClientFlags) sshDialArgs() (string, []string) {
 	return sshBin, extra
 }
 
+const defaultSSHRetryPause = 15 * time.Second
+
 var defaultTunnelBackoff = []time.Duration{
 	1 * time.Second,
 	2 * time.Second,
@@ -690,6 +692,7 @@ type tunnelManagerOptions struct {
 	AutoMonitor    bool
 	RetryGetOnDrop bool
 	Backoff        []time.Duration
+	SSHRetryPause  time.Duration
 }
 
 // reconnectingTunnelTransport is the unified tunnel lifecycle manager shared across
@@ -719,6 +722,12 @@ type reconnectingTunnelTransport struct {
 	permErr         error
 	probingTun      *client.Tunnel
 
+	// The last SSH refusal is repeated without dialing until sshRetryAt, so an agent that keeps calling
+	// does not hammer the SSH server while someone repairs the key.
+	sshErr        error
+	sshRetryAt    time.Time
+	sshRetryPause time.Duration
+
 	probeTimeout time.Duration
 	probeWG      sync.WaitGroup
 	dialMu       sync.Mutex
@@ -746,6 +755,10 @@ func newTunnelManager(parentCtx context.Context, opts tunnelManagerOptions) *rec
 	backoff := defaultTunnelBackoff
 	if len(opts.Backoff) > 0 {
 		backoff = append([]time.Duration(nil), opts.Backoff...)
+	}
+	sshRetryPause := opts.SSHRetryPause
+	if sshRetryPause <= 0 {
+		sshRetryPause = defaultSSHRetryPause
 	}
 	var resolveCopy *client.ResolveOptions
 	if opts.ResolveOpts != nil {
@@ -781,6 +794,7 @@ func newTunnelManager(parentCtx context.Context, opts tunnelManagerOptions) *rec
 		lastTunnelID:    initTunnelID,
 		lastResumeToken: initResumeToken,
 		probeTimeout:    3 * time.Second,
+		sshRetryPause:   sshRetryPause,
 		wakeCh:          make(chan struct{}, 1),
 		done:            make(chan struct{}),
 	}
@@ -898,6 +912,11 @@ func (rt *reconnectingTunnelTransport) monitorLoop() {
 			if rt.ctx.Err() != nil {
 				return
 			}
+			if protocol.IsSSHSetupError(err) {
+				fmt.Fprintf(rt.stderr, "[agbr %s] SSH refused the connection; trying again on the next request: %v\n", rt.label, err)
+				attempt = len(rt.backoff)
+				continue
+			}
 			if protocol.IsPermanentTunnelError(err) {
 				fmt.Fprintf(rt.stderr, "[agbr %s] permanent tunnel error (not retrying): %v\n", rt.label, err)
 				return
@@ -929,12 +948,17 @@ func (rt *reconnectingTunnelTransport) dialFreshLocked(ctx context.Context) (*cl
 	perm := rt.permErr
 	resumeID := rt.lastTunnelID
 	resumeTok := rt.lastResumeToken
+	sshErr := rt.sshErr
+	sshRetryAt := rt.sshRetryAt
 	rt.mu.RUnlock()
 	if closed {
 		return nil, context.Canceled
 	}
 	if perm != nil {
 		return nil, perm
+	}
+	if sshErr != nil && time.Now().Before(sshRetryAt) {
+		return nil, sshErr
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -954,15 +978,20 @@ func (rt *reconnectingTunnelTransport) dialFreshLocked(ctx context.Context) (*cl
 		YamuxLogOutput: rt.stderr,
 	})
 	if err != nil {
-		if protocol.IsPermanentTunnelError(err) {
-			rt.mu.Lock()
+		rt.mu.Lock()
+		switch {
+		case protocol.IsSSHSetupError(err):
+			rt.sshErr = err
+			rt.sshRetryAt = time.Now().Add(rt.sshRetryPause)
+		case protocol.IsPermanentTunnelError(err):
 			rt.permErr = err
-			rt.mu.Unlock()
 		}
+		rt.mu.Unlock()
 		return nil, err
 	}
 
 	rt.mu.Lock()
+	rt.sshErr = nil
 	if rt.closed {
 		rt.mu.Unlock()
 		_ = nextTun.Close()
@@ -1038,6 +1067,16 @@ func (rt *reconnectingTunnelTransport) ReconnectOnce(ctx context.Context) error 
 	}
 	_, err := rt.dialFreshLocked(ctx)
 	return err
+}
+
+// State returns the ID of the latest tunnel and its drop signal (nil when no tunnel is open).
+func (rt *reconnectingTunnelTransport) State() (string, <-chan struct{}) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.tun == nil {
+		return rt.lastTunnelID, nil
+	}
+	return rt.lastTunnelID, rt.tun.Done()
 }
 
 // UpdateVPNRules pushes updated Mode B / localPorts rules over the currently active tunnel.

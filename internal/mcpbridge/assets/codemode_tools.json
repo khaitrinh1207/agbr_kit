@@ -1,0 +1,118 @@
+[
+  {
+    "name": "browser_execute",
+    "description": "Run async JS/TS against remote Chromium. Batch browser calls; return compact data. browser_docs has signatures and rarer methods.\nTargets: \"css\", {css,nth}, {ref}, {role,name}, {label}, {text}, {within,target}, {frame,target}. Match one element, or read many with allTexts. Prefer semantic targets.\nChain steps: await browser.openLink(\"Tutorial\"); return browser.read({query:[\"CREATE TABLE\"]})\nResults are plain data. New tab: const p=browser.waitForPopup(); await browser.click(t); await p; // browser.* now acts on the new tab; p.title() fails\nForms: fill, read values back, stop if one differs, submit, then return browser.text(\"body\"), not just a heading.\nIf an error lists actionsAlreadyRun, check the page; never resend them.\nbrowser methods:\n- openLink(goal): follow the best link; links(goal): ranked [{text,url}]\n- read({heading?,query?}): section or passages; a miss lists headings and links\n- steps: verified batch\n- goto, reload, back, url, title, setViewport, detectChallenge\n- find, snapshot({interactive:true}), text, html, value, attr, allTexts, allAttrs, count, isVisible, isChecked, isDisabled\n- click, fill, type, clear, select, check, hover, press, scroll, dragAndDrop, mouseClick\n- waitFor, waitForLoadState, waitForURL, waitForText, waitForResponse, waitForPopup, waitForDownload, sleep, eval(fn,arg?,{frame?})\n- screenshot, pdf, setInputFiles, downloads, previewFile, exportFile\n- console, network, websockets, mockRoute, abortRoute\n- tabs, newTab, switchTab, closeTab, cookies, storageState, handleDialog, emulateMedia, resetContext",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Async JS/TS script body or `async (browser) => { ... }` using the `browser` SDK."
+        },
+        "actionReceipt": {
+          "type": "boolean",
+          "description": "On interruption, return a redacted operation receipt; inspect before retry."
+        },
+        "remoteOnly": {
+          "type": "boolean",
+          "description": "Keep downloads remote for this call. See previewFile/exportFile in files."
+        },
+        "timeoutMs": {
+          "type": "number",
+          "description": "Optional wall-clock timeout in ms (clamped to server RUN_CODE_TIMEOUT_MS)."
+        },
+        "maxBytes": {
+          "type": "number",
+          "description": "Optional max UTF-8 response size in bytes (default 32768, hard cap 262144)."
+        },
+        "session_name": {
+          "type": "string",
+          "description": "Optional human-readable session label displayed in Live View (max 64 chars)."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "browser_docs",
+    "description": "Look up TypeScript signatures and recipes for the `browser` SDK used inside `browser_execute`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Optional search keywords (e.g. 'iframe', 'download', 'network')."
+        },
+        "topic": {
+          "type": "string",
+          "enum": [
+            "all",
+            "navigation",
+            "interaction",
+            "inspection",
+            "frames",
+            "network",
+            "tabs",
+            "files",
+            "storage",
+            "emulation"
+          ],
+          "description": "Optional topic filter."
+        }
+      }
+    }
+  },
+  {
+    "name": "browser_file_upload",
+    "description": "Stage local files through the client upload jail and optionally attach them to a page file input or active file chooser.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Local file paths inside the client upload directory."
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "description": "Optional Target selector/locator for the <input type='file'> element."
+        },
+        "stageOnly": {
+          "type": "boolean",
+          "description": "If true, only stage files and return opaque uploadHandles for browser.setInputFiles()."
+        }
+      },
+      "required": [
+        "paths"
+      ]
+    }
+  },
+  {
+    "name": "browser_wait_for_release",
+    "description": "Block until the human releases Live View Takeover Control and return a privacy-safe summary of their actions (clicks, non-secret inputs, navigations, tabs, downloads) so you can resume automatically.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "timeoutMs": {
+          "type": "number",
+          "description": "Optional wait budget in ms (default 45000, max 300000). Returns still_active if held, takeover_pending for a pending claim, or takeover_not_granted if the claim ended before control was granted."
+        },
+        "waitForAcquire": {
+          "type": "boolean",
+          "description": "If true and takeover is not active yet, wait for the user to take control and then release it."
+        }
+      }
+    }
+  }
+]

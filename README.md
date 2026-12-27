@@ -258,6 +258,8 @@ flowchart LR
 
 The gateway checks the connect key, carries MCP calls and the live stream, and is the browser's only way out. For private sites it sends the request back through your client. Read more in [Architecture](docs/architecture.md).
 
+When the connection drops, the client reconnects on its own and the agent continues in the same signed-in browser. The server keeps the browser open for [30 seconds](docs/configuration.md#when-the-connection-drops) by default.
+
 You can also connect [over WSS without SSH](docs/configuration.md#connecting-without-ssh), or [over plain MCP HTTP](docs/configuration.md#direct-http) without the npm package. Plain HTTP does not support Live View or private sites.
 
 ## Security

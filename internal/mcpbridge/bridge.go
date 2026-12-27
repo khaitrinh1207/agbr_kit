@@ -87,11 +87,19 @@ type BridgeOptions struct {
 	OnBrowserActivity func(ctx context.Context)
 	TunnelDone        <-chan struct{}
 	Reconnector       TunnelReconnector
-	ReconnectBackoff  []time.Duration
-	MaxNamedContexts  int
-	Stdin             io.Reader
-	Stdout            io.Writer
-	Stderr            io.Writer
+	// TunnelState returns the ID of the latest tunnel and a channel closed when it drops (nil while
+	// there is none). With it the bridge reconnects on its own and keeps resumed browser sessions.
+	TunnelState func() (tunnelID string, done <-chan struct{})
+	// ConnectInBackground makes Run open the first tunnel itself through Reconnector.
+	ConnectInBackground bool
+	InitializeWait      time.Duration // Longest wait before `initialize` is answered locally.
+	ConnectWait         time.Duration // Longest wait of one call for a connection.
+	Version             string
+	ReconnectBackoff    []time.Duration
+	MaxNamedContexts    int
+	Stdin               io.Reader
+	Stdout              io.Writer
+	Stderr              io.Writer
 }
 
 // Bridge translates newline-delimited JSON-RPC on stdin/stdout to remote POST /mcp over yamux,
@@ -106,12 +114,22 @@ type Bridge struct {
 	liveViewStarter   LiveViewStarter
 	onBrowserActivity func(ctx context.Context)
 	tunnelDone        <-chan struct{}
-	reconnector      TunnelReconnector
-	reconnectBackoff []time.Duration
-	maxNamedContexts int
-	stdin            io.Reader
-	stdout           io.Writer
-	stderr           io.Writer
+	reconnector       TunnelReconnector
+	tunnelState       func() (string, <-chan struct{})
+	reconnectBackoff  []time.Duration
+	maxNamedContexts  int
+
+	connectInBackground bool
+	initializeWait      time.Duration
+	connectWait         time.Duration
+	version             string
+	// Both are set once by Run before any line is handled. connWaitCtx ends shortly after stdin closes.
+	runCtx      context.Context
+	connWaitCtx context.Context
+
+	stdin  io.Reader
+	stdout io.Writer
+	stderr io.Writer
 
 	mu                 sync.Mutex
 	contexts           map[string]*contextSlot
@@ -120,6 +138,11 @@ type Bridge struct {
 	initializedRawLine []byte
 	docsCache          map[string]json.RawMessage
 	docsCacheOrder     []string
+	localInit          bool // `initialize` was answered by the bridge, not the server.
+	servedLocalTools   bool
+	pendingCloses      map[string]struct{} // Session IDs whose DELETE has not reached the server yet.
+
+	nextProactiveReconnect time.Time // Guarded by reconnMu.
 
 	reconnMu      sync.Mutex
 	reconnWg      sync.WaitGroup
@@ -174,7 +197,22 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 	contexts := map[string]*contextSlot{
 		"": defaultSlot,
 	}
+	initializeWait := opts.InitializeWait
+	if initializeWait <= 0 {
+		initializeWait = DefaultInitializeWait
+	}
+	connectWait := opts.ConnectWait
+	if connectWait <= 0 {
+		connectWait = DefaultConnectWait
+	}
 	return &Bridge{
+		connectWait:         connectWait,
+		pendingCloses:       make(map[string]struct{}),
+		tunnelState:         opts.TunnelState,
+		connectInBackground: opts.ConnectInBackground && opts.Reconnector != nil,
+		initializeWait:      initializeWait,
+		version:             opts.Version,
+
 		client:            opts.Client,
 		baseURL:           baseURL,
 		queryString:       queryString,
@@ -182,22 +220,22 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 		liveViewStarter:   opts.LiveViewStarter,
 		onBrowserActivity: opts.OnBrowserActivity,
 		tunnelDone:        opts.TunnelDone,
-		reconnector:      opts.Reconnector,
-		reconnectBackoff: backoff,
-		maxNamedContexts: maxCtx,
-		stdin:            stdin,
-		stdout:           stdout,
-		stderr:           stderr,
-		contexts:         contexts,
-		drainingSlots:    make(map[*contextSlot]struct{}),
-		docsCache:        make(map[string]json.RawMessage),
+		reconnector:       opts.Reconnector,
+		reconnectBackoff:  backoff,
+		maxNamedContexts:  maxCtx,
+		stdin:             stdin,
+		stdout:            stdout,
+		stderr:            stderr,
+		contexts:          contexts,
+		drainingSlots:     make(map[*contextSlot]struct{}),
+		docsCache:         make(map[string]json.RawMessage),
 	}, nil
 }
 
 // SessionID returns the active primary Mcp-Session-Id assigned by the remote server,
 // waiting on any in-progress reconnect barrier so callers never observe a stale ID.
 func (b *Bridge) SessionID() string {
-	_ = b.waitReconnectBarrier(context.Background())
+	_ = b.awaitReconnect(context.Background())
 	return b.defaultSlot().getSessionID()
 }
 
@@ -291,6 +329,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 	oobCtx, cancelOOB := context.WithCancel(runCtx)
 	defer cancelOOB()
 
+	connWaitCtx, cancelConnWait := context.WithCancel(runCtx)
+	defer cancelConnWait()
+
 	var fatalTunnelDone <-chan struct{}
 	if b.tunnelDone != nil && b.reconnector == nil {
 		fatalTunnelDone = b.tunnelDone
@@ -339,6 +380,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 	}
 
 	defer func() {
+		defer time.AfterFunc(eofConnectWait, cancelConnWait).Stop()
 		b.mu.Lock()
 		for _, slot := range b.contexts {
 			slot.cancelActiveWait()
@@ -374,6 +416,14 @@ func (b *Bridge) Run(ctx context.Context) error {
 		b.reconnWg.Wait()
 		b.closeAllRemoteSessions()
 	}()
+
+	b.runCtx = runCtx
+	b.connWaitCtx = connWaitCtx
+	if b.connectInBackground {
+		b.startInitialConnect(runCtx)
+	} else {
+		b.watchTunnel(runCtx, b.currentReconnectEpoch())
+	}
 
 	lineCh := make(chan readLineResult, 1)
 	go b.readLines(lineCh)
@@ -687,6 +737,10 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 		return
 	}
 
+	if b.handleStartupLine(ctx, env, rawLine) {
+		return
+	}
+
 	var toolName string
 	var toolArgs json.RawMessage
 	var hadContext bool
@@ -768,7 +822,10 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 	}
 
 	// Gate all non-cached upstream calls behind any in-flight reconnect barrier.
-	if err := b.waitReconnectBarrier(ctx); err != nil {
+	if err := b.awaitReconnect(ctx); err != nil {
+		if ctx.Err() == nil {
+			b.writeStructuredRPCError(env.ID, err)
+		}
 		return
 	}
 
@@ -783,6 +840,7 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 		b.onBrowserActivity(ctx)
 	}
 	wasBrowserTouched := slot.isBrowserTouched()
+	sidBefore := slot.getSessionID()
 	epochBefore := b.currentReconnectEpoch()
 
 	// Flag the first browser call that lands on the default context only because `context` was omitted
@@ -820,7 +878,7 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 			b.writeStructuredRPCError(env.ID, reconnErr)
 			return
 		}
-		if isBrowserCall && wasBrowserTouched {
+		if isBrowserCall && wasBrowserTouched && !slot.keptSession(sidBefore) {
 			slot.clearResetNotice()
 			b.writeStructuredRPCError(env.ID, newReconnectedFreshSessionError())
 			return
@@ -852,6 +910,7 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 	}
 
 	wroteUpload := false
+	sidBefore = slot.getSessionID()
 	if env.Method == "tools/call" && toolName == "browser_file_upload" {
 		rewritten, didWriteUpload, uploadErr := b.maybeInterceptFileUpload(ctx, slot, payload, env.Params)
 		wroteUpload = didWriteUpload
@@ -877,7 +936,7 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 				b.writeStructuredRPCError(env.ID, reconnErr)
 				return
 			}
-			if wasBrowserTouched || wroteUpload {
+			if (wasBrowserTouched || wroteUpload) && !slot.keptSession(sidBefore) {
 				slot.clearResetNotice()
 				b.writeStructuredRPCError(env.ID, newReconnectedFreshSessionError())
 				return
@@ -932,9 +991,9 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 		}
 		usedSID = sid
 
-		var wroteReq bool
+		var mayHaveRun bool
 		var err error
-		resp, wroteReq, err = b.doMCPPost(ctx, payload, sid)
+		resp, mayHaveRun, err = b.doMCPPost(ctx, payload, sid)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -950,7 +1009,7 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 				if attempt > 0 {
 					msg = "MCP request failed after tunnel reconnect"
 				}
-				b.writeStructuredRPCError(env.ID, wrapTunnelClosedErr(msg, err))
+				b.writeLostConnectionError(env.ID, wrapTunnelClosedErr(msg, err), isBrowserCall && mayHaveRun)
 				return
 			}
 			reconnErr := b.reconnectAndReplay(ctx, epochBefore)
@@ -961,10 +1020,20 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 						return
 					}
 				}
-				b.writeStructuredRPCError(env.ID, reconnErr)
+				b.writeLostConnectionError(env.ID, reconnErr, isBrowserCall && mayHaveRun)
 				return
 			}
-			if isBrowserCall && (wasBrowserTouched || wroteReq || wroteUpload) {
+			if isBrowserCall && slot.keptSession(usedSID) {
+				if mayHaveRun {
+					b.writeStructuredRPCError(env.ID, newReconnectedSameSessionError())
+					return
+				}
+				// The server never received the call, so sending it once more cannot repeat anything.
+			} else if isBrowserCall && mayHaveRun {
+				slot.clearResetNotice()
+				b.writeStructuredRPCError(env.ID, newInterruptedFreshSessionError())
+				return
+			} else if isBrowserCall && (wasBrowserTouched || wroteUpload) {
 				slot.clearResetNotice()
 				b.writeStructuredRPCError(env.ID, newReconnectedFreshSessionError())
 				return
@@ -994,7 +1063,7 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 				}
 			}
 			if attempt > 0 || b.reconnector == nil {
-				b.writeStructuredRPCError(env.ID, wrapTunnelClosedErr("Failed reading MCP response over tunnel", err))
+				b.writeLostConnectionError(env.ID, wrapTunnelClosedErr("Failed reading MCP response over tunnel", err), isBrowserCall)
 				return
 			}
 			reconnErr := b.reconnectAndReplay(ctx, epochBefore)
@@ -1005,12 +1074,16 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 						return
 					}
 				}
-				b.writeStructuredRPCError(env.ID, reconnErr)
+				b.writeLostConnectionError(env.ID, reconnErr, isBrowserCall)
+				return
+			}
+			if isBrowserCall && slot.keptSession(usedSID) {
+				b.writeStructuredRPCError(env.ID, newReconnectedSameSessionError())
 				return
 			}
 			if isBrowserCall {
 				slot.clearResetNotice()
-				b.writeStructuredRPCError(env.ID, newReconnectedFreshSessionError())
+				b.writeStructuredRPCError(env.ID, newInterruptedFreshSessionError())
 				return
 			}
 			if !isIdempotent {
@@ -1086,24 +1159,27 @@ func (b *Bridge) handleJSONRPCLineForSlot(ctx context.Context, slot *contextSlot
 		trimmed = enrichToolsList(trimmed, b.liveViewStarter != nil)
 	}
 
-	// Forward valid JSON-RPC responses directly; wrap plain StructuredErrors into JSON-RPC errors.
-	if looksLikeJSONRPC(trimmed) {
-		if defaultNotice != "" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-			trimmed = appendToolResultNotice(trimmed, defaultNotice)
-		}
-		b.writeRawLine(trimmed)
+	if defaultNotice != "" && looksLikeJSONRPC(trimmed) && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		trimmed = appendToolResultNotice(trimmed, defaultNotice)
+	}
+	b.writeUpstreamResponse(env.ID, resp.StatusCode, trimmed)
+}
+
+// writeUpstreamResponse forwards valid JSON-RPC responses directly and wraps plain StructuredErrors into JSON-RPC errors.
+func (b *Bridge) writeUpstreamResponse(id json.RawMessage, status int, body []byte) {
+	if looksLikeJSONRPC(body) {
+		b.writeRawLine(body)
 		return
 	}
-
 	var se protocol.StructuredError
-	if json.Unmarshal(trimmed, &se) == nil && se.Code != "" {
-		b.writeStructuredRPCError(env.ID, &se)
+	if json.Unmarshal(body, &se) == nil && se.Code != "" {
+		b.writeStructuredRPCError(id, &se)
 		return
 	}
 	b.writeRPCError(rpcErrorParams{
-		ID:      env.ID,
+		ID:      id,
 		Code:    rpcErrServer,
-		Message: fmt.Sprintf("Server HTTP %d: %s", resp.StatusCode, string(trimmed)),
+		Message: fmt.Sprintf("Server HTTP %d: %s", status, string(body)),
 	})
 }
 
@@ -1154,12 +1230,15 @@ func (b *Bridge) doMCPPost(ctx context.Context, payload []byte, sessionID string
 	return b.doMCPPostURL(ctx, b.mcpEndpoint(), payload, sessionID)
 }
 
+// doMCPPostURL also reports whether the server may have received the request, even when it returns an error.
 func (b *Bridge) doMCPPostURL(ctx context.Context, endpoint string, payload []byte, sessionID string) (*http.Response, bool, error) {
-	var wroteReq atomic.Bool
+	var tunnelWasOpen, mayHaveArrived atomic.Bool
 	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { tunnelWasOpen.Store(b.isTunnelOpen()) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				wroteReq.Store(true)
+			// On a slow or closing tunnel yamux fails a write whose data it may still deliver.
+			if info.Err == nil || tunnelWasOpen.Load() {
+				mayHaveArrived.Store(true)
 			}
 		},
 	})
@@ -1167,20 +1246,24 @@ func (b *Bridge) doMCPPostURL(ctx context.Context, endpoint string, payload []by
 	if err != nil {
 		return nil, false, err
 	}
+	// Without GetBody net/http cannot send the call a second time on its own after such a failed write.
+	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if sessionID != "" {
 		req.Header.Set(protocol.HeaderMcpSessionID, sessionID)
 	}
 	resp, err := b.client.Do(req)
-	return resp, wroteReq.Load(), err
+	return resp, mayHaveArrived.Load(), err
 }
 
+// reconnectAndReplay makes sure a reconnect newer than seenEpoch is running and waits for it, at most
+// connectWait. The reconnect itself goes on after the wait ends.
 func (b *Bridge) reconnectAndReplay(ctx context.Context, seenEpoch uint64) error {
-	return b.reconnectAndReplayCancelable(ctx, ctx, seenEpoch)
-}
-
-func (b *Bridge) reconnectAndReplayCancelable(bridgeCtx, waitCtx context.Context, seenEpoch uint64) error {
+	leaderCtx := b.runCtx
+	if leaderCtx == nil {
+		leaderCtx = ctx
+	}
 	b.reconnMu.Lock()
 	if b.permErr != nil {
 		err := b.permErr
@@ -1200,15 +1283,13 @@ func (b *Bridge) reconnectAndReplayCancelable(bridgeCtx, waitCtx context.Context
 		b.reconnWg.Add(1)
 		go func() {
 			defer b.reconnWg.Done()
-			b.runReconnectLeader(bridgeCtx, ch)
+			b.runReconnectLeader(leaderCtx, ch, b.reconnectBackoff)
 		}()
 	}
 	b.reconnMu.Unlock()
 
-	select {
-	case <-ch:
-	case <-waitCtx.Done():
-		return waitCtx.Err()
+	if err := b.awaitDone(ctx, ch); err != nil {
+		return err
 	}
 
 	b.reconnMu.Lock()
@@ -1225,11 +1306,17 @@ func (b *Bridge) reconnectAndReplayCancelable(bridgeCtx, waitCtx context.Context
 	return wrapTunnelClosedErr("Tunnel reconnect failed", errors.New("disconnected"))
 }
 
-func (b *Bridge) runReconnectLeader(ctx context.Context, ch chan struct{}) {
+func (b *Bridge) runReconnectLeader(ctx context.Context, ch chan struct{}, delays []time.Duration) {
 	var finalErr error
 	var isPerm bool
+	previousTunnel := b.latestTunnelID()
+	startedAt := time.Now()
 
-	for attempt, delay := range b.reconnectBackoff {
+	for attempt := 0; ; attempt++ {
+		delay, ok := b.reconnectDelay(delays, attempt, startedAt)
+		if !ok {
+			break
+		}
 		if delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
@@ -1242,19 +1329,32 @@ func (b *Bridge) runReconnectLeader(ctx context.Context, ch chan struct{}) {
 				break
 			}
 		}
+		resumed := false
 		err := b.reconnector(ctx)
 		if err == nil {
-			err = b.replaySessionAfterReconnect(ctx)
+			resumed = previousTunnel != "" && b.latestTunnelID() == previousTunnel
+			err = b.restoreSessionsAfterReconnect(ctx, resumed)
 		}
 		if err == nil {
-			fmt.Fprintf(b.stderr, "[agbr mcp] tunnel reconnected with fresh MCP session\n")
+			switch {
+			case resumed:
+				fmt.Fprintf(b.stderr, "[agbr mcp] tunnel resumed with its browser sessions\n")
+			case previousTunnel == "" && b.connectInBackground:
+				fmt.Fprintf(b.stderr, "[agbr mcp] connected\n")
+			default:
+				fmt.Fprintf(b.stderr, "[agbr mcp] tunnel reconnected with fresh MCP session\n")
+			}
 			b.reconnMu.Lock()
 			b.reconnEpoch++
+			epoch := b.reconnEpoch
 			b.tunnelOffline = false
 			b.reconnErr = nil
 			b.reconnDone = nil
 			close(ch)
 			b.reconnMu.Unlock()
+			b.watchTunnel(b.runCtx, epoch)
+			b.announceRemoteTools()
+			b.flushPendingCloses(ctx)
 			return
 		}
 		if ctx.Err() != nil {
@@ -1262,13 +1362,22 @@ func (b *Bridge) runReconnectLeader(ctx context.Context, ch chan struct{}) {
 			break
 		}
 		if protocol.IsPermanentTunnelError(err) {
-			isPerm = true
+			// An SSH refusal can be repaired while this process runs, so the next call may try again.
+			isPerm = !protocol.IsSSHSetupError(err)
 			finalErr = err
 			fmt.Fprintf(b.stderr, "[agbr mcp] permanent tunnel error (not retrying): %v\n", err)
 			break
 		}
 		finalErr = err
-		fmt.Fprintf(b.stderr, "[agbr mcp] reconnect attempt %d/%d failed: %v\n", attempt+1, len(b.reconnectBackoff), err)
+		b.reconnMu.Lock()
+		b.reconnErr = err // Reported to calls that stop waiting before the reconnect ends.
+		b.reconnMu.Unlock()
+		if attempt < len(delays) {
+			fmt.Fprintf(b.stderr, "[agbr mcp] connection attempt %d/%d failed: %v\n", attempt+1, len(delays), err)
+		}
+		if attempt == len(delays)-1 && b.tunnelState != nil {
+			fmt.Fprintf(b.stderr, "[agbr mcp] still trying in the background for up to %s\n", backgroundReconnectWindow)
+		}
 	}
 
 	if finalErr == nil {
@@ -1290,7 +1399,17 @@ func (b *Bridge) runReconnectLeader(ctx context.Context, ch chan struct{}) {
 	b.reconnMu.Unlock()
 }
 
-func (b *Bridge) replaySessionAfterReconnect(ctx context.Context) error {
+func (b *Bridge) latestTunnelID() string {
+	if b.tunnelState == nil {
+		return ""
+	}
+	id, _ := b.tunnelState()
+	return id
+}
+
+// restoreSessionsAfterReconnect keeps the browser sessions of a resumed tunnel and opens a new default
+// session when the old one is gone.
+func (b *Bridge) restoreSessionsAfterReconnect(ctx context.Context, resumed bool) error {
 	b.mu.Lock()
 	initRaw := append([]byte(nil), b.initRawLine...)
 	initializedRaw := append([]byte(nil), b.initializedRawLine...)
@@ -1304,15 +1423,18 @@ func (b *Bridge) replaySessionAfterReconnect(ctx context.Context) error {
 	defSlot := b.contexts[""]
 	b.mu.Unlock()
 
-	var defName string
-	for _, s := range allSlots {
-		name := s.resetForReconnect()
-		if s == defSlot {
-			defName = name
+	if resumed {
+		if err := b.keepResumedSessions(ctx, allSlots); err != nil {
+			return err
+		}
+	} else {
+		for _, s := range allSlots {
+			s.resetForReconnect()
 		}
 	}
+	defName := defSlot.getSessionName()
 
-	if len(initRaw) == 0 {
+	if len(initRaw) == 0 || defSlot.getSessionID() != "" {
 		return nil
 	}
 
@@ -1372,6 +1494,32 @@ func newReconnectedFreshSessionError() *protocol.StructuredError {
 		Message:     "Tunnel dropped and automatically reconnected with a fresh browser session (tabs, cookies, and staged uploads were reset)",
 		Remediation: "Re-navigate to your target URL and retry the operation on the fresh session",
 	})
+}
+
+const mayHaveRunText = "the interrupted call may have run fully or in part"
+
+// newInterruptedFreshSessionError is the fresh-session notice for a call that was already on its way.
+func newInterruptedFreshSessionError() *protocol.StructuredError {
+	fresh := newReconnectedFreshSessionError()
+	fresh.Message += "; " + mayHaveRunText
+	fresh.Remediation = "Re-navigate to your target URL and check what the interrupted step already changed before repeating it"
+	return fresh
+}
+
+// writeLostConnectionError reports a call that failed because there is no connection. mayHaveRun is false
+// when the call certainly never left this machine.
+func (b *Bridge) writeLostConnectionError(id json.RawMessage, cause error, mayHaveRun bool) {
+	if !mayHaveRun {
+		b.writeStructuredRPCError(id, cause)
+		return
+	}
+	se := wrapTunnelClosedErr("Connection lost", cause)
+	b.writeStructuredRPCError(id, protocol.NewError(protocol.ErrorParams{
+		Layer:       se.Layer,
+		Code:        se.Code,
+		Message:     se.Message + ". The connection was lost during this call: " + mayHaveRunText,
+		Remediation: strings.TrimSpace("Once calls work again, check the current page before repeating the step. " + se.Remediation),
+	}))
 }
 
 func extractCacheableResult(raw []byte) (json.RawMessage, bool) {
@@ -1774,29 +1922,62 @@ func rewriteJSONLeaves(node any, pairs []pathRewritePair) (any, bool) {
 	}
 }
 
-func (b *Bridge) deleteRemoteSessionID(ctx context.Context, sid string) {
+// closeRemoteSession ends a browser session now, or right after the next reconnect when there is no connection.
+func (b *Bridge) closeRemoteSession(ctx context.Context, sid string) {
+	b.mu.Lock()
+	b.pendingCloses[sid] = struct{}{}
+	b.mu.Unlock()
+	if !b.isReconnectingOrOffline() {
+		b.flushPendingCloses(ctx)
+	}
+}
+
+func (b *Bridge) flushPendingCloses(ctx context.Context) {
+	b.mu.Lock()
+	sids := make([]string, 0, len(b.pendingCloses))
+	for sid := range b.pendingCloses {
+		sids = append(sids, sid)
+	}
+	b.mu.Unlock()
+	for _, sid := range sids {
+		if b.deleteRemoteSessionID(ctx, sid) {
+			b.mu.Lock()
+			delete(b.pendingCloses, sid)
+			b.mu.Unlock()
+		}
+	}
+}
+
+// deleteRemoteSessionID reports whether the server answered the DELETE.
+func (b *Bridge) deleteRemoteSessionID(ctx context.Context, sid string) bool {
 	if sid == "" {
-		return
+		return true
 	}
 	delCtx, cancel := context.WithTimeout(ctx, ShutdownDeleteTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(delCtx, http.MethodDelete, b.baseURL+"/mcp", nil)
 	if err != nil {
-		return
+		return false
 	}
 	req.Header.Set(protocol.HeaderMcpSessionID, sid)
 	resp, err := b.client.Do(req)
-	if err == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
+	if err != nil {
+		return false
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return true
 }
 
 func (b *Bridge) closeAllRemoteSessions() {
 	b.mu.Lock()
 	seen := make(map[string]struct{}, len(b.contexts)+len(b.drainingSlots))
 	sids := make([]string, 0, len(b.contexts)+len(b.drainingSlots))
+	for sid := range b.pendingCloses {
+		seen[sid] = struct{}{}
+		sids = append(sids, sid)
+	}
 	collect := func(slot *contextSlot) {
 		if sid := slot.getSessionID(); sid != "" {
 			if _, ok := seen[sid]; !ok {
@@ -2016,8 +2197,11 @@ func (b *Bridge) maybeHandleLiveViewTool(ctx context.Context, id json.RawMessage
 		openBrowser = *args.Open
 	}
 
-	if err := b.waitReconnectBarrier(ctx); err != nil {
+	if err := b.awaitReconnect(ctx); err != nil {
 		initFailed = true
+		if ctx.Err() == nil {
+			b.writeStructuredRPCError(id, err)
+		}
 		return true
 	}
 	if permErr := b.getPermErr(); permErr != nil {
@@ -2108,7 +2292,7 @@ func (b *Bridge) maybeHandleLiveViewTool(ctx context.Context, id json.RawMessage
 		liveURL += "&name=" + url.QueryEscape(sessionName)
 	}
 	msgText := fmt.Sprintf(
-		"Live View ready (shared local console, single-use pairing link — once paired in your browser, you can bookmark/open the base URL directly without a new nonce):\n%s\n\nOpen this URL to inspect the live browser or click Take Control inside the screen frame to interact manually (including Vietnamese/CJK IME).",
+		"Live View ready (shared local console, single-use pairing link — once paired in your browser, you can bookmark/open the base URL directly without a new nonce):\n%s\n\nSend this URL to the user now, before the next step. There they can watch the browser or click Take Control inside the screen frame to interact manually (including Vietnamese/CJK IME).",
 		liveURL,
 	)
 	resp := map[string]any{

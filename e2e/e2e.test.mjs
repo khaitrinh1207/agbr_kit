@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -149,7 +150,7 @@ test("E2E-1: MCP stdio purity, local + SSH transport, graceful EOF & SIGKILL ker
     }
     await waitForZeroSessions();
 
-    // SIGKILL kernel EOF immediate server reap
+    // A killed client looks like a dropped connection, so its browser stays until the resume grace (30 s) is over.
     const victim = spawnMCP({ profile: "local", mode: "classic" });
     try {
       await victim.init();
@@ -159,7 +160,7 @@ test("E2E-1: MCP stdio purity, local + SSH transport, graceful EOF & SIGKILL ker
     } finally {
       await victim.killHard();
     }
-    await waitForZeroSessions();
+    await waitForZeroSessions(40_000);
 
     // Real OpenSSH ssh -W transport if configured by harness
     if (SSH_PROFILE) {
@@ -1205,6 +1206,66 @@ test("E2E-13: Loopback Split-TLS (wss://127.0.0.1 + https://127.0.0.1 via --loca
     spkiDaemon.close();
     fs.rmSync(certDir, { recursive: true, force: true });
   }
+});
+
+test("E2E-15: a dropped connection keeps the agent's browser and never repeats a call that may have run", async () => {
+  const { server, port } = await startTestHTTPServer();
+  const profiles = JSON.parse(fs.readFileSync(PROFILES_FILE, "utf8"));
+  const gatewayPort = profiles.profiles.local.remotePort || 9300;
+  const sockets = new Set();
+  const relay = net.createServer((client) => {
+    const upstream = net.connect(gatewayPort, "127.0.0.1");
+    for (const [from, to] of [[client, upstream], [upstream, client]]) {
+      sockets.add(from);
+      from.pipe(to);
+      from.on("error", () => to.destroy());
+      from.on("close", () => {
+        sockets.delete(from);
+        to.destroy();
+      });
+    }
+  });
+  await new Promise((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const cut = () => sockets.forEach((s) => s.destroy());
+
+  const tmpProfiles = path.join(os.tmpdir(), `agbr-drop-profiles-${Date.now()}.json`);
+  profiles.profiles.relay = { ...profiles.profiles.local, remotePort: relay.address().port };
+  fs.writeFileSync(tmpProfiles, JSON.stringify(profiles, null, 2), { mode: 0o600 });
+
+  const agent = spawnMCP({ profile: "relay", profilesFile: tmpProfiles });
+  const run = (code) => agent.callTool("browser_execute", { code });
+  const readClicks = `return await browser.eval(() => document.getElementById("click-count").textContent + "/" + document.cookie);`;
+  try {
+    await agent.init();
+    const setup = await run(`await browser.goto("http://${FIXTURE_HOST}:${port}/");
+await browser.eval(() => { document.cookie = "login=kept"; document.getElementById("click-btn").click(); });
+return "ready";`);
+    assert.ok(!setup.error && !setup.result?.isError, `setup failed: ${JSON.stringify(setup)}`);
+
+    cut();
+    const afterIdleDrop = await run(readClicks);
+    assert.match(JSON.stringify(afterIdleDrop), /1\/login=kept/, "the page and its login must survive a drop between calls");
+
+    const interrupted = run(`await browser.eval(() => document.getElementById("click-btn").click());
+await browser.eval(() => new Promise((resolve) => setTimeout(resolve, 8000)));
+return "finished";`);
+    await sleep(2500);
+    cut();
+    assert.match(JSON.stringify(await interrupted), /same browser is still open/);
+    let afterMidCallDrop = await run(readClicks);
+    for (let i = 0; i < 20 && JSON.stringify(afterMidCallDrop).includes("session_busy"); i++) {
+      await sleep(500); // the interrupted step is still finishing in the page
+      afterMidCallDrop = await run(readClicks);
+    }
+    assert.match(JSON.stringify(afterMidCallDrop), /2\/login=kept/, "the interrupted call must have run exactly once");
+  } finally {
+    await agent.closeGraceful();
+    relay.close();
+    cut();
+    server.close();
+    fs.rmSync(tmpProfiles, { force: true });
+  }
+  await waitForZeroSessions();
 });
 
 // Opens `agbr ui` for a profile, exchanges its one-time nonce for the session cookie, and returns

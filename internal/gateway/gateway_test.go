@@ -1323,6 +1323,9 @@ func TestWave4WSTunnelResumeScopesMetricsRateLimitAndAudit(t *testing.T) {
 			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/internal/tunnels/"):
 				deletedTunnels.Add(1)
 				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodPost && r.URL.Path == "/mcp":
+				w.Header().Set(protocol.HeaderMcpSessionID, "ws-session")
+				w.WriteHeader(http.StatusOK)
 			default:
 				w.WriteHeader(http.StatusOK)
 			}
@@ -1377,6 +1380,8 @@ func TestWave4WSTunnelResumeScopesMetricsRateLimitAndAudit(t *testing.T) {
 	if err != nil || !h1.OK {
 		t.Fatalf("FetchHealth over ws tunnel failed: h=%+v err=%v", h1, err)
 	}
+	// Only a tunnel with an open browser session is kept for a resume.
+	mcpRequest(t, tun1, http.MethodPost)
 	origID := tun1.TunnelID
 	origTok := tun1.ResumeToken
 	_ = tun1.Close()

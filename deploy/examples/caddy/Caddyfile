@@ -5,7 +5,7 @@
 # Requirements in agbr-kit server .env:
 #   GATEWAY_ALLOWED_HOSTS=browser.example.com
 #   GATEWAY_ALLOWED_ORIGINS=https://app.example.com   # only if browser-based Direct HTTP clients connect
-#   TUNNEL_RESUME_GRACE_MS=30000                      # optional tunnel resume grace window
+#   TUNNEL_RESUME_GRACE_MS=30000                      # default; keeps browsers during a reconnect (0 = off)
 #
 # Never expose /health or /metrics publicly — agbr-gateway enforces loopback-only Host on both,
 # and this Caddyfile blocks them at the edge as defense in depth.

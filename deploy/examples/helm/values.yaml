@@ -27,7 +27,7 @@ gateway:
   directAllowDomains: ""
   directDenyDomains: ""
   egressProxyUrl: ""
-  tunnelResumeGraceMs: "30000" # opt-in; the gateway default (and Compose) is 0 = no resume
+  tunnelResumeGraceMs: "30000" # keeps open browsers while a dropped connection reconnects; 0 = off
   authMaxFailsPerMin: "30"
   auditLog: "true"
 

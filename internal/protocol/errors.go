@@ -238,6 +238,13 @@ func IsPermanentTunnelError(err error) bool {
 	}
 }
 
+// IsSSHSetupError reports whether err is an SSH refusal that a person can repair on this computer
+// (unlock a key, accept a host key, fix a key pair) while the client keeps running. Retrying it in a
+// loop is useless, but a later request may try again.
+func IsSSHSetupError(err error) bool {
+	return IsCode(err, CodeSSHAuthDenied) || IsCode(err, CodeSSHPassphraseLocked) || IsCode(err, CodeSSHHostKeyUnknown)
+}
+
 // WriteHTTPError serializes a StructuredError as application/json with statusCode.
 func WriteHTTPError(w http.ResponseWriter, statusCode int, se *StructuredError) {
 	w.Header().Set("Content-Type", "application/json")

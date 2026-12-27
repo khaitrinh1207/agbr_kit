@@ -29,7 +29,8 @@ const (
 
 	HeaderClientID        = "X-AGBR-Client-Id"
 	HeaderTunnelID        = "X-AGBR-Tunnel-Id"
-	HeaderResumeToken     = "X-AGBR-Resume-Token" //nolint:gosec // HTTP header name, not a credential.
+	HeaderResumeToken     = "X-AGBR-Resume-Token"   //nolint:gosec // HTTP header name, not a credential.
+	HeaderKeepsSessions   = "X-AGBR-Keeps-Sessions" // Client reuses its browser sessions after a resume.
 	HeaderCorrelationID   = "X-AGBR-Correlation-Id"
 	HeaderProxyURL        = "X-AGBR-Proxy-Url"
 	HeaderHasLocalPorts   = "X-AGBR-Has-Local-Ports"

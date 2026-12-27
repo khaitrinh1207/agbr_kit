@@ -36,6 +36,8 @@ const (
 	DefaultHealthTimeout   = 3 * time.Second
 	DefaultTeardownTimeout = 5 * time.Second
 	DefaultCASyncTimeout   = 20 * time.Second
+
+	supersededCloseTimeout = 5 * time.Second
 )
 
 // ServerConfig configures agbr-gateway's HTTP/yamux server and UDS upstream.
@@ -50,7 +52,7 @@ type ServerConfig struct {
 	AllowedHosts       []string      // Exact Host header allowlist for /mcp and /v1/tunnel (never widens /health).
 	AllowedOrigins     []string      // Exact Origin header allowlist for direct /mcp (default empty = deny all).
 	DirectSessionTTL   time.Duration // Idle reaper TTL for Direct Streamable HTTP /mcp sessions.
-	TunnelResumeGrace  time.Duration // Opt-in grace window to preserve browser contexts across short tunnel drops.
+	TunnelResumeGrace  time.Duration // Grace window that keeps open browser sessions across short tunnel drops (0 = off).
 	AuditOutput        io.Writer     // Optional JSON-lines audit log sink (never logs secrets).
 	AuthMaxFailsPerMin int           // Optional per-IP failed auth rate limit per minute (0 = disabled).
 	RequireClientCert  bool          // Require verified mTLS client cert on /v1/tunnel, /v1/tunnel-ws, and direct /mcp and file routes (loopback /health remains accessible).
@@ -62,14 +64,67 @@ type activeTunnel struct {
 	resumeToken  string
 	kid          string
 	clientID     string
-	keyRec       auth.KeyRecord
 	openedAt     time.Time
-	session      *yamux.Session
-	cancel       context.CancelFunc
+
+	// session, cancel and ended belong to the current connection and are replaced on every resume;
+	// guarded by Server.mu.
+	session *yamux.Session
+	cancel  context.CancelFunc
+	// ended is closed once this connection has been parked or finalized.
+	ended chan struct{}
+
+	// mcpSessions holds the browser sessions opened through this tunnel. A tunnel without any is not
+	// worth parking: it would only hold a maxTunnels slot for the grace period.
+	mcpSessionsMu sync.Mutex
+	mcpSessions   map[string]struct{}
 
 	rulesMu              sync.Mutex
 	rulesClosed          bool
 	lastNotifiedHasLocal bool
+}
+
+func (t *activeTunnel) trackMCPSession(resp *http.Response) {
+	if resp.Request == nil || resp.Request.URL.Path != "/mcp" {
+		return
+	}
+	t.mcpSessionsMu.Lock()
+	defer t.mcpSessionsMu.Unlock()
+	switch {
+	case resp.Request.Method == http.MethodDelete:
+		delete(t.mcpSessions, resp.Request.Header.Get(protocol.HeaderMcpSessionID))
+	case resp.Request.Method == http.MethodPost && resp.StatusCode < http.StatusMultipleChoices:
+		if sid := resp.Header.Get(protocol.HeaderMcpSessionID); sid != "" {
+			if t.mcpSessions == nil {
+				t.mcpSessions = make(map[string]struct{})
+			}
+			t.mcpSessions[sid] = struct{}{}
+		}
+	case resp.Request.Method == http.MethodPost && resp.StatusCode == http.StatusNotFound:
+		delete(t.mcpSessions, resp.Request.Header.Get(protocol.HeaderMcpSessionID))
+	}
+}
+
+func (t *activeTunnel) hasMCPSessions() bool {
+	t.mcpSessionsMu.Lock()
+	defer t.mcpSessionsMu.Unlock()
+	return len(t.mcpSessions) > 0
+}
+
+// tunnelConnection is one connection of a tunnel, copied under Server.mu so it can be closed without it.
+type tunnelConnection struct {
+	tun     *activeTunnel
+	session *yamux.Session
+	cancel  context.CancelFunc
+	ended   <-chan struct{}
+}
+
+func (t *activeTunnel) connectionLocked() tunnelConnection {
+	return tunnelConnection{tun: t, session: t.session, cancel: t.cancel, ended: t.ended}
+}
+
+func (c tunnelConnection) close() {
+	c.cancel()
+	_ = c.session.Close()
 }
 
 type dormantTunnel struct {
@@ -365,7 +420,7 @@ func (s *Server) RevokeKids(kids []string) {
 		revokedSet[k] = struct{}{}
 	}
 
-	var toClose []*activeTunnel
+	var toClose []tunnelConnection
 	var dormantToClose []*dormantTunnel
 	var directToReap []*directMCPSession
 	s.mu.Lock()
@@ -374,7 +429,7 @@ func (s *Server) RevokeKids(kids []string) {
 	}
 	for _, tun := range s.tunnels {
 		if _, hit := revokedSet[tun.kid]; hit {
-			toClose = append(toClose, tun)
+			toClose = append(toClose, tun.connectionLocked())
 		}
 	}
 	for tid, dt := range s.dormantTunnels {
@@ -391,10 +446,9 @@ func (s *Server) RevokeKids(kids []string) {
 	}
 	s.mu.Unlock()
 
-	for _, tun := range toClose {
-		s.audit.Log(AuditEvent{Event: "tunnel_revoked", Kid: tun.kid, ClientID: tun.clientID, TunnelID: tun.tunnelID})
-		tun.cancel()
-		_ = tun.session.Close()
+	for _, conn := range toClose {
+		s.audit.Log(AuditEvent{Event: "tunnel_revoked", Kid: conn.tun.kid, ClientID: conn.tun.clientID, TunnelID: conn.tun.tunnelID})
+		conn.close()
 	}
 	for _, dt := range dormantToClose {
 		if dt.timer != nil {
@@ -420,9 +474,9 @@ func (s *Server) Close() {
 		return
 	}
 	s.closed = true
-	list := make([]*activeTunnel, 0, len(s.tunnels))
+	list := make([]tunnelConnection, 0, len(s.tunnels))
 	for _, tun := range s.tunnels {
-		list = append(list, tun)
+		list = append(list, tun.connectionLocked())
 	}
 	dormantList := make([]*dormantTunnel, 0, len(s.dormantTunnels))
 	for tid, dt := range s.dormantTunnels {
@@ -446,9 +500,8 @@ func (s *Server) Close() {
 		<-s.caSyncDone
 	}
 
-	for _, tun := range list {
-		tun.cancel()
-		_ = tun.session.Close()
+	for _, conn := range list {
+		conn.close()
 	}
 	for _, dt := range dormantList {
 		if dt.timer != nil {
@@ -559,16 +612,7 @@ func (s *Server) validateTunnelUpgrade(r *http.Request, isWS bool) (auth.KeyReco
 		s.metrics.authFailure.Add(1)
 		s.authLimiter.RecordFailure(ipKey)
 		s.audit.Log(AuditEvent{Event: "auth_failure", RemoteAddr: r.RemoteAddr, Detail: r.URL.Path})
-		var se *protocol.StructuredError
-		if errors.As(err, &se) {
-			return auth.KeyRecord{}, http.StatusUnauthorized, se
-		}
-		return auth.KeyRecord{}, http.StatusUnauthorized, protocol.NewError(protocol.ErrorParams{
-			Layer:       protocol.LayerAuth,
-			Code:        protocol.CodeKeyInvalid,
-			Message:     err.Error(),
-			Remediation: "Verify connect key in ~/.agbr/profiles.json",
-		})
+		return auth.KeyRecord{}, http.StatusUnauthorized, keyRejectedError(err)
 	}
 
 	if isWS {
@@ -597,6 +641,19 @@ func (s *Server) validateTunnelUpgrade(r *http.Request, isWS bool) (auth.KeyReco
 	return keyRec, 0, nil
 }
 
+func keyRejectedError(err error) *protocol.StructuredError {
+	var se *protocol.StructuredError
+	if errors.As(err, &se) {
+		return se
+	}
+	return protocol.NewError(protocol.ErrorParams{
+		Layer:       protocol.LayerAuth,
+		Code:        protocol.CodeKeyInvalid,
+		Message:     err.Error(),
+		Remediation: "Verify connect key in ~/.agbr/profiles.json",
+	})
+}
+
 func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isWS bool) {
 	keyRec, errStatus, se := s.validateTunnelUpgrade(r, isWS)
 	if se != nil {
@@ -606,6 +663,10 @@ func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isW
 
 	wantResumeID := strings.TrimSpace(r.Header.Get(protocol.HeaderTunnelID))
 	wantResumeTok := strings.TrimSpace(r.Header.Get(protocol.HeaderResumeToken))
+
+	if wantResumeID != "" && wantResumeTok != "" && s.tunnelResumeGrace > 0 {
+		s.endSupersededConnection(wantResumeID, wantResumeTok, keyRec)
+	}
 
 	var resumed *dormantTunnel
 	s.mu.Lock()
@@ -619,13 +680,21 @@ func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isW
 		}))
 		return
 	}
-	// Keystore Validate succeeded, so clear any stale revocation latch for re-enabled kids.
+	// Clear a stale revocation latch only for a key that is valid now: it may have been revoked while the
+	// superseded connection was closing. The keystore reloads before RevokeKids latches, so checking
+	// under s.mu leaves no gap.
+	keyRec, err := s.keystore.Validate(extractBearerToken(r.Header.Get("Authorization")))
+	if err != nil {
+		s.mu.Unlock()
+		s.metrics.authFailure.Add(1)
+		s.audit.Log(AuditEvent{Event: "auth_failure", RemoteAddr: r.RemoteAddr, Detail: r.URL.Path})
+		protocol.WriteHTTPError(w, http.StatusUnauthorized, keyRejectedError(err))
+		return
+	}
 	delete(s.revokedKids, keyRec.Kid)
 
 	if wantResumeID != "" && wantResumeTok != "" && s.tunnelResumeGrace > 0 {
-		if dt, ok := s.dormantTunnels[wantResumeID]; ok &&
-			dt.tun.clientID == keyRec.ClientID && dt.tun.kid == keyRec.Kid &&
-			subtle.ConstantTimeCompare([]byte(dt.tun.resumeToken), []byte(wantResumeTok)) == 1 {
+		if dt, ok := s.dormantTunnels[wantResumeID]; ok && dt.tun.canResume(wantResumeTok, keyRec) {
 			delete(s.dormantTunnels, wantResumeID)
 			if dt.timer != nil {
 				dt.timer.Stop()
@@ -695,7 +764,8 @@ func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isW
 			_ = rawConn.Close()
 			return
 		}
-		if s.tunnelResumeGrace > 0 {
+		// An older client would resume the tunnel and still open new browsers, leaving the old ones unused.
+		if s.tunnelResumeGrace > 0 && r.Header.Get(protocol.HeaderKeepsSessions) != "" {
 			resumeToken, _ = randomHex(32)
 		}
 		proxyURL = fmt.Sprintf("http://%s:%s@%s", tunnelID, tunnelSecret, s.proxyAdvertise)
@@ -769,9 +839,6 @@ func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isW
 	var tun *activeTunnel
 	if resumed != nil {
 		tun = resumed.tun
-		tun.session = yamuxSession
-		tun.cancel = tunCancel
-		tun.keyRec = keyRec
 		tun.rulesMu.Lock()
 		tun.rulesClosed = false
 		tun.rulesMu.Unlock()
@@ -784,10 +851,7 @@ func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isW
 			resumeToken:  resumeToken,
 			kid:          keyRec.Kid,
 			clientID:     keyRec.ClientID,
-			keyRec:       keyRec,
 			openedAt:     time.Now(),
-			session:      yamuxSession,
-			cancel:       tunCancel,
 		}
 		s.metrics.tunnelsOpened.Add(1)
 		s.audit.Log(AuditEvent{Event: "tunnel_opened", Kid: keyRec.Kid, ClientID: keyRec.ClientID, TunnelID: tunnelID, RemoteAddr: r.RemoteAddr})
@@ -807,22 +871,52 @@ func (s *Server) handleTunnelUpgrade(w http.ResponseWriter, r *http.Request, isW
 	}
 	s.releaseTunnelReservationLocked(keyRec.Kid)
 	pending = false
+	ended := make(chan struct{})
+	tun.session, tun.cancel, tun.ended = yamuxSession, tunCancel, ended
+	conn := tun.connectionLocked()
 	s.tunnels[tunnelID] = tun
 	s.cleanupWg.Add(1)
 	s.mu.Unlock()
 
 	tunServer := &http.Server{
-		Handler:           s.newTunnelHandler(tun, proxyURL),
+		Handler:           s.newTunnelHandler(tun, keyRec, proxyURL),
 		ReadHeaderTimeout: 30 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return tunCtx },
 	}
 
 	defer func() {
-		s.handleTunnelEnded(tun, proxyURL)
+		// A resume may replace tun.ended as soon as the tunnel is parked, so close this connection's own.
+		s.handleTunnelEnded(conn, proxyURL)
+		close(ended)
 		s.cleanupWg.Done()
 	}()
 	// Serve standard net/http directly over yamux.Session (implements net.Listener).
 	_ = tunServer.Serve(yamuxSession)
+}
+
+func (t *activeTunnel) canResume(token string, keyRec auth.KeyRecord) bool {
+	return t.resumeToken != "" && t.clientID == keyRec.ClientID && t.kid == keyRec.Kid &&
+		subtle.ConstantTimeCompare([]byte(t.resumeToken), []byte(token)) == 1
+}
+
+// endSupersededConnection closes the old connection of a tunnel its owner is resuming. After a lost
+// network path the client reconnects before the gateway's keepalive notices, and without this the
+// resume would find no parked tunnel and start with an empty browser.
+func (s *Server) endSupersededConnection(tunnelID, token string, keyRec auth.KeyRecord) {
+	s.mu.Lock()
+	tun, ok := s.tunnels[tunnelID]
+	if !ok || !tun.canResume(token, keyRec) {
+		s.mu.Unlock()
+		return
+	}
+	conn := tun.connectionLocked()
+	s.mu.Unlock()
+
+	conn.close()
+	select {
+	case <-conn.ended:
+	case <-time.After(supersededCloseTimeout):
+	}
 }
 
 func (s *Server) isKidRevokedLocked(kid string) bool {
@@ -830,14 +924,15 @@ func (s *Server) isKidRevokedLocked(kid string) bool {
 	return revoked
 }
 
-func (s *Server) handleTunnelEnded(tun *activeTunnel, proxyURL string) {
-	tun.cancel()
-	_ = tun.session.Close()
+func (s *Server) handleTunnelEnded(conn tunnelConnection, proxyURL string) {
+	conn.close()
 
+	tun := conn.tun
 	s.mu.Lock()
 	delete(s.tunnels, tun.tunnelID)
 	canPark := s.tunnelResumeGrace > 0 &&
 		tun.resumeToken != "" &&
+		tun.hasMCPSessions() &&
 		!s.closed &&
 		!s.isKidRevokedLocked(tun.kid)
 	if canPark {
@@ -879,7 +974,8 @@ func (s *Server) finalizeDormantTunnel(tun *activeTunnel) {
 	})
 }
 
-func (s *Server) newTunnelHandler(tun *activeTunnel, proxyURL string) http.Handler {
+// newTunnelHandler serves one connection of a tunnel with the key scopes that connection was opened with.
+func (s *Server) newTunnelHandler(tun *activeTunnel, keyRec auth.KeyRecord, proxyURL string) http.Handler {
 	upstreamURL := &url.URL{Scheme: "http", Host: protocol.BrowserVirtualHost}
 	revProxy := &httputil.ReverseProxy{
 		Transport:     s.udsTransport,
@@ -892,13 +988,14 @@ func (s *Server) newTunnelHandler(tun *activeTunnel, proxyURL string) http.Handl
 			pr.Out.Header.Set(protocol.HeaderClientID, tun.clientID)
 			pr.Out.Header.Set(protocol.HeaderTunnelID, tun.tunnelID)
 			pr.Out.Header.Set(protocol.HeaderProxyURL, proxyURL)
-			pr.Out.Header.Set(protocol.HeaderAllowedModes, allowedModesHeader(tun.keyRec))
+			pr.Out.Header.Set(protocol.HeaderAllowedModes, allowedModesHeader(keyRec))
 			pr.Out.Header.Set(protocol.HeaderCorrelationID, corrID)
 			if s.splitProxy.HasLocalPorts(tun.tunnelID) {
 				pr.Out.Header.Set(protocol.HeaderHasLocalPorts, "1")
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			tun.trackMCPSession(resp)
 			if resp.StatusCode != http.StatusSwitchingProtocols && resp.Request != nil && strings.HasPrefix(resp.Request.URL.Path, "/api/live/") {
 				resp.Header.Set("Cache-Control", "no-store")
 			}
@@ -942,12 +1039,12 @@ func (s *Server) newTunnelHandler(tun *activeTunnel, proxyURL string) http.Handl
 		case r.Method == http.MethodGet && r.URL.Path == "/health":
 			s.handleHealth(w, r)
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/vpn-rules":
-			s.handleUpdateVPNRules(w, r, tun)
+			s.handleUpdateVPNRules(w, r, tun, keyRec)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/live/heartbeat":
 			s.handleLiveHeartbeat(w, r, tun, proxyURL)
 		case isAllowedBrowserProxyRoute(r.Method, r.URL.Path):
 			if r.URL.Path == "/mcp" {
-				if mode := strings.TrimSpace(r.URL.Query().Get("mode")); mode != "" && !tun.keyRec.ModeAllowed(mode) {
+				if mode := strings.TrimSpace(r.URL.Query().Get("mode")); mode != "" && !keyRec.ModeAllowed(mode) {
 					s.metrics.scopeDenied.Add(1)
 					s.audit.Log(AuditEvent{Event: "scope_denied", Kid: tun.kid, ClientID: tun.clientID, TunnelID: tun.tunnelID, Detail: "mode=" + mode})
 					protocol.WriteHTTPError(w, http.StatusForbidden, protocol.NewError(protocol.ErrorParams{
@@ -1076,7 +1173,7 @@ func writeUploadTooLarge(w http.ResponseWriter) {
 	}))
 }
 
-func (s *Server) handleUpdateVPNRules(w http.ResponseWriter, r *http.Request, tun *activeTunnel) {
+func (s *Server) handleUpdateVPNRules(w http.ResponseWriter, r *http.Request, tun *activeTunnel, keyRec auth.KeyRecord) {
 	var body protocol.VPNRulesRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&body); err != nil {
 		protocol.WriteHTTPError(w, http.StatusBadRequest, protocol.NewError(protocol.ErrorParams{
@@ -1087,7 +1184,7 @@ func (s *Server) handleUpdateVPNRules(w http.ResponseWriter, r *http.Request, tu
 		}))
 		return
 	}
-	if (len(body.VPNDomains) > 0 || len(body.VPNCIDRs) > 0) && !tun.keyRec.ModeBAllowed() {
+	if (len(body.VPNDomains) > 0 || len(body.VPNCIDRs) > 0) && !keyRec.ModeBAllowed() {
 		s.metrics.scopeDenied.Add(1)
 		s.audit.Log(AuditEvent{Event: "scope_denied", Kid: tun.kid, ClientID: tun.clientID, TunnelID: tun.tunnelID, Detail: "modeB"})
 		protocol.WriteHTTPError(w, http.StatusForbidden, protocol.NewError(protocol.ErrorParams{
@@ -1098,7 +1195,7 @@ func (s *Server) handleUpdateVPNRules(w http.ResponseWriter, r *http.Request, tu
 		}))
 		return
 	}
-	if len(body.LocalPorts) > 0 && !tun.keyRec.LocalPortsAllowed() {
+	if len(body.LocalPorts) > 0 && !keyRec.LocalPortsAllowed() {
 		s.metrics.scopeDenied.Add(1)
 		s.audit.Log(AuditEvent{Event: "scope_denied", Kid: tun.kid, ClientID: tun.clientID, TunnelID: tun.tunnelID, Detail: "localPorts"})
 		protocol.WriteHTTPError(w, http.StatusForbidden, protocol.NewError(protocol.ErrorParams{

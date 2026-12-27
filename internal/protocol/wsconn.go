@@ -24,6 +24,8 @@ const (
 	wsOpcodePing    = 0x9
 	wsOpcodePong    = 0xA
 	wsMaxFrameBytes = 16 * 1024 * 1024
+
+	wsCloseFrameTimeout = time.Second
 )
 
 // ComputeWebSocketAccept returns the RFC 6455 Sec-WebSocket-Accept header for key.
@@ -179,7 +181,10 @@ func (c *WSConn) Write(p []byte) (int, error) {
 func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.writeFrameLocked(opcode, payload)
+}
 
+func (c *WSConn) writeFrameLocked(opcode byte, payload []byte) error {
 	header := make([]byte, 0, 14)
 	header = append(header, 0x80|opcode)
 	maskBit := byte(0)
@@ -229,7 +234,13 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 func (c *WSConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
-		_ = c.writeFrame(wsOpcodeClose, nil)
+		// A stalled peer can block a writer that holds writeMu, or the close frame itself, so the
+		// frame is best effort: only closing the connection releases that writer.
+		if c.writeMu.TryLock() {
+			_ = c.conn.SetWriteDeadline(time.Now().Add(wsCloseFrameTimeout))
+			_ = c.writeFrameLocked(wsOpcodeClose, nil)
+			c.writeMu.Unlock()
+		}
 		err = c.conn.Close()
 	})
 	return err

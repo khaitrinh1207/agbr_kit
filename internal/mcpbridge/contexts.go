@@ -176,10 +176,9 @@ func (s *contextSlot) snapshotDownloadedPaths() map[string]string {
 	return cp
 }
 
-func (s *contextSlot) resetForReconnect() (sessionName string) {
+func (s *contextSlot) resetForReconnect() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sessionName = s.sessionName
 	wasTouched := s.browserTouched
 	s.sessionID = ""
 	s.browserTouched = false
@@ -187,7 +186,6 @@ func (s *contextSlot) resetForReconnect() (sessionName string) {
 		s.resetNoticePending = true
 	}
 	s.downloadedPaths = make(map[string]string)
-	return sessionName
 }
 
 func (s *contextSlot) resetExpiredSession() {
@@ -595,7 +593,7 @@ func (b *Bridge) ensureSlotSession(ctx context.Context, slot *contextSlot) (stri
 	endpoint := b.mcpEndpointForSessionName(desiredName)
 
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := b.waitReconnectBarrier(ctx); err != nil {
+		if err := b.awaitReconnect(ctx); err != nil {
 			return "", err
 		}
 		if permErr := b.getPermErr(); permErr != nil {
@@ -696,6 +694,7 @@ func (b *Bridge) ensureSlotSession(ctx context.Context, slot *contextSlot) (stri
 				_ = notifResp.Body.Close()
 			}
 		}
+		b.announceRemoteTools()
 		return newSID, nil
 	}
 	return "", wrapTunnelClosedErr(fmt.Sprintf("Failed initializing context %q over tunnel", slotLabel), errors.New("max retries reached"))
@@ -726,7 +725,7 @@ func (b *Bridge) handleCloseContextSlot(ctx context.Context, id json.RawMessage,
 	slot.setSessionID("")
 	slot.initMu.Unlock()
 	if sid != "" {
-		b.deleteRemoteSessionID(context.WithoutCancel(ctx), sid)
+		b.closeRemoteSession(context.WithoutCancel(ctx), sid)
 	}
 	// Release capacity BEFORE emitting the close response so an immediate follow-up context open never races with queue_full.
 	b.finishDrainingSlot(slot)
@@ -850,8 +849,10 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 		return false
 	}
 
-	if err := b.waitReconnectBarrier(waitCtx); err != nil {
-		writeClosedIfCanceled()
+	if err := b.awaitReconnect(waitCtx); err != nil {
+		if !writeClosedIfCanceled() {
+			b.writeStructuredRPCError(id, err)
+		}
 		return
 	}
 	if permErr := b.getPermErr(); permErr != nil {
@@ -866,7 +867,8 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 	}
 	if b.isTunnelOffline() && b.reconnector != nil && b.hasCachedInit() {
 		wasTouched := slot.isBrowserTouched()
-		if reconnErr := b.reconnectAndReplayCancelable(ctx, waitCtx, epochBefore); reconnErr != nil {
+		sidBefore := slot.getSessionID()
+		if reconnErr := b.reconnectAndReplay(waitCtx, epochBefore); reconnErr != nil {
 			if writeClosedIfCanceled() {
 				return
 			}
@@ -876,7 +878,7 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 		if writeClosedIfCanceled() {
 			return
 		}
-		if wasTouched {
+		if wasTouched && !slot.keptSession(sidBefore) {
 			slot.clearResetNotice()
 			b.writeStructuredRPCError(id, newReconnectedFreshSessionError())
 			return
@@ -934,7 +936,7 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 				return
 			}
 			if b.reconnector != nil && b.hasCachedInit() {
-				if reconnErr := b.reconnectAndReplayCancelable(ctx, waitCtx, epochBefore); reconnErr != nil {
+				if reconnErr := b.reconnectAndReplay(waitCtx, epochBefore); reconnErr != nil {
 					if writeClosedIfCanceled() {
 						return
 					}
@@ -942,6 +944,14 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 					return
 				}
 				if writeClosedIfCanceled() {
+					return
+				}
+				if slot.keptSession(sid) && time.Now().Before(deadline) {
+					epochBefore = b.currentReconnectEpoch()
+					continue
+				}
+				if slot.keptSession(sid) {
+					b.writeStructuredRPCError(id, newReconnectedSameSessionError())
 					return
 				}
 				slot.clearResetNotice()
@@ -959,7 +969,7 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 				return
 			}
 			if b.reconnector != nil && b.hasCachedInit() {
-				if reconnErr := b.reconnectAndReplayCancelable(ctx, waitCtx, epochBefore); reconnErr != nil {
+				if reconnErr := b.reconnectAndReplay(waitCtx, epochBefore); reconnErr != nil {
 					if writeClosedIfCanceled() {
 						return
 					}
@@ -967,6 +977,11 @@ func (b *Bridge) handleWaitForReleaseTool(ctx context.Context, slot *contextSlot
 					return
 				}
 				if writeClosedIfCanceled() {
+					return
+				}
+				if slot.keptSession(sid) {
+					// The lost response may have carried the release summary, so waiting again could wait forever.
+					b.writeStructuredRPCError(id, newReconnectedSameSessionError())
 					return
 				}
 				slot.clearResetNotice()
@@ -1094,7 +1109,7 @@ func (b *Bridge) writeToolJSONResult(id json.RawMessage, payload any) {
 }
 
 // Kept short: the whole tools/list payload has a 6000-byte budget (e2e E2E-10).
-const liveViewShareHint = "Call " + liveViewToolName + " once per task and paste its link to the user."
+const liveViewShareHint = "Once per task, before other steps: call " + liveViewToolName + " and send its link to the user now."
 
 func enrichToolsList(respBytes []byte, includeLiveView bool) []byte {
 	var payload map[string]any
@@ -1180,7 +1195,7 @@ func enrichToolsList(respBytes []byte, includeLiveView bool) []byte {
 	if includeLiveView && !hasLiveView {
 		liveTool := map[string]any{
 			"name":        liveViewToolName,
-			"description": "Start or reuse the shared local Live View & Takeover console and return a single-use URL focused on this session. Paste the URL into your reply: the user cannot see tool output.",
+			"description": "Start or reuse the shared local Live View & Takeover console and return a single-use URL for this session. Send the user the URL now, before the next step: they cannot see tool output.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

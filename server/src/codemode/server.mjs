@@ -29,7 +29,7 @@ const DEFAULT_RESULT_CAP_BYTES = 32 * 1024;
 const MIN_RESULT_CAP_BYTES = 1024;
 const HARD_RESULT_CAP_BYTES = 256 * 1024;
 
-const CODE_MODE_TOOLS = Object.freeze([
+export const CODE_MODE_TOOLS = Object.freeze([
   {
     name: "browser_execute",
     description: BROWSER_EXECUTE_DESCRIPTION,

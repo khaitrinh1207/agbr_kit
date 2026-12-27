@@ -113,6 +113,31 @@ func TestClassifySSHError(t *testing.T) {
 	}
 }
 
+func TestClassifySSHErrorNamesTheFixThatApplies(t *testing.T) {
+	cases := []struct {
+		name, stderr, want string
+	}{
+		{"hint printed by the ProxyCommand tool", "error: not signed in\n  try: boxctl login\nConnection closed by UNKNOWN port 65535", "`boxctl login`"},
+		{"hint wins over the generic auth advice", "try: boxctl login\nPermission denied (publickey).", "`boxctl login`"},
+		{"name lookup inside a ProxyCommand", "dial tcp: lookup auth.example.com: no such host\nConnection closed by UNKNOWN port 65535", "DNS"},
+		{"name lookup by ssh", "ssh: Could not resolve hostname box: nodename nor servname provided, or not known", "DNS"},
+		{"mismatched key pair", "identity_sign: private key /k/id contents do not match public key\nbox: Permission denied (publickey).", "do not belong together"},
+		{"no hint", "ssh: connect to host example.com port 22: Connection refused", "ssh <target>"},
+		{"an empty hint is ignored", "try:\nConnection closed", "ssh <target>"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifySSHError(tc.stderr, nil).Remediation; !strings.Contains(got, tc.want) {
+				t.Errorf("remediation %q does not mention %q", got, tc.want)
+			}
+		})
+	}
+	long := ClassifySSHError("try: "+strings.Repeat("x", 5000), nil).Remediation
+	if len(long) > 400 {
+		t.Errorf("a hint from a remote tool must stay short, got %d bytes", len(long))
+	}
+}
+
 func TestDialTunnelLocalAndWatchRules(t *testing.T) {
 	tmp := t.TempDir()
 	keysFile := filepath.Join(tmp, "keys.json")

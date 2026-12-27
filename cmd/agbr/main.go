@@ -605,19 +605,10 @@ func runMCPCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	queryString := q.Encode()
 
 	sshBin, sshExtraArgs := inlineFlags.sshDialArgs()
-	tun, err := client.DialTunnel(ctx, client.DialOptions{
-		Profile:        eff,
-		SSHBinary:      sshBin,
-		SSHExtraArgs:   sshExtraArgs,
-		YamuxLogOutput: ioCfg.stderr,
-	})
-	if err != nil {
-		fmt.Fprintf(ioCfg.stderr, "[agbr mcp] tunnel error: %v\n", err)
-		return exitRuntime
-	}
+	// The bridge opens the tunnel in the background: MCP clients give up on a server that does not
+	// answer `initialize` in time, and then nobody sees why the connection failed.
 	tunMgr := newTunnelManager(ctx, tunnelManagerOptions{
 		Label:          "mcp",
-		InitialTunnel:  tun,
 		Profile:        eff,
 		ResolveOpts:    &resolveOpts,
 		SSHBinary:      sshBin,
@@ -675,16 +666,19 @@ func runMCPCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	}
 
 	bridge, err := mcpbridge.NewBridge(mcpbridge.BridgeOptions{
-		Client:            &http.Client{Transport: tunMgr},
-		QueryString:       queryString,
-		Sandbox:           sandbox,
-		LiveViewStarter:   liveStarter,
-		OnBrowserActivity: onBrowserActivity,
-		Reconnector:       tunMgr.ReconnectOnce,
-		MaxNamedContexts:  maxContexts,
-		Stdin:             ioCfg.stdin,
-		Stdout:            ioCfg.stdout,
-		Stderr:            ioCfg.stderr,
+		Client:              &http.Client{Transport: tunMgr},
+		QueryString:         queryString,
+		Sandbox:             sandbox,
+		LiveViewStarter:     liveStarter,
+		OnBrowserActivity:   onBrowserActivity,
+		Reconnector:         tunMgr.ReconnectOnce,
+		TunnelState:         tunMgr.State,
+		ConnectInBackground: true,
+		Version:             version,
+		MaxNamedContexts:    maxContexts,
+		Stdin:               ioCfg.stdin,
+		Stdout:              ioCfg.stdout,
+		Stderr:              ioCfg.stderr,
 	})
 	if err != nil {
 		fmt.Fprintf(ioCfg.stderr, "[agbr mcp] bridge init error: %v\n", err)
@@ -692,6 +686,9 @@ func runMCPCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	}
 	if err := bridge.Run(ctx); err != nil {
 		fmt.Fprintf(ioCfg.stderr, "[agbr mcp] bridge error: %v\n", err)
+		return exitRuntime
+	}
+	if permErr := tunMgr.PermanentError(); permErr != nil && ctx.Err() == nil {
 		return exitRuntime
 	}
 	return exitOK

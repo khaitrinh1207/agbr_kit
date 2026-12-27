@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -560,6 +561,7 @@ func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (stri
 			reqPath, hostHeader, protocol.TunnelUpgradeHeader, prof.Profile.ConnectKey, protocol.HeaderProtocolVersion, protocol.ProtocolVersion,
 		)
 	}
+	fmt.Fprintf(&reqBuf, "%s: 1\r\n", protocol.HeaderKeepsSessions)
 	if strings.TrimSpace(params.ResumeTunnelID) != "" && strings.TrimSpace(params.ResumeToken) != "" {
 		fmt.Fprintf(&reqBuf, "%s: %s\r\n%s: %s\r\n",
 			protocol.HeaderTunnelID, strings.TrimSpace(params.ResumeTunnelID),
@@ -652,8 +654,43 @@ func performTunnelUpgrade(ctx context.Context, params tunnelUpgradeParams) (stri
 	}
 }
 
+const maxSSHHintBytes = 200
+
+// sshHintPattern matches the "try: <command>" line that tools behind an SSH ProxyCommand print.
+var sshHintPattern = regexp.MustCompile(`(?im)^[ \t]*try:[ \t]+(\S.*)$`)
+
+// specificSSHRemediation returns the advice stderr itself points at, or "" when it names no cause.
+func specificSSHRemediation(stderrText string) string {
+	if m := sshHintPattern.FindStringSubmatch(stderrText); m != nil {
+		hint := strings.Trim(strings.TrimSpace(m[1]), "`")
+		if len(hint) > maxSSHHintBytes {
+			hint = strings.ToValidUTF8(hint[:maxSSHHintBytes], "") + "..."
+		}
+		// stderr can carry a remote banner, so quote the hint for a person to judge instead of ordering it.
+		return fmt.Sprintf("The SSH connection printed this hint: `%s`. If you recognise that command, run it on this computer, then retry", hint)
+	}
+	lower := strings.ToLower(stderrText)
+	for _, sign := range []string{"no such host", "could not resolve hostname", "name or service not known", "temporary failure in name resolution"} {
+		if strings.Contains(lower, sign) {
+			return "DNS lookup failed on this computer: check its network, VPN and DNS settings, then retry"
+		}
+	}
+	if strings.Contains(lower, "contents do not match public key") {
+		return "The private and public key files named above do not belong together: restore or regenerate that key pair with the tool that created it, then retry"
+	}
+	return ""
+}
+
 // ClassifySSHError inspects OpenSSH stderr output and maps common failures to canonical transport error codes.
 func ClassifySSHError(stderrText string, cause error) *protocol.StructuredError {
+	se := classifySSHFailure(stderrText, cause)
+	if advice := specificSSHRemediation(stderrText); advice != "" {
+		se.Remediation = advice
+	}
+	return se
+}
+
+func classifySSHFailure(stderrText string, cause error) *protocol.StructuredError {
 	lower := strings.ToLower(stderrText)
 	trimmed := strings.TrimSpace(stderrText)
 	detail := trimmed

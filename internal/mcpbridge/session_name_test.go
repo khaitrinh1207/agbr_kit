@@ -369,8 +369,14 @@ func TestEnrichToolsListTellsAgentsToShareLiveViewLink(t *testing.T) {
 	for _, tool := range payload.Result.Tools {
 		found[tool.Name] = tool.Description
 	}
-	if lv := strings.ToLower(found[liveViewToolName]); !strings.Contains(lv, "paste") || !strings.Contains(lv, "user") {
-		t.Fatalf("browser_live_view description must tell the agent to paste the link to the user: %q", found[liveViewToolName])
+	if lv := strings.ToLower(found[liveViewToolName]); !strings.Contains(lv, "send") || !strings.Contains(lv, "user") {
+		t.Fatalf("browser_live_view description must tell the agent to send the link to the user: %q", found[liveViewToolName])
+	}
+	// "Paste it into your reply" was read as the final reply, minutes after the user could have watched.
+	for _, name := range []string{liveViewToolName, "browser_execute"} {
+		if text := strings.ToLower(found[name]); !strings.Contains(text, "now") || !strings.Contains(text, "before") {
+			t.Fatalf("%s must say to send the link now, before the next step: %q", name, found[name])
+		}
 	}
 	if !strings.Contains(found["browser_execute"], liveViewToolName) {
 		t.Fatalf("browser_execute description must point at %s when Live View is available: %q", liveViewToolName, found["browser_execute"])
