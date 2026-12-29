@@ -289,7 +289,9 @@ test("the in-container sampler reads cgroup accounting and per-group PSS of a sa
         if (row.pss) { clearTimeout(timer); resolve(row); }
       });
     });
-    assert.ok(seen.currentBytes > 0 && seen.workingSetBytes > 0 && seen.maxBytes > 0, JSON.stringify(seen));
+    assert.ok(seen.currentBytes > 0 && seen.workingSetBytes > 0, JSON.stringify(seen));
+    const limit = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
+    assert.equal(seen.maxBytes, limit === "max" ? null : Number(limit));
     assert.ok([seen.oom, seen.oomKill].every(Number.isSafeInteger), JSON.stringify(seen));
     assert.ok(seen.pss.renderer > 0 && seen.pss.browser > 0 && seen.pss.sampler > 0, JSON.stringify(seen));
     assert.ok(seen.pss.node > 0, `the test runner's own node must not land in "other": ${JSON.stringify(seen.pss)}`);

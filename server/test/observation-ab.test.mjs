@@ -115,14 +115,18 @@ test("the fixture proof rejects each wrong outcome", () => {
   assert.deepEqual(verifyProof({ posts: 1 }, {}), ["posts"]);
 });
 
+// CI mounts the benchmarks at /bench and the server at /app.
+const serverDir = fileURLToPath(new URL("../", import.meta.url));
+const script = fileURLToPath(new URL("../../bench/observation-ab.mjs", import.meta.url));
+const candidateArgs = [script, "--server-dir", serverDir, "--variant", "candidate"];
+
 test("every flow is proved end to end against this source tree", async (t) => {
   if (process.env.AGBR_RUN_CHROMIUM_TESTS !== "1" || !fs.existsSync("/proc/self/smaps_rollup")) {
     t.skip("needs AGBR_RUN_CHROMIUM_TESTS=1 and Linux /proc");
     return;
   }
-  const script = fileURLToPath(new URL("../../bench/observation-ab.mjs", import.meta.url));
-  const { stdout } = await promisify(execFile)(process.execPath, [script, "--variant", "candidate", "--rounds", "1"],
-    { timeout: 120_000 }).catch((err) => err);
+  const { stdout } = await promisify(execFile)(process.execPath, [...candidateArgs, "--rounds", "1"],
+    { timeout: 120_000 });
   const rows = stdout.trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(rows.filter((row) => row.type === "trial" && !row.ok).map((row) => `${row.flow}: ${row.failed}`), []);
   assert.equal(rows.at(-1).warm.proof, true);
@@ -252,10 +256,9 @@ test("scoped-form and mixed8 are proved end to end against this source tree", as
     t.skip("needs AGBR_RUN_CHROMIUM_TESTS=1 and Linux /proc");
     return;
   }
-  const script = fileURLToPath(new URL("../../bench/observation-ab.mjs", import.meta.url));
   const bench = async (...args) => {
-    const { stdout, stderr } = await promisify(execFile)(process.execPath, [script, "--variant", "candidate", ...args],
-      { timeout: 180_000, env: { ...process.env, AGBR_BENCH_DEBUG: "1" } }).catch((err) => err);
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, [...candidateArgs, ...args],
+      { timeout: 180_000, env: { ...process.env, AGBR_BENCH_DEBUG: "1" } });
     assert.ok(stdout.trim(), stderr);
     assert.ok(!stdout.includes("Field 0"), "reports carry no page content");
     const rows = stdout.trim().split("\n").map((line) => JSON.parse(line));
