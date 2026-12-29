@@ -69,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts
 agbr setup -a
 ```
 
-Setup picks memory limits, starts two containers, checks them, and prints a **connect key**. The key is shown only once.
+Setup picks memory limits, starts two containers, checks them, and prints a **connect key**. The key is shown only once. On a fresh 8 GiB host, setup leaves 1 GiB for the host. The browser keeps 512 MiB of its 7 GiB limit for growth, giving it a 6.5 GiB admission budget. On a 96 GiB host the budget is 93 GiB. Running `agbr setup -a` again keeps the saved browser limit. Use `--ram-mib` to change it. See [memory sizing and examples](docs/configuration.md#server-settings).
 
 ### 2. Save the key on your machine
 
@@ -151,14 +151,16 @@ When a page asks for human verification, the agent is told so and can ask you to
 
 | Where | What you can do |
 |---|---|
-| **Layout menu** | Auto fits every active browser, as in a video call. Or choose Focus, Spotlight, 2×2 or 3×3. Drag a title bar to swap two browsers |
+| **Layout menu** (beside the title) | Auto fits every active browser, as in a video call. Or choose Focus, Spotlight, 2×2 or 3×3, pin or restore browsers, and reset their order. Drag a title bar to swap two browsers |
 | **Console** | Read console messages and network requests, copy a request as cURL, export a HAR file, and inspect cookies and storage |
-| **Journal** | See each action by the agent, and by you during Takeover, with its time |
-| **`…` on a browser** | HD quality, full screen, PNG capture, WebM recording, hide the browser or end the session |
-| **`…` at the top** | Zoom, screen size, pinned browsers and stream details |
-| **Sidebar** | Search and rename sessions, check server memory and CPU, switch between Framed and Compact, and change the theme |
+| **Journal** | Read what the agent did, step by step or field by field, and what you did during Takeover |
+| **`…` or right-click on a browser** | Take control, open its Journal, copy the URL, HD quality, PNG capture, hide; under More: full screen, WebM recording, network and storage, end the session |
+| **`…` at the top** | Zoom, screen size, Takeover alerts, shortcuts and stream details |
+| **Sidebar** | Search and rename sessions, see which model each agent declared, check server memory and CPU, switch between Framed and Compact, and change the theme |
 
 Shortcuts: `Alt+1` Focus, `Alt+2` Grid, `Alt+T` take control, `Alt+I` console, `?` all shortcuts.
+
+The Journal shows everyone the steps, but typed values only to you, the owner of the session: choose **Show values** and run `agbr journal approve <code>` on the machine where `agbr mcp` runs. Passwords and other secrets are never kept. Sessions over Direct HTTP are view-only. See [the journals](docs/action-journal.md).
 
 ## Code Mode
 
@@ -241,7 +243,7 @@ Separate agents, such as two editor windows, get separate browsers automatically
 { "context": "worker-1", "code": "return browser.title()" }
 ```
 
-Every context has its own cookies, tabs, files and Live View tile. When memory is short, new sessions wait in a queue instead of slowing down running ones.
+Every context has its own cookies, tabs, files and Live View tile. Before opening a browser session, the server checks whether it has enough memory for that session and the work already starting. A request that would exceed the [memory budget](docs/configuration.md) returns `memory_limit_reached` immediately. Close unused tabs or contexts and check the page state before retrying an action.
 
 ## How it works
 

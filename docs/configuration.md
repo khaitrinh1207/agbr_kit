@@ -163,8 +163,9 @@ Settings live in `.env` in the state directory: `~/.agbr/server` for a normal us
 | `SESSION_TTL_MS` | `1800000` (30 min) | Closes idle sessions |
 | `RUN_CODE_TIMEOUT_MS` | `60000` | Longest script run |
 | `TAKEOVER_IDLE_MS` | `300000` (5 min) | Releases an idle Takeover |
-| `MAX_QUEUE`, `QUEUE_TIMEOUT_MS` | `16`, `30000` | Sessions waiting for memory |
-| `MEMORY_ADMISSION_PCT`, `SHM_ADMISSION_PCT` | `80` | Stops admitting sessions above this use |
+| `MAX_QUEUE`, `QUEUE_TIMEOUT_MS` | `16`, `30000` | Queue length and wait time in ms when the session limit is reached. Memory refusals bypass the queue. |
+| `MEMORY_ADMISSION_PCT` | `auto` | Auto reserves 256 MiB to 1 GiB inside the browser container. Admission includes outstanding reservations and the next request. A numeric setting overrides auto, capped at 90% for containers up to 40 GiB and 100% above that. |
+| `SHM_ADMISSION_PCT` | `80` | Stops admitting sessions at this shared memory usage percentage |
 | `DEFAULT_TIMEZONE`, `DEFAULT_LOCALE` | | Browser defaults |
 | `DIRECT_ALLOW_PORTS` | `80,443` | Public ports the browser may reach |
 | `DIRECT_ALLOW_DOMAINS`, `DIRECT_DENY_DOMAINS` | | Limits public sites |
@@ -177,7 +178,22 @@ Settings live in `.env` in the state directory: `~/.agbr/server` for a normal us
 
 The [setup guide](../skills/agbr-kit-setup/SKILL.md) covers the rest. Prometheus metrics are at `http://127.0.0.1:9300/metrics` on the server.
 
-`agbr setup` gives the browser the smaller of 75% of the detected RAM and the RAM left after 1,024 MiB for the host. A 4 GiB server that reports 3,945 MiB gets a 2,921 MiB browser limit. See [memory sizing](architecture.md#server-setup-and-client-registration).
+`agbr setup` uses detected RAM. The host reserve covers the OS and other services. The browser reserve leaves room for running pages to grow. On a shared host, choose a lower browser limit with `--ram-mib` if other services need more space.
+
+| Detected host RAM | Host reserve | Browser limit | Browser reserve | Admission budget |
+|---|---|---|---|---|
+| 3,945 MiB | 1 GiB | 2,921 MiB | 256 MiB | 2,665 MiB |
+| 4 GiB | 1 GiB | 3 GiB | 256 MiB | 2.75 GiB |
+| 8 GiB | 1 GiB | 7 GiB | 512 MiB | 6.5 GiB |
+| 16 GiB | 1.5 GiB | 14.5 GiB | 512 MiB | 14 GiB |
+| 32 GiB | 2 GiB | 30 GiB | 1 GiB | 29 GiB |
+| 64 GiB | 2 GiB | 62 GiB | 1 GiB | 61 GiB |
+| 96 GiB | 2 GiB | 94 GiB | 1 GiB | 93 GiB |
+| 256 GiB | 2 GiB | 254 GiB | 1 GiB | 253 GiB |
+
+On a repeat run, `agbr setup -a` keeps the saved `BROWSER_MEM_LIMIT`, even when a previous installation calculated it automatically. Pass `--ram-mib` to replace it. Use an unquoted integer size that converts to whole MiB, such as `4096m` or `4g`. If the saved value cannot be read in that format or no longer fits the host, setup stops before rewriting the configuration.
+
+Admission uses the actual container limit, including a manually selected limit. For example, setting `MEMORY_ADMISSION_PCT=80` on a 94 GiB container keeps the budget at 75.2 GiB. The health endpoint rounds the automatic threshold down to a whole percent for display. Admission uses the exact byte budget. A sudden rise can cause an earlier refusal. See [memory sizing](architecture.md#server-setup-and-client-registration) for sizes between tiers.
 
 An optional [action journal](action-journal.md) keeps the names, times and outcomes of actions on the server. It is off by default.
 

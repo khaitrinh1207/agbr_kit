@@ -9,20 +9,46 @@ Registration is independent of setup and does not require pairing or a client da
 See the [client examples](../README.md#3-add-it-to-your-agent).
 
 Setup checks detected memory against the sum of the browser minimum (2,560 MiB)
-and the host reserve (1,024 MiB). It sizes the browser to the smaller of 75% of
-detected memory and the memory left after that reserve. Manual limits must also
-leave the reserve intact. This is a sizing rule, not a guaranteed session count.
+and the minimum host reserve (1,024 MiB). Automatic sizing leaves 1 GiB for
+the host through 8 GiB of detected RAM, 1.5 GiB above 8 GiB through 16 GiB,
+and 2 GiB above 16 GiB. The first 512 MiB above each breakpoint goes to
+the host reserve so the browser limit never decreases as RAM increases.
+An explicit `--ram-mib` takes precedence and must leave at least
+1 GiB for the host. Actual session capacity depends on the pages being served.
 The browser pool can assign more contexts per worker than its packing target.
-Admission checks the current working set plus temporary startup reservations,
-shared memory pressure and staging disk space before granting a session slot.
+Admission checks the measured working set, outstanding reservations and the
+incoming reservation together, before handing out a slot. It also checks shared
+memory and staging disk space. On each valid reading, automatic admission
+keeps 256 MiB free through a 3 GiB container limit, 512 MiB above 3 GiB
+through 14.5 GiB, and 1 GiB above 14.5 GiB. The budget stays at 2.75 GiB
+as the limit rises from 3 to 3.25 GiB and at 14 GiB from 14.5 to 15 GiB.
+The health endpoint reports a whole percentage rounded down. Automatic
+admission and memory pressure checks use bytes. The working set reaches
+emergency pressure at the admission ceiling. Takeover sessions remain
+protected from RAM eviction until halfway between that ceiling and the limit.
+Rapid growth can trigger an earlier refusal if
+another rise of the same size would exhaust the remaining physical headroom.
+A session that would cross the budget gets `memory_limit_reached` immediately, including when
+other requests are queued for a session slot. A later request gets a fresh check.
 
-Each new slot temporarily adds 250 MiB to the measured working set for admission
-decisions. The first HTTP(S) page load in the current browser context removes
-that slot's reservation and rechecks the queue against live resource usage.
-Blank pages do not count. If the page never loads, the reservation expires after
-`STARTUP_RESERVE_MS` (20 seconds by default). Closing the session also clears it.
-This accounting change neither closes tabs nor frees memory held by Chromium.
-An application can still allocate more memory after the load event.
+The usual startup allowance is 250 MiB. It covers creation of the first page
+and initial navigation. A blank page does not count as an HTTP(S) load.
+An unclaimed startup allowance expires after 20 seconds by default. A session
+retains coverage for an in-flight allocation until it finishes or the session
+closes. Each new tab keeps its own allowance for up to two seconds after load.
+Repeated navigations share one additional allowance per session. These reservations
+are accounting entries. Chromium allocates and releases the actual memory.
+
+Explicit requests for more resources, such as opening an extra tab or navigating
+in an existing session, also check the budget. Closing a tab or session does not
+require a memory reservation. A page can still allocate memory independently,
+including in a popup, a click handler or a background task. Admission cannot
+guarantee that the container will never run out of memory.
+
+When a context is released, Chromium workers above `WARM_WORKERS` become
+eligible for shutdown after ten seconds without active or pending contexts.
+At 70% working-set usage or higher, the pool checks all surplus workers for
+immediate shutdown on release. The next burst may need to launch a new worker.
 
 Release builds select the browser `runtime` target with full Chromium. The `test`
 target adds Playwright's headless shell. A sandboxed runtime check exercises a real
@@ -90,6 +116,8 @@ With `remoteOnly: true`, the stdio client receives originals only on explicit ex
   - Injects optional `context` onto every browser tool plus `browser_live_view`, `browser_close_context`, and `browser_wait_for_release`.
   - Distinct `context` values lazily initialize isolated remote `Mcp-Session-Id` sessions (default 16 active named contexts, `--max-contexts` / `AGBR_MAX_CONTEXTS`) with independent FIFO queues, upload/download stores, and Takeover locks over one tunnel.
   - `browser_wait_for_release` long-polls `GET /api/live/takeover-wait/:sessionId` in 20 s chunks (emitting MCP progress heartbeats) and returns a redacted `TakeoverJournal` summary on release.
+  - **Live View Journal (`server/src/live-journal.mjs`):** an in-RAM, size-capped record of each session's actions, destroyed with the session. Live View reads it with `POST /api/live/journal/:sessionId`; typed values are returned only to a viewer the creating bridge approved. The viewer asks with `POST /api/live/journal-access/:sessionId` and gets a code; `agbr journal approve <code>` hands it over an owner-only socket to the `agbr mcp` that created the session, which sends `POST /api/live/journal-approve` on its own tunnel. The server accepts it only when that tunnel and client created the session, so a shared connect key, Live View cookie or session ID proves nothing ([details](action-journal.md#who-sees-typed-values)).
+  - **Declared model:** `model_id` / `_meta["agbr-kit/model-id"]` is validated and recorded per tab (`server/src/session-tabs.mjs`); Live View shows it and never infers one.
 
 ## 3. Browser Runtime Core (`server/src/`)
 
@@ -105,7 +133,7 @@ With `remoteOnly: true`, the stdio client receives originals only on explicit ex
   - Ambiguous targets: a call whose target matches several elements still fails, and the error lists up to 8 matches with their `nth`, text or requested attribute. Values of form fields are never listed.
   - Guest `URL` and `URLSearchParams` (`guest-url.mjs`): the guest classes hold plain data and call Node's parser through one host function (64 KiB request cap). They give no network access.
 - **Classic Mode (`mcp-host.mjs`):** `/mcp?mode=classic` or `MCP_TOOL_MODE=classic` delegates directly to `@playwright/mcp@0.0.87` over `StreamableHTTPServerTransport`.
-- **Admission Control (`admission.mjs`):** Measures cgroup v2 working set (`memory.current - inactive_file + shmem`, cgroup v1 / `os.totalmem()` fallback), `/dev/shm` usage, and `/run/agbr-files` free space (`>= 1 GiB`), with a `20 s` / `250 MiB` startup reservation and bounded FIFO queue (`MAX_QUEUE=16`, `30 s` timeout).
+- **Admission Control (`admission.mjs`)** checks cgroup working set, recent memory growth, `/dev/shm` usage and staging space (`>= 1 GiB`). The FIFO queue (`MAX_QUEUE=16`, `30 s` timeout) applies to the session cap. A memory refusal bypasses that queue.
 - **Elastic WorkerPool (`pool.mjs`):** Launches Chromium directly with `ignoreDefaultArgs: ["--disable-dev-shm-usage"]`, `proxy: { server: "http://per-context", bypass: "<-loopback>" }`, Playwright 1.66.0 lockstep flags enabling native `HttpsUpgrades` plus `AGBR_DISABLED_FEATURES` (`AcceptCHFrame`, so Google/YouTube load behind the authenticated per-context proxy), child `oom_score_adj=+600`, `MAX_PAGES_PER_SESSION=8`, staggered recycling, and an open-fd `/dev/shm` segment reaper.
 - **Private Staging & Live Stream (`files.mjs`, `stream.mjs`):** `/run/agbr-files` (`0700`, `UID 1002`) enforces `50 MiB`/file, `200 MiB`/session, and `>= 1 GiB` free disk. CDP streaming attaches strictly on demand via Playwright `CDPSession` (0% idle overhead).
   - Each upload gets an exclusive `uploads/<id>/` directory (0700). The file is written privately (0600) and renamed to its sanitized basename before registration. Playwright receives that path, so the page sees the same basename for direct, staged and chooser uploads. Resolve handles and paths only through the owning session's registry.
