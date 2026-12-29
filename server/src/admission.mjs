@@ -7,6 +7,13 @@ import { ERROR_CODES, LAYERS, StructuredError } from "./errors.mjs";
 import { parseNonNegativeInt } from "./utils.mjs";
 
 const MIB = 1024 * 1024;
+// Explicit percentages stop at 90% up to 40 GiB; larger containers may go higher.
+const SMALL_ADMISSION_PCT = 90;
+const LARGE_CONTAINER_BYTES = 40 * 1024 * MIB;
+const DEFAULT_SETTLE_RESERVE_MS = 2_000;
+const SPIKE_WINDOW_MS = 2_000;
+const SPIKE_BUCKET_MS = 100;
+const STARTUP_COVERED_KINDS = new Set(["tab", "navigation"]);
 
 function readTextSafe(filePath) {
   try {
@@ -29,6 +36,45 @@ function parseKeyValueMap(text) {
   return map;
 }
 
+// Auto keeps a fixed host and browser reserve: 256 MiB, 512 MiB above 3 GiB, 1 GiB above 14.5 GiB.
+// Each tier holds the previous ceiling until it catches up, so a larger container never gets a smaller budget.
+function autoCeilingBytes(limitBytes) {
+  if (limitBytes > 14848 * MIB) return Math.max(14336 * MIB, limitBytes - 1024 * MIB);
+  if (limitBytes > 3072 * MIB) return Math.max(2816 * MIB, limitBytes - 512 * MIB);
+  return Math.max(0, limitBytes - 256 * MIB);
+}
+
+// `configured` is null for auto, whose percentage is for display only: it gates on bytes.
+function effectiveAdmissionPct(configured, limitBytes) {
+  if (configured === null) return Math.floor((100 * autoCeilingBytes(limitBytes)) / limitBytes);
+  return Math.min(configured, limitBytes > LARGE_CONTAINER_BYTES ? 100 : SMALL_ADMISSION_PCT);
+}
+
+function parseBytes(text) {
+  return /^\d+$/.test(text ?? "") ? Number(text) : NaN;
+}
+
+// A cgroup that exists but cannot be parsed is reported invalid rather than replaced by a larger host budget.
+function cgroupReading(source, currentBytes, limitBytes, statText) {
+  if (!Number.isFinite(currentBytes) || !(limitBytes > 0)) {
+    return { source, invalid: true, workingSetBytes: NaN, limitBytes: NaN, workingSetPct: NaN };
+  }
+  const statMap = parseKeyValueMap(statText);
+  const stat = (name) => statMap.get(`total_${name}`) || statMap.get(name) || 0;
+  const inactiveFile = stat("inactive_file");
+  const workingSetBytes = Math.min(currentBytes, Math.max(0, currentBytes - inactiveFile) + stat("shmem"));
+  // Dirty and writeback file pages cannot be reclaimed at once during an allocation spike.
+  const pinnedFile =
+    (stat("file_dirty") || stat("dirty")) + (stat("file_writeback") || stat("writeback"));
+  return {
+    source,
+    workingSetBytes,
+    unreclaimableBytes: Math.min(currentBytes, Math.max(workingSetBytes, currentBytes - inactiveFile + pinnedFile)),
+    limitBytes,
+    workingSetPct: (workingSetBytes / limitBytes) * 100,
+  };
+}
+
 // Reads container working-set memory from cgroup v2 (with cgroup v1 and os.totalmem fallbacks).
 // Preserves unreclaimable shmem under swap-disabled limits without double counting.
 export function readCgroupMemory({
@@ -39,41 +85,17 @@ export function readCgroupMemory({
 } = {}) {
   const v2CurStr = readTextSafe(`${cgroupV2Dir}/memory.current`);
   const v2MaxStr = readTextSafe(`${cgroupV2Dir}/memory.max`);
-  if (v2CurStr !== null && v2MaxStr !== null) {
-    const currentBytes = Number(v2CurStr);
-    const limitBytes = v2MaxStr === "max" ? hostTotalBytes : Number(v2MaxStr);
-    if (Number.isFinite(currentBytes) && Number.isFinite(limitBytes) && limitBytes > 0) {
-      const statMap = parseKeyValueMap(readTextSafe(`${cgroupV2Dir}/memory.stat`));
-      const inactiveFile = statMap.get("inactive_file") || 0;
-      const shmem = statMap.get("shmem") || 0;
-      const workingSetBytes = Math.min(currentBytes, Math.max(0, currentBytes - inactiveFile) + shmem);
-      return {
-        source: "cgroup-v2",
-        workingSetBytes,
-        limitBytes,
-        workingSetPct: (workingSetBytes / limitBytes) * 100,
-      };
-    }
+  if (v2CurStr !== null || v2MaxStr !== null) {
+    const limitBytes = v2MaxStr === "max" ? hostTotalBytes : parseBytes(v2MaxStr);
+    return cgroupReading("cgroup-v2", parseBytes(v2CurStr), limitBytes, readTextSafe(`${cgroupV2Dir}/memory.stat`));
   }
 
   const v1CurStr = readTextSafe(`${cgroupV1Dir}/memory.usage_in_bytes`);
   const v1MaxStr = readTextSafe(`${cgroupV1Dir}/memory.limit_in_bytes`);
-  if (v1CurStr !== null && v1MaxStr !== null) {
-    const currentBytes = Number(v1CurStr);
-    const rawLimit = Number(v1MaxStr);
+  if (v1CurStr !== null || v1MaxStr !== null) {
+    const rawLimit = parseBytes(v1MaxStr);
     const limitBytes = rawLimit > hostTotalBytes * 2 ? hostTotalBytes : rawLimit;
-    if (Number.isFinite(currentBytes) && Number.isFinite(limitBytes) && limitBytes > 0) {
-      const statMap = parseKeyValueMap(readTextSafe(`${cgroupV1Dir}/memory.stat`));
-      const inactiveFile = statMap.get("total_inactive_file") || statMap.get("inactive_file") || 0;
-      const shmem = statMap.get("total_shmem") || statMap.get("shmem") || 0;
-      const workingSetBytes = Math.min(currentBytes, Math.max(0, currentBytes - inactiveFile) + shmem);
-      return {
-        source: "cgroup-v1",
-        workingSetBytes,
-        limitBytes,
-        workingSetPct: (workingSetBytes / limitBytes) * 100,
-      };
-    }
+    return cgroupReading("cgroup-v1", parseBytes(v1CurStr), limitBytes, readTextSafe(`${cgroupV1Dir}/memory.stat`));
   }
 
   const usedBytes = Math.max(0, hostTotalBytes - hostFreeBytes);
@@ -210,10 +232,11 @@ export function readFreeDiskMiB(dirPath = "/run/agbr-files") {
 
 export class AdmissionController {
   constructor(options = {}) {
-    this.memoryAdmissionPct = parseNonNegativeInt(
-      options.memoryAdmissionPct ?? process.env.MEMORY_ADMISSION_PCT,
-      80
-    );
+    const rawAdmissionPct = options.memoryAdmissionPct ?? process.env.MEMORY_ADMISSION_PCT;
+    const autoAdmission = ["", "auto"].includes(String(rawAdmissionPct ?? "").trim().toLowerCase());
+    this.configuredAdmissionPct = autoAdmission ? null : parseNonNegativeInt(rawAdmissionPct, 80);
+    // The effective threshold, refreshed from the real container limit on every valid reading.
+    this.memoryAdmissionPct = Math.min(this.configuredAdmissionPct ?? SMALL_ADMISSION_PCT, SMALL_ADMISSION_PCT);
     this.shmAdmissionPct = parseNonNegativeInt(
       options.shmAdmissionPct ?? process.env.SHM_ADMISSION_PCT,
       80
@@ -237,6 +260,8 @@ export class AdmissionController {
     );
     this.maxSessions = parseNonNegativeInt(options.maxSessions ?? process.env.MAX_SESSIONS, 0);
     this.queuePollMs = parseNonNegativeInt(options.queuePollMs, 250);
+    this.settleReserveMs = parseNonNegativeInt(options.settleReserveMs, DEFAULT_SETTLE_RESERVE_MS);
+    this.now = options.now || (() => performance.now());
 
     this.filesDir = options.filesDir || "/run/agbr-files";
     this.shmDir = options.shmDir || "/dev/shm";
@@ -265,15 +290,200 @@ export class AdmissionController {
 
     this.activeSessions = 0;
     this.reservations = new Set();
+    this.startupEntries = new WeakMap();
+    this.liveOwners = new WeakSet();
+    this.growthMark = 0;
+    this.memorySamples = [];
+    this.sawCgroup = false;
     this.waitQueue = [];
     this.pollTimer = null;
   }
 
-  snapshot() {
-    const mem = this.readMemory();
-    const reserveBytes = this.reservations.size * this.startupReserveMiB * MIB;
-    const effectiveBytes = mem.workingSetBytes + reserveBytes;
-    const effectivePct = (effectiveBytes / Math.max(1, mem.limitBytes)) * 100;
+  #readMemoryOrNull() {
+    let mem;
+    try {
+      mem = this.readMemory();
+    } catch {
+      return null;
+    }
+    if (!mem || mem.invalid) return null;
+    // A cgroup signal that disappears must not silently widen the budget to host memory.
+    if (this.sawCgroup && mem.source === "host") return null;
+    // Injected readers may report only a percentage; project it against host memory.
+    if (mem.source === undefined && mem.workingSetBytes === undefined && Number.isFinite(mem.workingSetPct)) {
+      const limitBytes = os.totalmem();
+      mem = { ...mem, workingSetBytes: (mem.workingSetPct / 100) * limitBytes, limitBytes };
+    }
+    const valid =
+      Number.isFinite(mem.workingSetBytes) && mem.workingSetBytes >= 0 &&
+      Number.isFinite(mem.limitBytes) && mem.limitBytes > 0;
+    return valid ? mem : null;
+  }
+
+  // One observation of container memory: validity, recent raw growth, and settling-reserve credit.
+  #sampleMemory() {
+    const mem = this.#readMemoryOrNull();
+    if (!mem) return { valid: false };
+    if (String(mem.source).startsWith("cgroup")) this.sawCgroup = true;
+    this.memoryAdmissionPct = effectiveAdmissionPct(this.configuredAdmissionPct, mem.limitBytes);
+
+    let spikeBytes = 0;
+    const basis = mem.unreclaimableBytes ?? mem.workingSetBytes;
+    if (Number.isFinite(mem.unreclaimableBytes)) {
+      const at = this.now();
+      this.memorySamples = this.memorySamples.filter((s) => at - s.at <= SPIKE_WINDOW_MS);
+      spikeBytes = basis - this.memorySamples.reduce((low, s) => Math.min(low, s.basis), basis);
+      // One low-water sample per bucket keeps the window bounded during request bursts.
+      const last = this.memorySamples.at(-1);
+      if (last && at - last.at < SPIKE_BUCKET_MS) last.basis = Math.min(last.basis, basis);
+      else this.memorySamples.push({ at, basis });
+    }
+    this.#creditGrowth(mem.workingSetBytes);
+    return { valid: true, mem, basis, spikeBytes };
+  }
+
+  // A reserve whose operation is still running outlives its deadline; the operation's release ends it.
+  #expire(entry) {
+    if (entry.inFlight > 0) entry.overdue = true;
+    else this.#drop(entry);
+  }
+
+  #settleWindowMs() {
+    return Math.min(this.settleReserveMs, this.startupReserveMs);
+  }
+
+  // Ends one operation riding on the startup reserve. A failed claim is handed back for the retry.
+  #releaseCovered(entry, kind, success) {
+    entry.inFlight -= 1;
+    if (!success) entry.claimed.delete(kind);
+    if (!entry.overdue || entry.inFlight > 0 || !this.reservations.has(entry)) return;
+    entry.overdue = false;
+    if (!success) this.#drop(entry);
+    else if (entry.state === "loading") this.#settle(entry);
+    else this.#armExpiry(entry, this.#settleWindowMs());
+  }
+
+  // Growth that already shows in the working set pays down settling reserve, each byte once (high-water mark).
+  // While anything is still loading or in flight the rise cannot be attributed, so the full reserve stays billed.
+  #creditGrowth(workingSetBytes) {
+    let rise = workingSetBytes - this.growthMark;
+    if (!(rise > 0)) return;
+    this.growthMark = workingSetBytes;
+    const entries = [...this.reservations];
+    if (entries.some((entry) => entry.state !== "settling" || entry.inFlight > 0)) return;
+    for (const entry of entries) {
+      const paid = Math.min(entry.bytes, rise);
+      entry.bytes -= paid;
+      rise -= paid;
+    }
+  }
+
+  #reservedBytes() {
+    let total = 0;
+    for (const entry of this.reservations) total += entry.bytes;
+    return total;
+  }
+
+  #memoryBlock(sample, pendingBytes) {
+    if (!sample.valid) return "Container memory reading is unavailable";
+    const { workingSetBytes, limitBytes } = sample.mem;
+    // Scaled by 100 so both the byte budget and an explicit percentage compare exactly.
+    const auto = this.configuredAdmissionPct === null;
+    const ceiling = auto ? autoCeilingBytes(limitBytes) * 100 : limitBytes * this.memoryAdmissionPct;
+    if (workingSetBytes * 100 >= ceiling || (workingSetBytes + pendingBytes) * 100 > ceiling) {
+      const budget = auto ? `${Math.floor(ceiling / 100 / MIB)} MiB` : `${this.memoryAdmissionPct}%`;
+      return `Container memory would exceed the admission ceiling (${budget})`;
+    }
+    if (sample.basis + sample.spikeBytes + pendingBytes > limitBytes) {
+      return "Container memory is rising too fast for the remaining headroom";
+    }
+    return null;
+  }
+
+  #memoryError(message) {
+    return new StructuredError({
+      layer: LAYERS.ADMISSION,
+      code: ERROR_CODES.MEMORY_LIMIT_REACHED,
+      message,
+      remediation: "Close idle browser sessions or increase BROWSER_MEM_LIMIT",
+      httpStatus: 503,
+    });
+  }
+
+  // `owner` is the session's release handle; null for work that names no session.
+  #addReservation(state, workingSetBytes, owner, kind) {
+    if (this.reservations.size === 0) this.growthMark = workingSetBytes;
+    const entry = {
+      bytes: this.startupReserveMiB * MIB,
+      state,
+      owner,
+      kind,
+      inFlight: 0,
+      overdue: false,
+      claimed: new Set(),
+      timer: null,
+      done: new AbortController(),
+    };
+    if (this.startupReserveMs > 0) this.#armExpiry(entry, this.startupReserveMs);
+    this.reservations.add(entry);
+    return entry;
+  }
+
+  #armExpiry(entry, ms) {
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => this.#expire(entry), ms);
+    entry.timer.unref?.();
+  }
+
+  #drop(entry) {
+    if (!this.reservations.delete(entry)) return;
+    clearTimeout(entry.timer);
+    entry.done.abort();
+  }
+
+  // Keeps the reserve for a bounded window after success, against delayed SPA allocations.
+  #settle(entry) {
+    if (!this.reservations.has(entry) || entry.state === "settling") return;
+    // Observe first: growth from this allocation itself must not pay down its own settling reserve.
+    this.#sampleMemory();
+    const windowMs = this.#settleWindowMs();
+    if (windowMs <= 0) {
+      this.#drop(entry);
+      return;
+    }
+    entry.state = "settling";
+    this.#armExpiry(entry, windowMs);
+    entry.done.abort();
+
+    // Each new tab is extra memory and keeps its own reserve. Other work repeats on an existing tab, so it
+    // shares one settling reserve per session (plus one for ownerless work).
+    if (entry.kind === "tab") return;
+    for (const other of this.reservations) {
+      if (other !== entry && other.kind !== "tab" && other.state === "settling" && other.owner === entry.owner) {
+        this.#drop(other);
+      }
+    }
+  }
+
+  snapshot(sample = this.#sampleMemory()) {
+    const mem = sample.valid ? sample.mem : null;
+    // Unreadable memory closes admission (effective 100%) without reporting an emergency that would evict.
+    const workingSetPct = mem ? mem.workingSetPct : 0;
+    const effectiveBytes = mem ? mem.workingSetBytes + this.#reservedBytes() : 0;
+    const effectivePct = mem ? (effectiveBytes / mem.limitBytes) * 100 : 100;
+    // Byte budget for the pressure guard: auto only, and null when there is no usable reading to act on.
+    let memoryBudget = null;
+    if (mem) {
+      memoryBudget =
+        this.configuredAdmissionPct === null
+          ? {
+              limitBytes: mem.limitBytes,
+              ceilingBytes: autoCeilingBytes(mem.limitBytes),
+              workingSetBytes: mem.workingSetBytes,
+              effectiveBytes,
+            }
+          : undefined;
+    }
     const shm = this.readShm();
     const shmPct = Number.isFinite(shm?.usedPct) ? shm.usedPct : 0;
     const shmHasTotals = Number.isFinite(shm?.totalBytes) && shm.totalBytes > 0;
@@ -282,15 +492,16 @@ export class AdmissionController {
     const filesFreeMiB = this.readFilesFreeMiB();
     const cpu = this.readCpu();
     const loadAvg1m = this.readLoadAvg1m();
-    const memoryUsedMiB = Number.isFinite(mem.workingSetBytes) ? Math.round(mem.workingSetBytes / MIB) : null;
-    const memoryLimitMiB = Number.isFinite(mem.limitBytes) && mem.limitBytes > 0 ? Math.round(mem.limitBytes / MIB) : null;
-    const memorySource = typeof mem.source === "string" && mem.source ? mem.source : null;
+    const memoryUsedMiB = mem ? Math.round(mem.workingSetBytes / MIB) : null;
+    const memoryLimitMiB = mem ? Math.round(mem.limitBytes / MIB) : null;
+    const memorySource = typeof mem?.source === "string" && mem.source ? mem.source : null;
     return {
-      memoryWorkingSetPct: Number(mem.workingSetPct.toFixed(1)),
+      memoryWorkingSetPct: Number(workingSetPct.toFixed(1)),
       effectiveMemoryPct: Number(effectivePct.toFixed(1)),
       memoryUsedMiB,
       memoryLimitMiB,
       memorySource,
+      memoryBudget,
       shmPct: Number(shmPct.toFixed(1)),
       shmUsedMiB,
       shmTotalMiB,
@@ -300,7 +511,7 @@ export class AdmissionController {
       filesFreeMiB,
       activeSessions: this.activeSessions,
       queuedSessions: this.waitQueue.length,
-      startingReservations: this.reservations.size,
+      startingReservations: [...this.reservations].filter((entry) => entry.state === "loading").length,
       thresholds: {
         memoryAdmissionPct: this.memoryAdmissionPct,
         shmAdmissionPct: this.shmAdmissionPct,
@@ -311,7 +522,8 @@ export class AdmissionController {
   }
 
   #checkAdmissionGates() {
-    const snap = this.snapshot();
+    const sample = this.#sampleMemory();
+    const snap = this.snapshot(sample);
     if (snap.shmPct >= this.shmAdmissionPct) {
       return {
         ok: false,
@@ -338,43 +550,42 @@ export class AdmissionController {
         }),
       };
     }
+    const incomingBytes = this.startupReserveMiB * MIB;
+    const blocked = this.#memoryBlock(sample, this.#reservedBytes() + incomingBytes);
+    if (blocked) {
+      return { ok: false, hardReject: true, error: this.#memoryError(blocked) };
+    }
     if (this.maxSessions > 0 && this.activeSessions >= this.maxSessions) {
-      return { ok: false, hardReject: false, reason: "max_sessions" };
+      return { ok: false, hardReject: false };
     }
-    if (snap.effectiveMemoryPct >= this.memoryAdmissionPct) {
-      return { ok: false, hardReject: false, reason: "memory" };
-    }
-    return { ok: true, snap };
+    return { ok: true, workingSetBytes: sample.mem.workingSetBytes };
   }
 
-  #grantSlot() {
+  #grantSlot(workingSetBytes) {
     this.activeSessions += 1;
-    const reservation = { timer: null, done: new AbortController() };
-    const clearStartup = () => {
-      if (!this.reservations.delete(reservation)) return false;
-      clearTimeout(reservation.timer);
-      reservation.timer = null;
-      reservation.done.abort();
-      return true;
-    };
+    const entry =
+      this.startupReserveMs > 0 && this.startupReserveMiB > 0
+        ? this.#addReservation("loading", workingSetBytes, null, "tab")
+        : null;
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
-      clearStartup();
+      this.liveOwners.delete(release);
+      for (const owned of this.reservations) if (owned.owner === release) this.#drop(owned);
       this.activeSessions = Math.max(0, this.activeSessions - 1);
       this.#drainQueue();
     };
     // Startup headroom and the active session have independent lifetimes.
     release.finishStartup = () => {
-      if (clearStartup()) this.#drainQueue();
+      if (entry) this.#settle(entry);
     };
-    if (this.startupReserveMs > 0 && this.startupReserveMiB > 0) {
-      release.startupDone = reservation.done.signal;
-      reservation.timer = setTimeout(release.finishStartup, this.startupReserveMs);
-      reservation.timer.unref?.();
-      this.reservations.add(reservation);
+    if (entry) {
+      entry.owner = release;
+      release.startupDone = entry.done.signal;
+      this.startupEntries.set(release, entry);
     }
+    this.liveOwners.add(release);
     return release;
   }
 
@@ -405,9 +616,48 @@ export class AdmissionController {
         break;
       }
       const waiter = this.waitQueue.shift();
-      waiter.finishGrant(this.#grantSlot());
+      waiter.finishGrant(this.#grantSlot(gate.workingSetBytes));
     }
     this.#stopPollTimerIfIdle();
+  }
+
+  // Bills headroom for new tab/navigation/reset/preview work. Check and bill share one synchronous step, so
+  // concurrent callers cannot claim the same headroom. Call release() on failure, release(true) on success.
+  // `owner` is the session's release handle: its reserve leaves with the session and replaces only its own.
+  reserveGrowth({ startup, kind, owner = startup } = {}) {
+    const startupEntry = this.startupEntries.get(startup);
+    // Only the initial blank page and its first goto ride on the startup reserve, once each, while it loads.
+    const covered =
+      startupEntry?.state === "loading" &&
+      !startupEntry.overdue &&
+      this.reservations.has(startupEntry) &&
+      STARTUP_COVERED_KINDS.has(kind) &&
+      !startupEntry.claimed.has(kind);
+    const incomingBytes = covered ? 0 : this.startupReserveMiB * MIB;
+    const sample = this.#sampleMemory();
+    const paidBytes = covered ? startupEntry.bytes : 0;
+    const blocked = this.#memoryBlock(sample, this.#reservedBytes() - paidBytes + incomingBytes);
+    if (blocked) throw this.#memoryError(`${blocked}; ${kind} rejected`);
+
+    let entry = null;
+    if (covered) {
+      startupEntry.claimed.add(kind);
+      startupEntry.inFlight += 1;
+    } else if (incomingBytes) {
+      entry = this.#addReservation("held", sample.mem.workingSetBytes, owner ?? null, kind);
+      // A live session releases or closes, so its work may outlast the deadline; anything else may not.
+      if (this.liveOwners.has(owner)) entry.inFlight = 1;
+    }
+    let released = false;
+    return (success = false) => {
+      if (released) return;
+      released = true;
+      if (covered) this.#releaseCovered(startupEntry, kind, success);
+      if (!entry) return;
+      entry.inFlight = 0;
+      if (success) this.#settle(entry);
+      else this.#drop(entry);
+    };
   }
 
   async acquireSlot(signal = null) {
@@ -420,23 +670,13 @@ export class AdmissionController {
       });
     }
 
-    if (this.waitQueue.length === 0) {
-      const gate = this.#checkAdmissionGates();
-      if (gate.ok) {
-        return this.#grantSlot();
-      }
-      if (gate.hardReject) {
-        throw gate.error;
-      }
-      if (this.maxQueue === 0 && gate.reason === "memory") {
-        throw new StructuredError({
-          layer: LAYERS.ADMISSION,
-          code: ERROR_CODES.MEMORY_LIMIT_REACHED,
-          message: `Container memory working set reached admission ceiling (${this.memoryAdmissionPct}%)`,
-          remediation: "Close idle browser sessions or increase BROWSER_MEM_LIMIT",
-          httpStatus: 503,
-        });
-      }
+    // Hard limits (including memory) fail fast even behind a queue; only the session cap waits FIFO.
+    const gate = this.#checkAdmissionGates();
+    if (gate.hardReject) {
+      throw gate.error;
+    }
+    if (gate.ok && this.waitQueue.length === 0) {
+      return this.#grantSlot(gate.workingSetBytes);
     }
 
     if (this.waitQueue.length >= this.maxQueue) {
@@ -517,11 +757,7 @@ export class AdmissionController {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
-    for (const r of this.reservations) {
-      if (r.timer) clearTimeout(r.timer);
-      r.done.abort();
-    }
-    this.reservations.clear();
+    for (const entry of this.reservations) this.#drop(entry);
     while (this.waitQueue.length > 0) {
       const waiter = this.waitQueue.shift();
       waiter.finishError(

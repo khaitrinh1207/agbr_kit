@@ -99,6 +99,8 @@ func runCLI(ctx context.Context, args []string, ioCfg cliIO) int {
 		return runMCPCmd(ctx, rest, ioCfg)
 	case "ui":
 		return runUICmd(ctx, rest, ioCfg)
+	case "journal":
+		return runJournalCmd(ctx, rest, ioCfg)
 	case "vpn":
 		return runVPN(rest, ioCfg)
 	case "doctor":
@@ -147,7 +149,8 @@ Client commands (run on developer workstation):
   profile        Manage profiles: list | use | show | remove | rename
   sessions       Inspect or manage live browser sessions: list | close | rename
   ui             Open local Live View & Takeover web console over an independent tunnel
-  vpn            Manage & test Mode B routing rules: add | remove | list | test <url>
+  journal        Approve a Live View to see typed values: approve <code>
+  vpn           Manage & test Mode B routing rules: add | remove | list | test <url>
   doctor         Verify transport, auth, server health, and optional --test-url reachability (--json)
   completion     Generate shell completions: bash | zsh | fish | powershell
   version        Print CLI and protocol version (--json)
@@ -683,6 +686,17 @@ func runMCPCmd(ctx context.Context, args []string, ioCfg cliIO) int {
 	if err != nil {
 		fmt.Fprintf(ioCfg.stderr, "[agbr mcp] bridge init error: %v\n", err)
 		return exitRuntime
+	}
+	// `agbr journal approve` reaches this process here; without it Live View shows no typed values.
+	ownerDir, err := ui.OwnerChannelDir()
+	if err == nil {
+		var ownerChannel *ui.OwnerChannel
+		if ownerChannel, err = ui.ListenOwnerChannel(ownerDir, bridge.ApproveJournalAccess); err == nil {
+			defer ownerChannel.Close()
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(ioCfg.stderr, "[agbr mcp] journal values cannot be approved from this process: %v\n", err)
 	}
 	if err := bridge.Run(ctx); err != nil {
 		fmt.Fprintf(ioCfg.stderr, "[agbr mcp] bridge error: %v\n", err)

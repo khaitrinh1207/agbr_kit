@@ -13,6 +13,7 @@ import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { ballastMiB, classifyToolFailure, holdProcess, pressureTarget, sameBrowser } from "../bench/browser-memory.mjs";
 import { extractSnapshotRef, spawnMCPClient } from "./mcp-client.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1361,4 +1362,94 @@ return "ok";`,
     if (otherKid) execFileSync(BIN, ["keys", "revoke", otherKid, "--state-dir", STATE_DIR], { encoding: "utf8" });
     fs.rmSync(tmpProfiles, { force: true });
   }
+});
+
+// Memory held outside Chromium but inside its cgroup: real pressure that ends when stdin closes, or after 2 minutes.
+const BALLAST_SCRIPT = `const held = [];
+for (let left = Number(process.argv[1]); left > 0; left -= 32) held.push(Buffer.alloc(Math.min(32, left) * 1048576, 1));
+process.stdin.on("end", () => process.exit(0));
+process.stdin.resume();
+setTimeout(() => process.exit(0), 120000);`;
+
+// Asks the named container for its own health, over its private socket.
+const HEALTH_SCRIPT = `require("node:http").get({ socketPath: process.env.AGBR_IPC_SOCKET || "/run/agbr-ipc/browser.sock",
+path: "/internal/health", timeout: 5000 }, (res) => res.pipe(process.stdout));`;
+
+// Health only: countBrowserFilesDirs() is bound to the default container name, which a private trial need not use.
+async function waitForHealth(reached, what, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  let body;
+  while (Date.now() < deadline) {
+    body = (await fetchHealth()).body;
+    if (reached(body)) return;
+    await sleep(250);
+  }
+  assert.fail(`${what}: ${JSON.stringify({ memoryUsedMiB: body?.memoryUsedMiB, sessions: body?.sessions })}`);
+}
+
+test("E2E-16: a memory refusal leaves running sessions usable and admits again after recovery", {
+  skip: !process.env.AGBR_E2E_MEMORY_PRESSURE && "set AGBR_E2E_MEMORY_PRESSURE=<private trial browser container>; it fills that container",
+  timeout: 180_000,
+}, async (t) => {
+  const target = pressureTarget(process.env.AGBR_E2E_MEMORY_PRESSURE);
+  await waitForHealth((body) => body.sessions?.active === 0, "the trial stack must have no sessions", 40_000);
+  const { server, port } = await startTestHTTPServer();
+  let client = null;
+  let ballast = null;
+  // Runs after a failure, a skip or a timeout too.
+  t.after(async () => {
+    await ballast?.release();
+    await client?.closeGraceful(5000);
+    server.closeAllConnections();
+    server.close();
+  });
+  const fixtureUrl = `http://${FIXTURE_HOST}:${port}/`;
+  client = spawnMCP({ profile: "local" });
+  const run = (context, code) => client.callTool("browser_execute", { context, code });
+  const value = (res) => JSON.parse(res.result.content[0].text).result;
+  const succeeds = async (context, code) => {
+    const res = await run(context, code);
+    assert.equal(classifyToolFailure(res), null, JSON.stringify(res));
+    return value(res);
+  };
+
+  await client.init();
+  // Loading an http page ends each startup reservation, so only the ballast decides the next admission.
+  await succeeds("mem-kept", `await browser.goto(${JSON.stringify(fixtureUrl)}); await browser.eval(() => { window.kept = 7; }); return 1;`);
+  await succeeds("mem-spare", `await browser.goto(${JSON.stringify(fixtureUrl)}); return 1;`);
+
+  const { body } = await fetchHealth();
+  const inTarget = JSON.parse(execFileSync("docker", ["exec", target, "node", "-e", HEALTH_SCRIPT], { encoding: "utf8", timeout: 10_000 }));
+  assert.ok(sameBrowser(body, inTarget) && inTarget.sessions?.active === body.sessions?.active,
+    `${target} is not the browser behind ${HEALTH_URL}; refusing to fill it`);
+  const mib = ballastMiB(body);
+  if (!mib) return t.skip(`no safe ballast: ${body.memoryUsedMiB}/${body.memoryLimitMiB} MiB, threshold ${body.thresholds?.memoryAdmissionPct}%`);
+  const ceilingMiB = (body.memoryLimitMiB * body.thresholds.memoryAdmissionPct) / 100;
+  ballast = holdProcess("docker", ["exec", "-i", target, "node", "-e", BALLAST_SCRIPT, String(mib)]);
+  await waitForHealth((now) => now.memoryUsedMiB >= ceilingMiB - 225, "the ballast did not show up in browser memory");
+
+  const askedAt = Date.now();
+  const refused = await run("mem-late", "return await browser.url();");
+  assert.equal(classifyToolFailure(refused), "memory_limit_reached", JSON.stringify(refused));
+  // Far below the 30 s queue timeout; the server's 1 s budget plus bridge transport.
+  assert.ok(Date.now() - askedAt < 3000, `refusal took ${Date.now() - askedAt}ms`);
+
+  assert.equal(await succeeds("mem-kept", "return await browser.eval(() => window.kept);"), 7);
+  const tab = await run("mem-kept", "await browser.newTab(); return 1;");
+  assert.equal(classifyToolFailure(tab), "memory_limit_reached", JSON.stringify(tab));
+  assert.equal(await succeeds("mem-kept", "return (await browser.tabs()).length;"), 1);
+  const closed = await client.callTool("browser_close_context", { context: "mem-spare" });
+  assert.equal(JSON.parse(closed.result.content[0].text).closed, true);
+
+  await ballast.release();
+  await waitForHealth((now) => now.memoryUsedMiB < ceilingMiB - 500, "browser memory did not come back down");
+  let admitted = await run("mem-late", "return await browser.url();");
+  for (const deadline = Date.now() + 30_000; classifyToolFailure(admitted) === "memory_limit_reached" && Date.now() < deadline;) {
+    await sleep(500); // settling headroom from the earlier work is still reserved
+    admitted = await run("mem-late", "return await browser.url();");
+  }
+  assert.equal(classifyToolFailure(admitted), null, JSON.stringify(admitted));
+  assert.equal(await succeeds("mem-kept", "return await browser.eval(() => window.kept);"), 7);
+  await client.closeGraceful(5000);
+  await waitForHealth((now) => now.sessions?.active === 0, "sessions were left behind", 40_000);
 });

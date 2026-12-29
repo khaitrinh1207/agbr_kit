@@ -90,6 +90,11 @@ async function waitForClipboardText(page, expected, { trim = false, timeout = 50
   return last;
 }
 
+async function chooseLayout(page, choice) {
+  await page.click("#layout-popover-btn");
+  await page.click(`#layout-popover [data-layout-choice="${choice}"]`);
+}
+
 async function launchTestChromium() {
   if (process.env.CHROME_EXECUTABLE_PATH) {
     return chromium.launch({ headless: true, executablePath: process.env.CHROME_EXECUTABLE_PATH });
@@ -487,7 +492,8 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
   const pageErrors = [];
 
   try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    // Live View follows the system theme; the theme toggle below starts from dark.
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
     // This scenario drives the manual layouts (Focus, Spotlight, 2x2...), so start as a viewer who
     // already picked a layout by hand; auto layout is covered by the last test in this file.
     await context.addInitScript(() => localStorage.setItem("agbr-layout-auto", "0"));
@@ -577,8 +583,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
 
     // 4. Switch List -> Grid (Spotlight) -> keeps checkout WS open (0 reconnects!) and renders WebP Grid tiles + exact portrait tile AR!
     const checkoutConnectsBeforeGrid = wsConnectCounts.get("sess-checkout");
-    await page.click("#workspace-btn");
-    await page.click("#mode-grid-btn");
+    await page.keyboard.press("Alt+2");
     await page.waitForSelector("#grid-stage.show.layout-spotlight", { timeout: 5000 });
     await page.waitForSelector('.tile[data-session-id="sess-mobile"] canvas.visible', { timeout: 5000 });
     assert.equal(wsConnectCounts.get("sess-checkout"), checkoutConnectsBeforeGrid, "List->Grid must not reconnect Focus WS");
@@ -618,7 +623,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(gridBorderMetrics.hasOauthTk, true, "Grid tile must have its own in-screen Control button");
     assert.equal(gridBorderMetrics.oauthBadgesVisible, 0, "Calm non-HD tile must keep top-left live badges empty");
 
-    // Regression: portrait Grid tile chip & hover-revealed dock stay within bounds and sidebar running row never crushes agent-tag
+    // Regression: portrait Grid tile chip & hover-revealed dock stay within bounds and sidebar running row never crushes the session name
     await page.locator('.tile[data-session-id="sess-mobile"]').hover();
     const layoutMetrics = await page.evaluate(() => {
       const mobTile = document.querySelector('.tile[data-session-id="sess-mobile"]');
@@ -626,7 +631,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
       const mobChip = mobTile?.querySelector(".tile-chip")?.getBoundingClientRect();
       const mobDock = mobTile?.querySelector(".tile-dock")?.getBoundingClientRect();
       const runRow = document.querySelector('.session-row[data-session-id="sess-checkout"]');
-      const runFoot = runRow?.querySelector(".srow-foot");
+      const runFoot = runRow?.querySelector(".session-info");
       const agentTag = runRow?.querySelector(".srow-name")?.getBoundingClientRect();
       return {
         mobChipW: mobChip ? Math.round(mobChip.width) : 0,
@@ -722,8 +727,8 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     // Only sess-billing remains pinned -> rail must hide when 0 secondary tiles exist
     assert.equal(await page.locator(".spotlight-rail.hidden").count(), 1, "empty .spotlight-rail should hide when only 1 tile is in Spotlight");
     // Re-pin all and re-focus mobile for remaining assertions
-    await page.click("#workspace-btn");
-    await page.click("#pin-all-btn");
+    await page.click("#layout-popover-btn");
+    await page.click("#lp-pin-all");
     await mobileRow.click();
     await page.waitForSelector('.spotlight-primary .spotlight-inner[data-session-id="sess-mobile"]', { timeout: 5000 });
 
@@ -741,8 +746,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     // Regression check: IntersectionObserver on hidden Grid tiles MUST NOT send { type: "stop" }!
     wsAllMsgTypesBySession.get("sess-mobile").length = 0;
     const mobileConnectsBeforeList = wsConnectCounts.get("sess-mobile");
-    await page.click("#workspace-btn");
-    await page.click("#mode-list-btn");
+    await page.keyboard.press("Alt+1");
     await page.waitForSelector('#screen-canvas.visible[data-session-id="sess-mobile"]', { timeout: 5000 });
     await page.waitForTimeout(250);
     assert.equal(wsConnectCounts.get("sess-mobile"), mobileConnectsBeforeList, "Grid->List must not reconnect focused WS");
@@ -755,10 +759,8 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     // 9b. Switch to Grid 2x2: clicking passive tile focuses in-place without scrambling order,
     //     adjacent forward DnD reorder swaps cleanly, 3x3 portrait never clips, Auto 2-feed enforces 2x1,
     //     responsive 1024px Grid topbar (with visible VPS pill!) & footer never overflow/clip, and Takeover gives 0% canvas obstruction!
-    await page.click("#workspace-btn");
-    await page.click("#mode-grid-btn");
-    await page.click("#workspace-btn");
-    await page.click('#grid-controls [data-grid="2x2"]');
+    await page.keyboard.press("Alt+2");
+    await chooseLayout(page, "2x2");
     await page.waitForSelector("#grid-stage.show.layout-2x2", { timeout: 5000 });
     const orderBeforeClick = await page.evaluate(() => [...document.querySelectorAll("#grid-stage > .tile")].map((t) => t.dataset.sessionId));
     await page.locator(`#grid-stage > .tile[data-session-id="${orderBeforeClick[1]}"]`).click({ position: { x: 40, y: 120 } });
@@ -775,8 +777,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(orderAfterSwap[1], orderBeforeSwap[0], `forward adjacent DnD must place tile 0 at index 1: before=${orderBeforeSwap} after=${orderAfterSwap}`);
 
     // Verify 3x3 portrait tile never clips its cell height and compacts dock icons cleanly inside tile width
-    await page.click("#workspace-btn");
-    await page.click('#grid-controls [data-grid="3x3"]');
+    await chooseLayout(page, "3x3");
     await page.waitForSelector("#grid-stage.show.layout-3x3", { timeout: 5000 });
     await page.locator('.tile[data-session-id="sess-mobile"]').hover();
     const portrait3x3 = await page.evaluate(() => {
@@ -798,8 +799,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(portrait3x3.dockFits, true, "3x3 portrait compacted dock must fit cleanly inside tile width");
 
     // Verify Auto layout with 2 feeds enforces side-by-side 2x1 on widescreen stage
-    await page.click("#workspace-btn");
-    await page.click('#grid-controls [data-grid="auto"]');
+    await chooseLayout(page, "auto");
     await page.waitForSelector("#grid-stage.show.layout-auto", { timeout: 5000 });
     await page.locator('.tile[data-session-id="sess-mobile"]').hover();
     await page.locator('.tile[data-session-id="sess-mobile"] button[aria-label="Hide screen"]').locator("..").hover();
@@ -817,8 +817,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     assert.equal(await page.locator("#lp-hidden-badge").textContent(), "2");
     await page.click("#lp-restore-hidden");
     await page.waitForSelector("#layout-popover.open", { state: "hidden", timeout: 5000 });
-    await page.click("#workspace-btn");
-    await page.click('#grid-controls [data-grid="2x2"]');
+    await chooseLayout(page, "2x2");
     await page.waitForSelector("#grid-stage.show.layout-2x2", { timeout: 5000 });
     assert.equal(await page.evaluate(() => localStorage.getItem("agbr-grid-layout")), "2x2", "Grid layout choice must persist in localStorage");
 
@@ -929,8 +928,7 @@ test("Live View Studio UI: CSP nonce, exact AR (0 black bars), Grid/Spotlight Dn
     );
 
     // Switch back to List/Focus on sess-checkout & test Collapsed-by-Default Inspector (Console, Network, Storage+Reveal+Copy)
-    await page.click("#workspace-btn");
-    await page.click("#mode-list-btn");
+    await page.keyboard.press("Alt+1");
     await page.locator('.session-row[data-session-id="sess-checkout"]').click();
     await page.waitForSelector('#screen-canvas.visible[data-session-id="sess-checkout"]', { timeout: 5000 });
     assert.equal(await page.locator("#inspector.open").count(), 0);
@@ -1321,12 +1319,10 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     await page.keyboard.press("Escape");
 
     // 3. Empty Grid stage (0 sessions) must stay centered and unstretched in both Spotlight and 2x2
-    await page.click("#workspace-btn");
-    await page.click("#mode-grid-btn");
+    await page.keyboard.press("Alt+2");
     await page.waitForSelector("#grid-stage.show.is-empty", { timeout: 5000 });
     for (const layout of ["spotlight", "2x2"]) {
-      await page.click("#workspace-btn");
-      await page.click(`#grid-controls [data-grid="${layout}"]`);
+      await chooseLayout(page, layout);
       const emptyBox = await page.evaluate(() => {
         const gs = document.getElementById("grid-stage").getBoundingClientRect();
         const hint = document.querySelector("#grid-stage .stage-hint").getBoundingClientRect();
@@ -1375,12 +1371,10 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     };
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.waitForSelector("#screen-canvas.visible", { timeout: 10000 });
-    await page.click("#workspace-btn");
-    await page.click("#mode-grid-btn");
-    await page.click("#workspace-btn");
-    await page.click("#pin-all-btn");
-    await page.click("#workspace-btn");
-    await page.click('#grid-controls [data-grid="3x3"]');
+    await page.keyboard.press("Alt+2");
+    await page.click("#layout-popover-btn");
+    await page.click("#lp-pin-all");
+    await chooseLayout(page, "3x3");
     await page.waitForSelector('.tile[data-session-id="s-port"] canvas.visible', { timeout: 10000 });
 
     // Enable HD on 3x3 9-tile portrait and verify active Takeover floating toggle dock fits with zero clipping!
@@ -1442,12 +1436,10 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     await page.keyboard.press("Escape");
 
     // 6. Spotlight <-> 2x2 <-> Spotlight while Takeover is held (on non-focused & focused tiles) + Layout popover IME focus restore
-    await page.click("#workspace-btn");
-    await page.click('#grid-controls [data-grid="2x2"]');
+    await chooseLayout(page, "2x2");
     // Focus passive s-1 while s-port still holds Takeover
     await page.locator('.tile[data-session-id="s-1"]').click({ position: { x: 40, y: 120 } });
-    await page.click("#workspace-btn");
-    await page.click('#grid-controls [data-grid="spotlight"]');
+    await chooseLayout(page, "spotlight");
     const spNonFocusedTk = await page.evaluate(() => {
       const toastRect = document.getElementById("toast").getBoundingClientRect();
       const focusDock = document.querySelector(".spotlight-primary .tile-dock")?.getBoundingClientRect();
@@ -1488,8 +1480,7 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     await page.waitForSelector("#takeover-banner", { state: "hidden", timeout: 5000 });
     await page.click("#inspect-btn");
     await page.waitForSelector("#err-badge:not(.hidden)", { timeout: 5000 });
-    await page.click("#workspace-btn");
-    await page.click('#grid-controls [data-grid="spotlight"]');
+    await chooseLayout(page, "spotlight");
     await page.setViewportSize({ width: 1024, height: 768 });
     await page.waitForTimeout(80);
     const crit1024 = await page.evaluate(() => {
@@ -1523,8 +1514,7 @@ test("Live View Studio edge cases: empty Grid centering, 3x3 portrait Takeover z
     assert.equal(await page.locator("#toggle-sidebar-btn").getAttribute("aria-expanded"), "true");
 
     // 8. Portrait Focus mode with Inspector open preserves accessible #takeover-btn aria-label when iconified
-    await page.click("#workspace-btn");
-    await page.click("#mode-list-btn");
+    await page.keyboard.press("Alt+1");
     await page.locator('.session-row[data-session-id="s-port"]').click();
     await page.waitForSelector('#screen-canvas.visible[data-session-id="s-port"]', { timeout: 5000 });
     assert.equal(await page.locator("#takeover-btn").getAttribute("aria-label"), "Take Control");
@@ -1731,8 +1721,7 @@ test("Live View UI regressions (P2-1, P2-8 & toast dedup): hidden tab pauses WS 
       /closed after inactivity/i,
       "sidebar empty note must reflect idle_closed state"
     );
-    await page.click("#workspace-btn");
-    await page.click("#mode-grid-btn");
+    await page.keyboard.press("Alt+2");
     assert.match(
       await page.locator("#grid-stage .stage-hint").textContent(),
       /closed after inactivity/i,
@@ -1912,12 +1901,10 @@ test("Live View Wave 1 & user features: hide unused sessions, stable 502 reconne
     }));
     assert.match(emptyCopy.sidebar, /opens a browser page/i, `sidebar empty copy must clarify sessions appear when an agent opens a browser page: ${emptyCopy.sidebar}`);
     assert.match(emptyCopy.stage, /opens a browser page/i, `stage empty copy must clarify sessions appear when an agent opens a browser page: ${emptyCopy.stage}`);
-    await page.click("#workspace-btn");
-    await page.click("#mode-grid-btn");
+    await page.keyboard.press("Alt+2");
     const gridEmptyCopy = await page.locator("#grid-stage .stage-hint").textContent();
     assert.match(gridEmptyCopy, /opens a browser page/i, `Grid empty copy must clarify sessions appear when an agent opens a browser page: ${gridEmptyCopy}`);
-    await page.click("#workspace-btn");
-    await page.click("#mode-list-btn");
+    await page.keyboard.press("Alt+1");
 
     // 2. Agent opens a browser page -> session appears and auto-focuses via #session=s-life!
     sessions = [
@@ -2624,6 +2611,7 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
 
     assert.equal(await page.locator('#inspector [data-itab="timeline"]').count(), 0);
     await page.locator("#journal-btn").click();
+    await page.locator('#journal [data-jtab="technical"]').click();
     await page.waitForSelector(".tl-row");
     assert.ok(await page.evaluate(() => document.querySelector(".main").getBoundingClientRect().right <=
       document.querySelector("#journal").getBoundingClientRect().left), "Journal must not cover the browser or Console");
@@ -2634,8 +2622,8 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
     await page.locator("#close-inspector-btn").click();
 
     // 3. PNG Capture button sends capturePng WS message
-    await page.click("#workspace-btn");
-    await page.locator("#screenshot-png-btn").click();
+    await page.locator("#focus-browser-window .session-tools").click();
+    await page.locator('#session-tools [data-action="png"]').click();
     await page.waitForTimeout(100);
     assert.ok(wsActions.includes("capturePng"), "PNG button must send capturePng over WS");
 
@@ -2647,11 +2635,9 @@ test("Live View Wave 3 Studio features: tabs +/-, Timeline tab, Network resHeade
     await page.locator("#new-tab-btn").click();
     await page.waitForFunction(() => document.querySelectorAll(".tab-btn").length === 3);
     assert.equal(await page.locator("#url-input").inputValue(), "about:blank");
-    await page.click("#workspace-btn");
-    await page.click("#mode-grid-btn");
+    await page.keyboard.press("Alt+2");
     await page.waitForSelector("#grid-stage .browser-title #url-input:enabled");
-    await page.click("#workspace-btn");
-    await page.click("#mode-list-btn");
+    await page.keyboard.press("Alt+1");
     await page.waitForSelector("#focus-browser-window .browser-title #url-input:enabled");
     assert.equal(await page.locator("#url-input").inputValue(), "about:blank");
     await page.locator(".tab-btn").nth(2).locator(".tab-close").click();
@@ -2705,10 +2691,11 @@ function makeAutoLayoutSession(id, agentName) {
   };
 }
 
-async function startAutoLayoutServer(sessions, jpeg) {
+async function startAutoLayoutServer(sessions, jpeg, { handle, messages, connects, reply } = {}) {
   let seq = 1;
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1");
+    if (handle && await handle(req, res, u)) return;
     if (u.pathname === "/") {
       const nonce = crypto.randomBytes(16).toString("base64url");
       res.writeHead(200, {
@@ -2743,9 +2730,12 @@ async function startAutoLayoutServer(sessions, jpeg) {
     }
     const ws = acceptWebSocket(req, socket, head);
     if (!ws) return;
+    connects?.set(s.id, (connects.get(s.id) || 0) + 1);
     ws.sendJson({ type: "ready", pageIndex: 0, url: s.pages[0].url, pages: s.pages, viewport: s.viewport, viewerId: `v-${s.id}` });
     ws.onText((txt) => {
       const msg = JSON.parse(txt);
+      messages?.push({ sid: s.id, msg });
+      reply?.(msg, ws);
       if (msg.type !== "start" && msg.type !== "reconfigure") return;
       ws.sendRawFrame(encodeBinaryScreencastWsFrame({
         seq: seq++,
@@ -2875,8 +2865,8 @@ test("Live View auto layout follows the number of live browsers like a video cal
         Math.round(box(".tile + .tile").left - box(".tile").right),
       ];
     });
-    assert.deepEqual(geometry, [60, 244, 81, 44, 0, 18], "Approved A workspace dimensions at 1600×900");
-    for (const [width, expected] of [[1366, [13, 146, 217, 73, 295, 80, 501, 326]], [1024, [9, 146, 201, 73, 235, 149, 381, 258]]]) {
+    assert.deepEqual(geometry, [60, 244, 64, 44, 0, 18], "Approved A workspace dimensions at 1600×900");
+    for (const [width, expected] of [[1366, [13, 146, 217, 64, 295, 80, 501, 326]], [1024, [9, 146, 201, 64, 235, 149, 381, 258]]]) {
       await page.setViewportSize({ width, height: 768 });
       await page.waitForFunction(target => {
         const values = [".session-row", ".tile"].flatMap(selector => {
@@ -2929,23 +2919,20 @@ test("Live View auto layout follows the number of live browsers like a video cal
     // A quick manual switch wins on this page: Focus stays on one screen while another agent joins...
     sessions.push(makeAutoLayoutSession("sess-e", "codex"));
     await waitForScreens(page, 2);
-    await page.click("#workspace-btn");
-    await page.locator("#mode-list-btn").click();
+    await page.keyboard.press("Alt+1");
     await page.waitForTimeout(3500); // at least one more session poll
     const manual = await visibleScreens(page);
     assert.equal(manual.length, 1, `manual Focus must not be overridden by auto layout, got ${JSON.stringify(manual)}`);
-    // ...and the preset strip must not claim Auto is still on.
-    await page.click("#workspace-btn");
-    await page.locator("#mode-grid-btn").click();
-    assert.equal(await page.locator('#grid-controls [data-grid="auto"].active').count(), 0, "Auto preset must not look active after leaving auto layout");
+    // ...and the layout button must not claim Auto is still on.
+    await page.keyboard.press("Alt+2");
+    assert.notEqual((await page.locator("#layout-popover-btn .pop-focus-label").textContent()).trim(), "Auto", "Auto must not look active after leaving auto layout");
     // A quick switch is not remembered: reopening Live View follows the live browsers again.
     await page.reload({ waitUntil: "domcontentloaded" });
     const reopened = await waitForScreens(page, 2);
     assert.equal(reopened.length, 2, `a quick Focus/Grid switch must not disable auto layout for later opens, got ${JSON.stringify(reopened)}`);
 
     // An explicit layout pick is remembered across opens: 2x2 stays put when another agent joins.
-    await page.click("#workspace-btn");
-    await page.locator('#grid-controls [data-grid="2x2"]').click();
+    await chooseLayout(page, "2x2");
     await page.reload({ waitUntil: "domcontentloaded" });
     await waitForScreens(page, 2);
     sessions.push(makeAutoLayoutSession("sess-f", "cursor"));
@@ -2953,10 +2940,8 @@ test("Live View auto layout follows the number of live browsers like a video cal
     const kept = await visibleScreens(page);
     assert.ok(kept.length < 3, `an explicit 2x2 pick must not be overridden by auto layout, got ${JSON.stringify(kept)}`);
     // Picking Auto turns it back on.
-    await page.click("#workspace-btn");
-    await page.locator("#mode-grid-btn").click();
-    await page.click("#workspace-btn");
-    await page.locator('#grid-controls [data-grid="auto"]').click();
+    await page.keyboard.press("Alt+2");
+    await chooseLayout(page, "auto");
     const resumed = await waitForScreens(page, 3);
     assert.equal(resumed.length, 3, `picking Auto must resume following live browsers, got ${JSON.stringify(resumed)}`);
     const stage = await page.locator("#grid-stage").boundingBox();
@@ -3043,8 +3028,7 @@ test("Live View auto-reattaches to replacement session by sessionName across tun
     // 1. Open with #session=sess-old-1&name=milestone-qa and switch to Focus mode on milestone-qa.
     await page.goto(`http://127.0.0.1:${port}/#session=sess-old-1&name=milestone-qa`, { waitUntil: "domcontentloaded" });
     await page.waitForSelector('.session-row[data-session-id="sess-old-1"].focused', { timeout: 6000 });
-    await page.click("#workspace-btn");
-    await page.locator("#mode-list-btn").click();
+    await page.keyboard.press("Alt+1");
     await page.waitForSelector('.session-row[data-session-id="sess-old-1"].focused', { timeout: 3000 });
 
     // 2. Simulate tunnel_closed: sess-old-1 vanishes while other-agent stays live.
@@ -3068,4 +3052,614 @@ test("Live View auto-reattaches to replacement session by sessionName across tun
     await browser.close();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+// --- Approved Live View: one layout entry, dock order, tile menu, compact sidebar, models, journal ---
+
+const LONG_MODEL_ID = "vendor/model-name-with-a-very-long-identifier@2026-12-29:thinking-high-preview";
+
+async function withApprovedLiveView(sessions, { viewport = { width: 1440, height: 900 }, handle, screens, colorScheme = "dark", reply } = {}, run) {
+  const browser = await launchTestChromium();
+  const messages = [];
+  const connects = new Map();
+  let server;
+  try {
+    const jpeg = await makeRealTestImageBytes(browser, 960, 540, "#2563eb", "jpeg");
+    const started = await startAutoLayoutServer(sessions, jpeg, { handle, messages, connects, reply });
+    server = started.server;
+    const context = await browser.newContext({ viewport, colorScheme });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await page.route("**/api/live/takeover/*", (route) => route.fulfill({ json: route.request().postDataJSON() }));
+    await page.goto(`http://127.0.0.1:${started.port}/`, { waitUntil: "domcontentloaded" });
+    const expected = screens ?? sessions.length;
+    if (expected) assert.equal((await waitForScreens(page, expected)).length, expected);
+    await run(page, { messages, connects });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    if (server) await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+async function eventually(check, label, timeoutMs = 6000) {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > until) assert.fail(`timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+async function readJson(req) {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  return body ? JSON.parse(body) : {};
+}
+
+function sendJsonBody(res, status, payload) {
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(payload));
+}
+
+test("Live View workspace_has_one_layout_entry: layouts live beside the title, the ⋯ menu keeps view settings only", async () => {
+  const sessions = ["sess-a", "sess-b"].map((id) => makeAutoLayoutSession(id, "codex"));
+  await withApprovedLiveView(sessions, {}, async (page) => {
+    const title = await page.locator(".live-title").boundingBox();
+    const layout = await page.locator("#layout-popover-btn").boundingBox();
+    const more = await page.locator("#workspace-btn").boundingBox();
+    assert.ok(layout.x >= title.x + title.width && layout.x - (title.x + title.width) < 40, "layout button sits next to Live View");
+    assert.ok(more.x + more.width > 1440 - 40, "⋯ stays at the top right");
+
+    await page.click("#workspace-btn");
+    const menu = page.locator("#workspace-actions");
+    assert.equal(await menu.locator("[data-grid], #mode-list-btn, #mode-grid-btn, #pin-all-btn").count(), 0, "no second layout group");
+    for (const sel of ["#scale-fit-btn", "#scale-native-btn", "#vp-preset-select", "#ws-notify-btn", "#shortcuts-btn", "#hud-stream"]) {
+      assert.equal(await menu.locator(sel).isVisible(), true, `${sel} in the ⋯ menu`);
+    }
+    for (const sel of ["#upload-file-btn", "#screenshot-png-btn", "#record-webm-btn", "#fullscreen-btn"]) {
+      assert.equal(await page.locator(sel).isVisible(), false, `${sel} belongs to the tile, not the ⋯ menu`);
+    }
+    assert.match(await page.locator("#ws-target").textContent(), /sess-a/);
+    assert.match(await page.locator("#vp-reason").textContent(), /Take control of sess-a/);
+    await page.keyboard.press("Escape");
+
+    await page.click("#layout-popover-btn");
+    const pop = page.locator("#layout-popover");
+    assert.deepEqual(
+      await pop.locator("[data-layout-choice]").evaluateAll((nodes) => nodes.map((n) => n.dataset.layoutChoice)),
+      ["focus", "spotlight", "2x2", "3x3", "auto"]);
+    for (const sel of ["#lp-pin-all", "#lp-restore-hidden", "#lp-reset-order"]) assert.equal(await pop.locator(sel).count(), 1, sel);
+    assert.equal(await pop.locator("#lp-toggle-notify, #lp-toggle-sidebar").count(), 0);
+    await pop.locator('[data-layout-choice="focus"]').click();
+    assert.equal((await waitForScreens(page, 1)).length, 1);
+    await page.keyboard.press("Alt+2");
+    assert.equal((await waitForScreens(page, 2)).length, 2, "Alt+2 still switches to Grid");
+    await page.keyboard.press("Alt+1");
+    assert.equal((await waitForScreens(page, 1)).length, 1, "Alt+1 still switches to Focus");
+  });
+});
+
+const DOCK_ORDER = ["move", "upload", "hide", "hd", "takeover"];
+const DOCK_CLASSES = [["dock-handle", "move"], ["dock-upload", "upload"], ["dock-btn-hide", "hide"], ["btn-hd", "hd"], ["btn-takeover", "takeover"]];
+
+const dockButtons = (dock) => dock.evaluate((el, classes) => [...el.querySelectorAll("button")].filter((b) => b.offsetWidth).map((b) => ({
+  name: classes.find(([cls]) => b.classList.contains(cls))?.[1] || "?",
+  x: Math.round(b.getBoundingClientRect().x),
+  disabled: b.disabled,
+  lit: b.getAttribute("aria-pressed") === "true",
+})), DOCK_CLASSES);
+
+const focusedDockButton = (page) => page.evaluate((classes) =>
+  classes.find(([cls]) => document.activeElement?.classList.contains(cls))?.[1] || document.activeElement?.tagName, DOCK_CLASSES);
+
+async function assertDock(page, host, label) {
+  const dock = host.locator(".tile-dock");
+  await host.hover();
+  await dock.hover();
+  const buttons = await eventually(async () => {
+    const seen = await dockButtons(dock);
+    return seen.length === 5 ? seen : null;
+  }, `${label}: five dock buttons`);
+  assert.deepEqual(buttons.map((b) => b.name), DOCK_ORDER, `${label}: DOM order`);
+  assert.deepEqual([...buttons].sort((a, b) => a.x - b.x).map((b) => b.name), DOCK_ORDER, `${label}: left to right`);
+  assert.equal(buttons[1].disabled, true, `${label}: Upload is off without Takeover`);
+  await dock.locator(".dock-handle").focus();
+  const tabbed = [];
+  for (let i = 0; i < 3; i++) {
+    await page.keyboard.press("Tab");
+    tabbed.push(await focusedDockButton(page));
+  }
+  assert.deepEqual(tabbed, ["hide", "hd", "takeover"], `${label}: Tab follows the visual order`);
+  await page.evaluate(() => document.activeElement.blur());
+
+  await dock.hover();
+  await dock.locator(".btn-takeover").click();
+  await dock.locator('.btn-takeover[aria-pressed="true"]').waitFor();
+  await dock.hover();
+  const held = await eventually(async () => {
+    const seen = await dockButtons(dock);
+    return seen.length === 3 ? seen : null;
+  }, `${label}: three dock buttons in Takeover`);
+  assert.deepEqual([...held].sort((a, b) => a.x - b.x).map((b) => b.name), ["upload", "hd", "takeover"], `${label}: Release is rightmost`);
+  assert.equal(held.find((b) => b.name === "upload").disabled, false, `${label}: Upload lights up in Takeover`);
+  assert.equal(held.find((b) => b.name === "takeover").lit, true);
+  await dock.locator(".btn-takeover").click();
+  // The released dock collapses back to its handle, so the button is only attached.
+  await dock.locator('.btn-takeover[aria-pressed="false"]').waitFor({ state: "attached" });
+  await page.mouse.move(5, 5);
+}
+
+test("Live View dock_order_matches_keyboard: Move → Upload → Hide → HD → Takeover in Grid and Focus", async () => {
+  const sessions = ["sess-a", "sess-b"].map((id) => makeAutoLayoutSession(id, "codex"));
+  await withApprovedLiveView(sessions, {}, async (page) => {
+    await assertDock(page, page.locator('#grid-stage .tile[data-session-id="sess-b"]'), "Grid");
+    await page.keyboard.press("Alt+1");
+    await waitForScreens(page, 1);
+    await assertDock(page, page.locator("#focus-browser-window"), "Focus");
+  });
+});
+
+test("Live View context_targets_clicked_session: the tile menu acts on the clicked browser only", async () => {
+  const sessions = ["sess-a", "sess-b"].map((id) => makeAutoLayoutSession(id, "codex"));
+  const closed = [];
+  const handle = async (req, res, u) => {
+    const close = u.pathname.match(/^\/api\/live\/close\/([^/]+)$/);
+    if (!close) return false;
+    await readJson(req);
+    closed.push(close[1]);
+    sendJsonBody(res, 200, { ok: true });
+    return true;
+  };
+  await withApprovedLiveView(sessions, { handle }, async (page, { messages, connects }) => {
+    const tileA = page.locator('#grid-stage .tile[data-session-id="sess-a"]');
+    const tileB = page.locator('#grid-stage .tile[data-session-id="sess-b"]');
+    const menu = page.locator("#session-tools");
+    const order = () => page.locator("#grid-stage > .tile").evaluateAll((n) => n.map((x) => x.dataset.sessionId));
+    const item = (action) => menu.locator(`[data-action="${action}"]`);
+    const before = { order: await order(), a: connects.get("sess-a"), b: connects.get("sess-b") };
+
+    await tileB.locator("canvas").click({ button: "right", position: { x: 60, y: 90 } });
+    await menu.waitFor({ state: "visible" });
+    assert.match(await menu.textContent(), /sess-b/);
+    assert.deepEqual(
+      await menu.locator('[role="menuitem"]').evaluateAll((n) => n.map((x) => x.dataset.action)),
+      ["takeover", "journal", "copy-url", "spotlight", "expand", "hd", "png", "hide", "fullscreen", "record", "network", "storage", "end"]);
+    const canvasBox = await tileB.locator("canvas").boundingBox();
+    const menuBox = await menu.boundingBox();
+    assert.ok(Math.abs(menuBox.x - (canvasBox.x + 60)) < 260, "menu opens beside the pointer");
+    assert.ok(menuBox.x >= 0 && menuBox.y >= 0 && menuBox.x + menuBox.width <= 1440 && menuBox.y + menuBox.height <= 900);
+    await item("png").click();
+    await eventually(() => messages.some((m) => m.sid === "sess-b" && m.msg.type === "capturePng"), "capturePng on sess-b");
+    assert.equal(messages.filter((m) => m.sid === "sess-a" && m.msg.type === "capturePng").length, 0);
+    assert.equal(await menu.isVisible(), false);
+    assert.deepEqual(await order(), before.order, "no layout change");
+    assert.deepEqual([connects.get("sess-a"), connects.get("sess-b")], [before.a, before.b], "no reconnect");
+    assert.equal(await page.locator('.session-row[data-session-id="sess-a"].focused').count(), 1, "sess-a stays selected");
+
+    // Keyboard: Shift+F10 opens, arrows move, Esc restores focus; click outside closes.
+    await tileB.focus();
+    await page.keyboard.press("Shift+F10");
+    await menu.waitFor({ state: "visible" });
+    const current = () => page.evaluate(() => document.activeElement?.dataset?.action || "");
+    assert.equal(await current(), "takeover");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await current(), "journal");
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await current(), "end", "arrows wrap");
+    await page.keyboard.press("Escape");
+    assert.equal(await menu.isVisible(), false);
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset?.sessionId), "sess-b", "focus returns to the tile");
+    await tileB.locator(".session-tools").click();
+    await menu.waitFor({ state: "visible" });
+    await page.mouse.click(5, 5);
+    assert.equal(await menu.isVisible(), false);
+
+    // Native menus outside the tiles are untouched.
+    assert.equal(await page.evaluate(() => {
+      const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+      document.getElementById("search-input").dispatchEvent(ev);
+      return ev.defaultPrevented;
+    }), false);
+
+    // End session asks first.
+    await tileB.locator(".session-tools").click();
+    await item("end").click();
+    await item("confirm-end").waitFor();
+    assert.equal(closed.length, 0);
+    await item("cancel-end").click();
+    assert.equal(closed.length, 0);
+
+    // A refused takeover keeps the tile and the rights as they were.
+    await page.unroute("**/api/live/takeover/*");
+    await page.route("**/api/live/takeover/*", (route) => route.fulfill({ status: 409, json: {} }));
+    await tileB.locator("canvas").click({ button: "right", position: { x: 40, y: 60 } });
+    await item("takeover").click();
+    await page.waitForFunction(() => document.querySelector(".toast.show")?.textContent.includes("Takeover failed"));
+    assert.equal(await page.locator('.btn-takeover[aria-pressed="true"]').count(), 0);
+    assert.deepEqual(await order(), before.order);
+    await page.unroute("**/api/live/takeover/*");
+    await page.route("**/api/live/takeover/*", (route) => route.fulfill({ json: route.request().postDataJSON() }));
+
+    // During Takeover right-click on the canvas goes to the remote page once.
+    await tileA.hover();
+    await tileA.locator(".tile-dock").hover();
+    await tileA.locator(".btn-takeover").click();
+    await tileA.locator('.btn-takeover[aria-pressed="true"]').waitFor();
+    await page.waitForTimeout(300);
+    const rightPresses = () => messages.filter((m) => m.sid === "sess-a" && m.msg.method === "Input.dispatchMouseEvent"
+      && m.msg.params.type === "mousePressed" && m.msg.params.button === "right").length;
+    await tileA.locator("canvas").click({ button: "right", position: { x: 80, y: 80 } });
+    await eventually(() => rightPresses() === 1, "one remote right click");
+    assert.equal(await menu.isVisible(), false);
+    await tileA.locator(".browser-title").click({ button: "right", position: { x: 20, y: 10 } });
+    await menu.waitFor({ state: "visible" });
+    assert.match(await item("takeover").textContent(), /Release/);
+    assert.equal(rightPresses(), 1);
+    await page.keyboard.press("Escape");
+    await tileB.locator("canvas").click({ button: "right", position: { x: 40, y: 60 } });
+    await menu.waitFor({ state: "visible" });
+    for (const action of ["takeover", "journal", "expand", "png", "record", "network", "end"]) {
+      assert.equal(await item(action).isDisabled(), true, `${action} is locked while sess-a is held`);
+    }
+
+    // The menu closes when its session goes away.
+    sessions.splice(1, 1);
+    await menu.waitFor({ state: "hidden", timeout: 8000 });
+  });
+});
+
+test("Live View compact_session_rows_follow_theme: 64px rows, aligned text, only the list scrolls", async () => {
+  const models = ["claude-sonnet-5-6", "gpt-5", LONG_MODEL_ID, null];
+  const sessions = Array.from({ length: 11 }, (_, i) => {
+    const s = makeAutoLayoutSession(`session-${i + 1}-with-a-long-name`, i % 2 ? "codex" : "claude-code");
+    const modelId = models[i % 4];
+    const model = { modelId, running: 0, state: modelId ? "last" : "none" };
+    s.pages = [{ ...s.pages[0], tabId: `t-${i}`, model }];
+    s.model = model;
+    s.running = i % 2 === 0;
+    return s;
+  });
+  for (const [width, height, sidebar] of [[1440, 900, 244], [1024, 768, 220]]) {
+    await withApprovedLiveView(sessions, { viewport: { width, height }, screens: 0 }, async (page) => {
+      await page.waitForFunction(() => document.querySelectorAll(".session-row").length === 11);
+      const thumbs = [];
+      for (const theme of ["dark", "light"]) {
+        if (theme === "light") await page.evaluate(() => document.getElementById("theme-btn").click());
+        assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme);
+        await page.waitForTimeout(250);
+        const rows = await page.evaluate(() => [...document.querySelectorAll(".session-row")].map((row) => {
+          const left = (el) => {
+            const node = document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode();
+            const range = document.createRange();
+            range.setStart(node, 0);
+            range.setEnd(node, 1);
+            return range.getBoundingClientRect().x;
+          };
+          const q = (sel) => row.querySelector(sel);
+          const logo = q(".agent-mark").getBoundingClientRect();
+          const dot = q(".srow-dot").getBoundingClientRect();
+          const status = q(".state-label").getBoundingClientRect();
+          return {
+            h: row.getBoundingClientRect().height,
+            lefts: [left(q(".srow-name")), left(q(".agent-model")), left(q(".state-label"))],
+            logo: [logo.width, logo.height],
+            dotToStatus: Math.abs(dot.y + dot.height / 2 - (status.y + status.height / 2)),
+            dotToLogo: Math.abs(dot.x + dot.width / 2 - (logo.x + logo.width / 2)),
+            overflow: row.scrollWidth > row.clientWidth + 1,
+          };
+        }));
+        for (const row of rows) {
+          assert.ok(Math.abs(row.h - 64) <= 0.5, `${width}/${theme}: row height ${row.h}`);
+          assert.ok(Math.max(...row.lefts) - Math.min(...row.lefts) <= 1, `${width}/${theme}: text edges ${row.lefts}`);
+          assert.deepEqual(row.logo, [18, 18]);
+          assert.ok(row.dotToStatus <= 1 && row.dotToLogo <= 1, `${width}/${theme}: dot ${row.dotToStatus}/${row.dotToLogo}`);
+          assert.equal(row.overflow, false);
+        }
+        const list = await page.evaluate(() => {
+          const el = document.getElementById("session-list");
+          const style = getComputedStyle(el);
+          const bar = document.getElementById("sidebar");
+          const items = el.querySelectorAll(".session-row");
+          return {
+            sidebar: bar.getBoundingClientRect().width, thin: style.scrollbarWidth, colors: style.scrollbarColor,
+            overflowX: el.scrollWidth > el.clientWidth, sidebarScrolls: bar.scrollHeight > bar.clientHeight + 1,
+            eightRows: items[7].getBoundingClientRect().bottom - items[0].getBoundingClientRect().top,
+          };
+        });
+        assert.equal(list.sidebar, sidebar, "sidebar width is unchanged");
+        assert.equal(list.thin, "thin");
+        assert.match(list.colors, /rgba\(0, 0, 0, 0\)$/, "transparent track");
+        assert.equal(list.overflowX, false);
+        assert.equal(list.sidebarScrolls, false);
+        assert.ok(list.eightRows <= 560, `eight rows fit in 560px, needed ${list.eightRows}`);
+        thumbs.push(list.colors);
+      }
+      assert.notEqual(thumbs[0], thumbs[1], "scrollbar thumb follows the theme");
+
+      // Stats updates and a theme change keep the scroll position and the focused row.
+      await page.locator(".session-row").last().focus();
+      const scrolled = await page.evaluate(() => {
+        const el = document.getElementById("session-list");
+        el.scrollTop = el.scrollHeight;
+        document.getElementById("theme-btn").click();
+        return el.scrollTop;
+      });
+      await page.waitForTimeout(3500);
+      assert.deepEqual(await page.evaluate(() => ({
+        top: document.getElementById("session-list").scrollTop,
+        focused: document.activeElement?.dataset?.sessionId,
+      })), { top: scrolled, focused: "session-11-with-a-long-name" });
+      await page.keyboard.press("Enter");
+      await page.waitForSelector('.session-row[data-session-id="session-11-with-a-long-name"].focused');
+    });
+  }
+});
+
+test("Live View follows the system theme until a theme is picked", async () => {
+  const sessions = [makeAutoLayoutSession("sess-a", "codex")];
+  await withApprovedLiveView(sessions, { colorScheme: "light" }, async (page) => {
+    const theme = () => page.evaluate(() => document.documentElement.dataset.theme);
+    assert.equal(await theme(), "light");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await eventually(async () => (await theme()) === "dark", "system dark");
+    await page.evaluate(() => document.getElementById("theme-btn").click());
+    assert.equal(await theme(), "light");
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.waitForTimeout(150);
+    assert.equal(await theme(), "light", "an explicit pick wins over the system");
+  });
+});
+
+test("Live View model_is_shown_per_tab: declared, last, unknown and human control", async () => {
+  const running = { modelId: "claude-sonnet-5-6", running: 1, state: "running" };
+  const sessionA = makeAutoLayoutSession("sess-a", "claude-code");
+  sessionA.pages = [
+    { index: 0, tabId: "t-1", url: "https://example.com/packages", title: "Packages", model: running },
+    { index: 1, tabId: "t-2", url: "https://example.com/docs", title: "Docs", model: { modelId: null, running: 0, state: "none" } },
+  ];
+  const sessionB = makeAutoLayoutSession("sess-b", "codex");
+  sessionB.pages = [{ index: 0, tabId: "t-9", url: "https://example.com/inbox", title: "Inbox", model: { modelId: LONG_MODEL_ID, running: 0, state: "last" } }];
+  await withApprovedLiveView([sessionA, sessionB], {}, async (page) => {
+    const row = (id) => page.locator(`.session-row[data-session-id="${id}"]`);
+    const model = (id) => row(id).locator(".agent-model");
+    await eventually(async () => (await model("sess-a").textContent()) === "claude-sonnet-5-6", "running model");
+    assert.equal(await model("sess-b").textContent(), `Last · ${LONG_MODEL_ID}`);
+    assert.equal(await model("sess-b").getAttribute("title"), `Last · ${LONG_MODEL_ID}`);
+    assert.ok((await row("sess-b").getAttribute("aria-label")).includes(LONG_MODEL_ID));
+    assert.equal(await row("sess-b").evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true);
+
+    await page.keyboard.press("Alt+1");
+    await waitForScreens(page, 1);
+    assert.deepEqual(await page.locator(".tab-btn .tab-model").allTextContents(), ["claude-sonnet-5-6", "Unknown model"]);
+    assert.equal(await page.locator(".tab-btn .tab-model").nth(1).evaluate((el) => el.scrollWidth <= el.clientWidth), true, "Unknown model is shown whole");
+    assert.ok((await page.locator(".tab-btn").first().getAttribute("aria-label")).includes("claude-sonnet-5-6"));
+
+    running.state = "last";
+    running.running = 0;
+    await eventually(async () => (await model("sess-a").textContent()) === "Last · claude-sonnet-5-6", "last model", 8000);
+
+    await page.locator("#takeover-btn").locator("..").hover();
+    await page.locator("#takeover-btn").click();
+    await eventually(async () => (await row("sess-a").locator(".state-label").textContent()) === "You", "You");
+    assert.equal(await model("sess-a").textContent(), "Last · claude-sonnet-5-6");
+    assert.equal(await model("sess-b").textContent(), `Last · ${LONG_MODEL_ID}`, "another session keeps its own model");
+  });
+});
+
+function journalFixture() {
+  const at = (s) => `2026-12-29T10:24:${String(s % 60).padStart(2, "0")}.000Z`;
+  const entry = (seq, action, extra = {}) => ({ seq, at: at(seq), tabId: "t-1", contextGeneration: 1, action, state: "done", verified: false, ...extra });
+  const field = (key, formKey, formName) => ({ field: { key, formKey, ...(formName ? { formName } : {}) } });
+  return [
+    entry(1, "goto", { url: "https://example.com/packages" }),
+    entry(2, "fill", { label: "Search", value: "nodejs-search", ...field("s", "") }),
+    entry(3, "click", { label: "Create watchlist", menuPath: ["Packages", "Tools", "Actions"] }),
+    entry(4, "fill", { label: "Package", value: "left-pad-package", ...field("p", "w", "Watchlist") }),
+    entry(5, "fill", { label: "List name", value: "Dev tools list", ...field("n", "w", "Watchlist") }),
+    entry(6, "fill", { label: "List name", value: "Ghi chú tiếng Việt\ndòng hai", previousValue: "Dev tools list", ...field("n", "w", "Watchlist") }),
+    entry(7, "fill", { label: "API key", withheld: "sensitive", ...field("k", "w", "Watchlist") }),
+    entry(8, "click", { label: "Save watchlist", state: "unknown" }),
+    entry(9, "script"),
+  ];
+}
+
+const maskEntry = ({ value, previousValue, ...rest }) => (value === undefined && previousValue === undefined ? rest : { ...rest, masked: true });
+
+// A stand-in for the server's journal routes. `owners` holds approved tickets.
+function journalServer(journals) {
+  const owners = new Set();
+  const calls = [];
+  const handle = async (req, res, u) => {
+    const match = u.pathname.match(/^\/api\/live\/(journal|journal-access)\/([^/]+)$/);
+    if (!match || req.method !== "POST") return false;
+    const body = await readJson(req);
+    const sid = decodeURIComponent(match[2]);
+    calls.push({ route: match[1], sid, body, url: req.url });
+    const journal = journals[sid] || { entries: [] };
+    if (match[1] === "journal-access") {
+      sendJsonBody(res, 200, body.action === "request"
+        ? { code: "ABCD-2345", ticket: `ticket-${sid}`, expiresAt: new Date(Date.now() + 120_000).toISOString() }
+        : { ok: true });
+      return true;
+    }
+    if (journal.delay) await new Promise((resolve) => setTimeout(resolve, journal.delay));
+    if (journal.status) {
+      sendJsonBody(res, journal.status, { code: "NOPE" });
+      return true;
+    }
+    const access = owners.has(body.ticket) ? "owner" : "viewer";
+    const older = journal.entries.filter((e) => !body.cursor || e.seq < body.cursor);
+    const slice = older.slice(-50);
+    sendJsonBody(res, 200, {
+      access, entries: access === "owner" ? slice : slice.map(maskEntry),
+      nextCursor: older.length > slice.length ? slice[0].seq : null,
+      version: journal.version || 1, lost: journal.lost || null,
+    });
+    return true;
+  };
+  return { handle, owners, calls };
+}
+
+function journalSession(id) {
+  const s = makeAutoLayoutSession(id, "claude-code");
+  s.pages = [{ ...s.pages[0], tabId: "t-1", model: { modelId: "claude-sonnet-5-6", running: 0, state: "last" } }];
+  s.journalVersion = 1;
+  return s;
+}
+
+test("Live View journal_actions_and_fields: readable steps, fields, masked values and owner unlock", async () => {
+  const sessions = [journalSession("sess-a")];
+  const api = journalServer({ "sess-a": { entries: journalFixture() } });
+  await withApprovedLiveView(sessions, { handle: api.handle }, async (page) => {
+    await page.click("#journal-btn");
+    const journal = page.locator("#journal");
+    const entries = page.locator("#journal-entries .jr-entry");
+    await entries.first().waitFor();
+    assert.equal(await journal.locator('[data-jtab="actions"]').getAttribute("aria-selected"), "true");
+    assert.deepEqual(await journal.locator("#journal-entries .jr-num").allTextContents(), ["1", "2", "3", "4", "5", "6"]);
+    assert.equal(await page.locator("#journal-new").isVisible(), false, "no new-steps button while the latest step is in view");
+    let texts = await entries.allTextContents();
+    assert.match(texts[0], /Open page.*example\.com\/packages/s);
+    assert.match(texts[1], /Search/);
+    assert.match(texts[2], /Create watchlist.*Packages › Tools › Actions/s);
+    assert.match(texts[3], /Watchlist.*3 fields · 1 edit · 1 redacted/s);
+    assert.match(texts[4], /Save watchlist.*Unknown result/s);
+    assert.match(texts[5], /Run JavaScript.*No page action details/s);
+    assert.match(await page.locator("#journal-model").textContent(), /Last · claude-sonnet-5-6/);
+    assert.match(await page.locator("#journal-note").textContent(), /Values hidden/);
+    await journal.locator(".jr-entry details > summary").click();
+    for (const secret of ["nodejs-search", "left-pad-package", "Dev tools list", "tiếng Việt"]) {
+      assert.equal((await journal.textContent()).includes(secret), false, `viewer must not see ${secret}`);
+    }
+    assert.match(await journal.textContent(), /Hidden/);
+    assert.match(await journal.textContent(), /Redacted at source/);
+
+    await page.click("#journal-unlock");
+    await page.locator("#journal-code").waitFor();
+    assert.match(await page.locator("#journal-code").textContent(), /agbr journal approve ABCD-2345/);
+    assert.equal(await page.locator("#journal-unlock").isVisible(), false, "Show values waits while a code is pending");
+    api.owners.add("ticket-sess-a");
+    await eventually(async () => (await journal.textContent()).includes("nodejs-search"), "owner values", 8000);
+    assert.match(await page.locator("#journal-note").textContent(), /Only in this session.*deleted automatically/i);
+    assert.equal(await journal.locator(".jr-entry details").getAttribute("open"), "", "the open group stays open");
+    texts = await entries.allTextContents();
+    assert.match(texts[3], /Ghi chú tiếng Việt\ndòng hai.*Previously: Dev tools list/s);
+    assert.equal(api.calls.some((c) => c.url.includes("ticket-")), false, "the ticket never travels in a URL");
+
+    await journal.locator('[data-jtab="fields"]').click();
+    const fields = await page.locator("#journal-entries").textContent();
+    assert.match(fields, /Search.*nodejs-search/s);
+    assert.match(fields, /Package.*left-pad-package/s);
+    assert.match(fields, /API key.*Redacted at source/s);
+    assert.match(fields, /Edit history · List name/);
+    await journal.locator('[data-jtab="technical"]').click();
+    assert.equal(await page.locator("#insp-timeline-list").isVisible(), true);
+    assert.equal(await page.locator("#journal-entries").isVisible(), false);
+
+    await page.click("#close-journal-btn");
+    assert.equal(await journal.isVisible(), false);
+    assert.equal((await page.locator("#journal-entries").textContent()).trim(), "");
+    const stored = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]));
+    for (const secret of ["nodejs-search", "Dev tools list", "ticket-sess-a"]) assert.equal(stored.includes(secret), false);
+  });
+});
+
+test("Live View journal_rejects_late_page: session switches, paging, scroll position and states", async () => {
+  const many = Array.from({ length: 201 }, (_, i) => ({
+    seq: i + 1, at: "2026-12-29T10:00:00.000Z", tabId: "t-1", contextGeneration: 1,
+    action: "click", state: "done", verified: false, label: `B step ${i + 1}`,
+  }));
+  const journals = {
+    "sess-a": { delay: 1500, entries: [{ seq: 1, at: "2026-12-29T10:00:00.000Z", tabId: "t-1", action: "click", state: "done", label: "A late step" }] },
+    "sess-b": { entries: many },
+  };
+  const sessions = [journalSession("sess-a"), journalSession("sess-b")];
+  const api = journalServer(journals);
+  await withApprovedLiveView(sessions, { handle: api.handle }, async (page) => {
+    await page.click("#journal-btn");
+    await eventually(() => api.calls.some((c) => c.sid === "sess-a"), "request for sess-a");
+    await page.locator('.session-row[data-session-id="sess-b"]').click();
+    const list = page.locator("#journal-entries");
+    await eventually(async () => (await list.textContent()).includes("B step 201"), "sess-b page");
+    await page.waitForTimeout(1800);
+    assert.equal((await list.textContent()).includes("A late step"), false, "late response for another session is dropped");
+    assert.equal(await list.locator(".jr-entry").count(), 50);
+
+    // Scrolled up: keep the position and flag new steps instead of jumping.
+    await list.evaluate((el) => { el.scrollTop = 0; });
+    await page.click("#journal-older");
+    await eventually(async () => (await list.locator(".jr-entry").count()) === 100, "older page");
+    assert.equal(api.calls.at(-1).body.cursor, 152);
+    const anchored = await list.evaluate((el) => {
+      el.scrollTop = 200;
+      return el.scrollTop;
+    });
+    journals["sess-b"].entries = [...many, { ...many[0], seq: 202, label: "B step 202" }];
+    journals["sess-b"].version = 2;
+    sessions[1].journalVersion = 2;
+    await page.locator("#journal-new").waitFor({ state: "visible", timeout: 8000 });
+    assert.equal(await list.evaluate((el) => el.scrollTop), anchored);
+    await page.click("#journal-new");
+    assert.equal(await list.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2), true);
+
+    const state = async (patch, version, pattern) => {
+      Object.assign(journals["sess-b"], { status: 0, lost: null }, patch);
+      journals["sess-b"].version = version;
+      sessions[1].journalVersion = version;
+      await eventually(async () => pattern.test(await page.locator("#journal").textContent()), String(pattern), 9000);
+    };
+    await state({ lost: { count: 3, throughSeq: 3 } }, 3, /3 earlier steps were dropped/);
+    await state({ status: 500 }, 4, /Disconnected/);
+    assert.equal((await list.textContent()).includes("B step"), false, "a lost connection clears the copy");
+    await state({ status: 403 }, 5, /no longer have access/);
+    await state({ status: 0, entries: [] }, 6, /No agent actions recorded yet/);
+  });
+});
+
+test("Live View toolbar_memory_refusal_is_shown: a navigation refused for memory raises a toast, other errors stay silent", async () => {
+  const refusal = "Container memory would exceed the admission ceiling (75%); navigation rejected";
+  let error = { code: "memory_limit_reached", message: refusal };
+  const reply = (msg, ws) => {
+    if (msg.type !== "cdp" || msg.id === null || msg.id === undefined) return;
+    const history = msg.method === "Page.getNavigationHistory";
+    ws.sendJson({
+      type: "cdpResult",
+      id: msg.id,
+      result: history ? { currentIndex: 1, entries: [{ id: 1 }, { id: 2 }, { id: 3 }] } : null,
+      error: history ? null : error,
+    });
+  };
+  await withApprovedLiveView([makeAutoLayoutSession("a", "codex")], { reply }, async (page, { messages }) => {
+    await page.locator("#takeover-btn").locator("..").hover();
+    await page.click("#takeover-btn");
+    await page.waitForSelector("#reload-btn:enabled");
+    const toast = page.locator(".toast");
+    const clearToast = () => toast.evaluate((el) => { el.textContent = ""; });
+    const actions = [
+      ["Page.reload", () => page.click("#reload-btn")],
+      ["Page.navigateToHistoryEntry", () => page.click("#back-btn")],
+      ["Page.navigateToHistoryEntry", () => page.click("#forward-btn")],
+      ["Page.navigate", async () => {
+        await page.fill("#url-input", "https://example.test/next");
+        await page.press("#url-input", "Enter");
+      }],
+    ];
+    for (const [method, act] of actions) {
+      await clearToast();
+      await act();
+      await eventually(async () => (await toast.textContent()) === refusal, `${method} refusal toast`, 3000);
+    }
+
+    error = { code: "human_takeover_active", message: "Take control before dispatching input" };
+    await clearToast();
+    await page.click("#reload-btn");
+    await eventually(() => messages.filter(({ msg }) => msg.method === "Page.reload").length === 2, "second reload");
+    await page.waitForTimeout(200);
+    assert.equal(await toast.textContent(), "");
+  });
 });

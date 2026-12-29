@@ -19,15 +19,19 @@
         },
         "timeoutMs": {
           "type": "number",
-          "description": "Optional wall-clock timeout in ms (clamped to server RUN_CODE_TIMEOUT_MS)."
+          "description": "Wall-clock timeout in ms (capped by server RUN_CODE_TIMEOUT_MS)."
         },
         "maxBytes": {
           "type": "number",
-          "description": "Optional max UTF-8 response size in bytes (default 32768, hard cap 262144)."
+          "description": "Max response bytes (default 32768, hard cap 262144)."
         },
         "session_name": {
           "type": "string",
-          "description": "Optional human-readable session label displayed in Live View (max 64 chars)."
+          "description": "Session label in Live View (max 64 chars)."
+        },
+        "model_id": {
+          "type": "string",
+          "description": "Your exact model ID; never guess."
         }
       },
       "required": [

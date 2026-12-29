@@ -5,7 +5,8 @@ import { observeRawOperation } from "./execution-lifetime.mjs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { ERROR_CODES, LAYERS, StructuredError } from "../errors.mjs";
-import { openSessionPages, resolveActiveTab, setActiveTab, stableTabTarget, tabGone, tabIdentity } from "../session-tabs.mjs";
+import { openSessionPages, resolveActiveTab, setActiveTab, stableTabTarget, tabGone, tabIdentity, beginTabModel } from "../session-tabs.mjs";
+import { beginSdkAction } from "../live-journal.mjs";
 import {
   DEFAULT_VIEWPORT,
   maskSensitiveText,
@@ -51,6 +52,13 @@ const OBSERVE_NAV_SETTLE_MS = 5_000;
 const OBSERVE_MAX_ITEMS = 60;
 const OBSERVE_MAX_CHARS = 8_000;
 const CANDIDATE_PROBE_MS = 1_000;
+// Private RPC of browser.steps(), deliberately absent from SDK_METHODS.
+const STEPS_WAIT_METHOD = "stepsWaitText";
+// INVARIANT: a step stays verifiable for 300ms plus the cost of five re-reads, so slow pages keep their window.
+const STEP_WAIT_MS = 300;
+const STEP_WAIT_READS = 5;
+const STEP_POLL_MIN_MS = 5;
+const STEP_POLL_MAX_MS = 10;
 const MAX_CALL_LOG_LINES = 3;
 const WAIT_FOR_ABSENCE_STATES = new Set(["hidden", "detached"]);
 const MAX_SNAPSHOT_ITEMS = 5_000;
@@ -91,6 +99,17 @@ const TARGET_OPTION = Object.freeze({
   screenshot: [0, "target"],
   scroll: [0, "target"],
 });
+// Calls that do not operate the active tab, so they do not say which model is driving it.
+const UNTABBED_METHODS = new Set([
+  "tabs", "newTab", "switchTab", "closeTab", "sleep", "downloads", "previewFile", "exportFile", "setSessionName",
+  "resetContext", "cookies", "addCookies", "clearCookies", "storageState", "console", "network", "websockets",
+  "dialogs", "clearDiagnostics", "handleDialog", "mockRoute", "abortRoute", "modifyRoute", "unroute", "routes",
+  "setExtraHTTPHeaders", "setOffline", "setGeolocation", "grantPermissions", "clearPermissions",
+]);
+// Calls that load a new document in the active tab.
+const NAVIGATION_METHODS = new Set(["goto", "openLink", "reload", "back", "forward"]);
+// The host already admitted this allocation as part of a larger one.
+const GROWTH_COVERED = Object.freeze({ reserve() {}, settle() {} });
 // Input that a page may already have acted on; an error later in the script must not make an agent send it again.
 const INPUT_ACTIONS = new Set([
   "click", "dblclick", "fill", "type", "clear", "select", "check", "press", "dragAndDrop", "mouseClick", "setInputFiles",
@@ -1291,7 +1310,25 @@ export class CodeModeSession {
     return pages[idx] ? [{ pg: pages[idx], tabIndex: idx }] : [];
   }
 
-  async ensurePage({ method = "", tabArg, signal } = {}) {
+  // One allocation, one reservation: reserve() asks the host once, before anything is created, and
+  // throws memory_limit_reached. Sessions built without a host have no budget to ask.
+  #growthScope(kind) {
+    let release = null;
+    return {
+      reserve: (openPages) => {
+        release ??= this.session.reserveGrowth?.(kind, openPages <= (kind === "tab" ? 0 : 1)) ?? null;
+      },
+      settle: (ok) => {
+        // Only real success keeps settling headroom.
+        if (ok) release?.(true);
+        else release?.();
+        release = null;
+      },
+    };
+  }
+
+  // `growth` is the scope of a caller which also loads a document into the implicit first page.
+  async ensurePage({ method = "", tabArg, signal, growth = null } = {}) {
     const context = await this.ensureContext();
     this.#assertOperational(signal);
     if (!this.contextBound && typeof context.on === "function") {
@@ -1306,20 +1343,28 @@ export class CodeModeSession {
     if (method === "switchTab" || method === "closeTab") {
       stableTabTarget(this.session, context, pages, tabArg);
     }
+    // newTab creates its own page, so an implicit one here would be a second, blank tab.
     if (pages.length === 0 && (
       (!active.stale && !tabManagement) ||
-      (method === "switchTab" && parseTabIndex(tabArg) === 0) ||
-      (method === "newTab" && !active.stale)
+      (method === "switchTab" && parseTabIndex(tabArg) === 0)
     )) {
-      const page = await context.newPage();
-      this.#assertOperational(signal);
-      await applyViewportIfMissing(page);
-      this.#assertOperational(signal);
-      this.#bindPage(page);
-      pages = this.#openPages(context);
-      if (!pages.includes(page)) throw tabGone();
-      this.#setActivePage(context, page, pages);
-      active = resolveActiveTab(this.session, context, { pages });
+      const own = growth ? null : this.#growthScope("tab");
+      (growth ?? own).reserve(0);
+      let opened = false;
+      try {
+        const page = await context.newPage();
+        this.#assertOperational(signal);
+        await applyViewportIfMissing(page);
+        this.#assertOperational(signal);
+        this.#bindPage(page);
+        pages = this.#openPages(context);
+        if (!pages.includes(page)) throw tabGone();
+        this.#setActivePage(context, page, pages);
+        active = resolveActiveTab(this.session, context, { pages });
+        opened = true;
+      } finally {
+        own?.settle(opened);
+      }
     }
     this.activePageIndex = active.index;
     if (!active.page && !tabManagement) throw tabGone();
@@ -1333,22 +1378,33 @@ export class CodeModeSession {
       return { uploadHandles: handles, stagedCount: handles.length };
     }
     const realPaths = resolvedEntries.map((e) => e.remotePath);
-    const { page } = await this.ensurePage({ signal });
+    const { context, page } = await this.ensurePage({ signal });
     this.#assertOperational(signal);
+    // Journaled as a count; file names and paths stay out of it.
+    const attach = async (run) => {
+      const settle = await this.#beginLiveHooks("setInputFiles", [target ?? undefined, realPaths], {}, { context, page });
+      try {
+        this.#assertOperational(signal);
+        await run();
+      } catch (err) {
+        await settle("error");
+        throw err;
+      }
+      await settle("done");
+      return { attached: realPaths.length, uploadHandles: handles };
+    };
     if (target) {
       const loc = resolveTargetLocator(page, target);
       try {
-        await loc.setInputFiles(realPaths, { timeout: DEFAULT_ACTION_TIMEOUT_MS });
+        return await attach(() => loc.setInputFiles(realPaths, { timeout: DEFAULT_ACTION_TIMEOUT_MS }));
       } catch (err) {
         throw /strict mode violation/i.test(String(err?.message)) ? await this.#withMatches(err, "setInputFiles", [target], page, signal) : err;
       }
-      return { attached: realPaths.length, uploadHandles: handles };
     }
     if (this.pendingFileChooser && !this.pendingFileChooser.page.isClosed?.()) {
       const chooser = this.pendingFileChooser.chooser;
       this.pendingFileChooser = null;
-      await chooser.setFiles(realPaths);
-      return { attached: realPaths.length, uploadHandles: handles };
+      return await attach(() => chooser.setFiles(realPaths));
     }
     throw new StructuredError({
       layer: LAYERS.PLAYWRIGHT_MCP,
@@ -1379,7 +1435,7 @@ export class CodeModeSession {
     if (!this.journalBegin) return this.#dispatchOperation(method, args, execCtx);
     this.#assertOperational(execCtx.signal);
     let finish;
-    try { finish = this.journalBegin(method); } catch { /* best-effort journal */ }
+    try { finish = this.journalBegin(method === STEPS_WAIT_METHOD ? "text" : method); } catch { /* best-effort journal */ }
     try {
       const result = await this.#dispatchOperation(method, args, execCtx);
       try { finish?.(execCtx.signal?.aborted ? "unknown" : "returned"); } catch {}
@@ -1401,6 +1457,7 @@ export class CodeModeSession {
     this.previewActive = true;
     execCtx.reservedImages++;
     let isolated;
+    const growth = this.#growthScope("preview");
     try {
       const context = await this.ensureContext();
       this.#assertOperational(execCtx.signal);
@@ -1408,6 +1465,8 @@ export class CodeModeSession {
       const renderer = execCtx.previewRenderer;
       let page = renderer?.page;
       if (!page) {
+        // Never the session's first page, so the startup reservation does not cover it.
+        growth.reserve(Infinity);
         isolated = await context.browser().newContext({ offline: true, serviceWorkers: "block" });
         this.#assertOperational(execCtx.signal);
         if (renderer) renderer.context = isolated;
@@ -1443,28 +1502,60 @@ export class CodeModeSession {
       if (!bytes || bytes > 128 * 1024) throw Error("Thumbnail exceeds the preview budget");
       const index = execCtx.attachedImages.length;
       execCtx.attachedImages.push({ type: "image", mimeType: "image/jpeg", data });
+      growth.settle(true);
       return { kind: "image", name: entry.name, sizeBytes: entry.sizeBytes, index, width, height, bytes };
     } catch (err) {
       execCtx.reservedImages--;
       throw err;
     } finally {
+      growth.settle(false); // no-op once the preview succeeded
       if (isolated && isolated !== execCtx.previewRenderer?.context) await isolated.close().catch(() => {});
       this.previewActive = false;
     }
   }
 
+  // CONTRACT: compares like text() then trim(), never sends input, and reads one tab only: the clicked one, else the active one.
+  // INVARIANT: the window is 300ms plus the first five re-reads, so variable reads neither shrink it nor extend it forever.
+  async #waitForStepText([target, expected, clicked], execCtx) {
+    const { signal } = execCtx;
+    const { context, page, pages } = (clicked && execCtx.clickedTab) ||
+      await this.#raceAbort(this.ensurePage({ method: "text", signal }), signal);
+    const read = async () => {
+      this.#assertOperational(signal);
+      if (page.isClosed?.()) throw tabGone();
+      const text = await this.#dispatchWithCandidates("text", [target], execCtx, { context, page, pages, signal })
+        .catch((err) => { throw page.isClosed?.() ? tabGone() : err; });
+      this.#assertOperational(signal);
+      return text.trim();
+    };
+    let text = await read();
+    const start = performance.now();
+    let windowMs = STEP_WAIT_MS;
+    let rereads = 0;
+    for (let delay = STEP_POLL_MIN_MS; text !== expected && performance.now() - start < windowMs;
+      delay = Math.min(delay * 2, STEP_POLL_MAX_MS)) {
+      await this.#raceAbort(new Promise((resolve) => setTimeout(resolve, delay)), signal);
+      const readStart = performance.now();
+      text = await read();
+      if (rereads++ < STEP_WAIT_READS) windowMs += performance.now() - readStart;
+    }
+    return { matched: text === expected, text: text.slice(0, 120) };
+  }
+
   async #dispatchOperation(method, args, execCtx) {
     this.#assertOperational(execCtx.signal);
     if (method === "screenshot") validateScreenshotOptions(asObj(args[0]));
-    const detail = formatSafeActionDetail(method, args);
+    const shownMethod = method === STEPS_WAIT_METHOD ? "text" : method;
+    const detail = formatSafeActionDetail(shownMethod, args);
     const action = {
-      name: sanitizeLabel(method, 64),
+      name: sanitizeLabel(shownMethod, 64),
       ...(detail ? { detail } : {}),
       at: new Date().toISOString(),
     };
     this.session.lastAction = action;
     this.recordAction?.({ kind: "agent", ...action });
     this.session.activeStream?.notifyAgentAction?.(action);
+    if (method === STEPS_WAIT_METHOD) return this.#waitForStepText(args, execCtx);
 
     // Short-circuit metadata-only calls BEFORE ensurePage() so they never eagerly spawn Chromium.
     if (method === "previewFile" || method === "exportFile") {
@@ -1534,25 +1625,41 @@ export class CodeModeSession {
       if (!this.resetContextFn) {
         throw new Error("resetContext is not supported in this host configuration");
       }
-      if (this.tracingActive && this.session.context?.tracing) {
-        await this.session.context.tracing.stop().catch(() => {});
-        this.tracingActive = false;
-      }
       return await this.resetContextFn({
         timezoneId: nextTz,
         locale: nextLoc,
         ...extraCtxOpts,
-        flushDownloads: () => this.flushDownloads(),
+        // The host calls this only once it has admitted the reset, so a refused one keeps the trace.
+        flushDownloads: async () => {
+          if (this.tracingActive && this.session.context?.tracing) {
+            await this.session.context.tracing.stop().catch(() => {});
+            this.tracingActive = false;
+          }
+          await this.flushDownloads();
+        },
         onContextReplaced: () => this.#resetStateForNewContext(),
-        ensureInitialPage: () => this.ensurePage(),
+        ensureInitialPage: () => this.ensurePage({ growth: GROWTH_COVERED }),
       });
     }
 
+    const growth = NAVIGATION_METHODS.has(method) ? this.#growthScope("navigation") : null;
+    try {
+      const result = await this.#dispatchInTab(method, args, execCtx, growth);
+      growth?.settle(!result?.timedOut);
+      return result;
+    } finally {
+      growth?.settle(false); // no-op once settled
+    }
+  }
+
+  async #dispatchInTab(method, args, execCtx, growth) {
     const { context, page, pages } = await this.#raceAbort(
-      this.ensurePage({ method, tabArg: args[0], signal: execCtx.signal }),
+      // openLink reads the page before it loads anything, so an implicit page is billed as a tab.
+      this.ensurePage({ method, tabArg: args[0], signal: execCtx.signal, growth: method === "openLink" ? null : growth }),
       execCtx.signal
     );
     this.#assertOperational(execCtx.signal);
+    if (method === "click") execCtx.clickedTab = { context, page, pages };
     const signal = execCtx.signal;
     const stopPageLoad = () => {
       if(page.evaluate)observeRawOperation(page.evaluate(()=>window.stop()),signal).catch(()=>{});
@@ -1560,11 +1667,11 @@ export class CodeModeSession {
 
     const observeMode = observeModeOf(method, args);
     if (!observeMode) {
-      return this.#dispatchWithCandidates(method, args, execCtx, { context, page, pages, signal, stopPageLoad });
+      return this.#dispatchWithCandidates(method, args, execCtx, { context, page, pages, signal, stopPageLoad, growth });
     }
     const before = await this.#raceAbort(this.#observeBefore(method, context, page, pages, observeMode, signal), signal);
     try {
-      const result = await this.#dispatchWithCandidates(method, args, execCtx, { context, page, pages, signal, stopPageLoad });
+      const result = await this.#dispatchWithCandidates(method, args, execCtx, { context, page, pages, signal, stopPageLoad, growth });
       const observed = await this.#raceAbort(this.#observeAfter(context, page, before, observeMode, signal), signal);
       this.#assertOperational(signal);
       return { ...observed, ...result };
@@ -1578,14 +1685,25 @@ export class CodeModeSession {
       ? { label: `${method} ${method === "press" ? "" : summarizeTargetForHud(args[0])}`.trim(), state: "waiting" }
       : null;
     if (action) execCtx.actions.push(action);
+    let sent = false;
     const report = (state) => {
+      if (state === "sent") sent = true;
       if (action) action.state = state;
     };
+    const settle = await this.#beginLiveHooks(method, args, execCtx, pageCtx);
     try {
+      this.#assertOperational(pageCtx.signal); // the hooks awaited: never send input after an abort
       const result = await this.#raceAbort(this.#dispatchOnPage(method, args, execCtx, { ...pageCtx, report }), pageCtx.signal);
       report("done");
+      await settle(result?.timedOut ? "unknown" : "done", result);
       return result;
     } catch (err) {
+      if (pageCtx.signal?.aborted) void settle("unknown");
+      else {
+        const mayHaveRun = !inputRejected(method, err) &&
+          (sent || isLocatorTimeout(err) || err?.code === ERROR_CODES.RUN_CODE_TIMEOUT);
+        await settle(mayHaveRun ? "unknown" : "error");
+      }
       if (action?.state === "sent" && !pageCtx.signal?.aborted && inputRejected(method, err)) report("waiting");
       hideTypedText(err, method, args);
       if (/strict mode violation/i.test(String(err?.message))) {
@@ -1593,6 +1711,29 @@ export class CodeModeSession {
       }
       throw await this.#withCandidates(err, method, args, pageCtx.page, pageCtx.signal);
     }
+  }
+
+  // Live View: which model is on this tab, and what it did there. Never changes what the call returns.
+  async #beginLiveHooks(method, args, execCtx, { context, page }) {
+    let identity, finishModel, finishJournal;
+    try {
+      identity = tabIdentity(this.session, context, page);
+      finishModel = UNTABBED_METHODS.has(method) ? null : beginTabModel(this.session, identity, execCtx.modelId);
+      finishJournal = await beginSdkAction({
+        journal: this.session.liveJournal, identity, method, args, page,
+        locate: (target) => resolveTargetLocator(page, target),
+      });
+    } catch {
+      return async () => { finishModel?.(); };
+    }
+    return async (outcome, result) => {
+      // A tab the call opened or switched to is the one this model is now operating.
+      if ((method === "newTab" || method === "switchTab") && result?.tabId) {
+        beginTabModel(this.session, result, execCtx.modelId)();
+      }
+      finishModel?.();
+      await finishJournal(outcome, result);
+    };
   }
 
   // The call stays refused, because picking one match silently could be wrong, but the agent sees what it matched.
@@ -1704,7 +1845,7 @@ export class CodeModeSession {
     return (typeof page.viewportSize === "function" && page.viewportSize()) || DEFAULT_VIEWPORT;
   }
 
-  async #ariaEntries(root, { boxes = false, depth = 0, signal = null, timeout = DEFAULT_ACTION_TIMEOUT_MS } = {}) {
+  async #ariaEntries(root, { boxes = false, depth = 0, signal = null, timeout = DEFAULT_ACTION_TIMEOUT_MS, flags = true } = {}) {
     const tree = await root.ariaSnapshotJSON({
       mode: "ai",
       timeout,
@@ -1714,7 +1855,7 @@ export class CodeModeSession {
     });
     const entries = flattenAriaTree(tree);
     // ARIA snapshots omit native readonly. Resolve by ref, never by label or DOM order.
-    if (typeof root.page === "function" && timeout > CANDIDATE_PROBE_MS) {
+    if (flags && typeof root.page === "function" && timeout > CANDIDATE_PROBE_MS) {
       const controls = entries.filter(e => ["textbox", "searchbox", "combobox", "spinbutton"].includes(e.role)
         && !e.flags.includes("disabled")).slice(0, 32);
       await Promise.all(controls.map(async entry => {
@@ -1950,13 +2091,14 @@ export class CodeModeSession {
   }
 
   // report("sent") goes right before each call that sends input, so a failure can tell "never sent" from "may have run".
-  async #dispatchOnPage(method, args, execCtx, { context, page, pages, signal, stopPageLoad, report = () => {} }) {
+  async #dispatchOnPage(method, args, execCtx, { context, page, pages, signal, stopPageLoad, growth, report = () => {} }) {
     switch (method) {
       case "goto": {
         const opts = asObj(args[1]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
         const urlBefore = page.url();
         const deadline=Math.min(execCtx.deadline??Infinity,performance.now()+timeout);
+        growth?.reserve(pages.length);
         const nav = page.goto(String(args[0]), { waitUntil: opts.waitUntil || "domcontentloaded", timeout });
         const resp = await this.#navigateOrChallenge(page, nav, { signal, stopPageLoad, urlBefore, deadline });
         if (resp?.timedOut) return { ...resp, status: null };
@@ -1970,6 +2112,7 @@ export class CodeModeSession {
         const opts = asObj(args[0]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
         const deadline=Math.min(execCtx.deadline??Infinity,performance.now()+timeout);
+        growth?.reserve(pages.length);
         const nav = page.reload({ waitUntil: opts.waitUntil || "domcontentloaded", timeout });
         const resp = await this.#navigateOrChallenge(page, nav, { signal, stopPageLoad, deadline });
         if (resp?.timedOut) return resp;
@@ -2005,6 +2148,7 @@ export class CodeModeSession {
         const opts = asObj(args[0]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
         const waitUntil = VALID_WAIT_UNTIL.has(opts.waitUntil) ? opts.waitUntil : "domcontentloaded";
+        growth?.reserve(pages.length);
         await this.#raceAbort(page.goBack({ waitUntil, timeout }), signal, stopPageLoad);
         return { url: page.url() };
       }
@@ -2012,6 +2156,7 @@ export class CodeModeSession {
         const opts = asObj(args[0]);
         const timeout = clampNumber(opts.timeout, 500, DEFAULT_NAV_TIMEOUT_MS, DEFAULT_NAV_TIMEOUT_MS);
         const waitUntil = VALID_WAIT_UNTIL.has(opts.waitUntil) ? opts.waitUntil : "domcontentloaded";
+        growth?.reserve(pages.length);
         await this.#raceAbort(page.goForward({ waitUntil, timeout }), signal, stopPageLoad);
         return { url: page.url() };
       }
@@ -2056,7 +2201,7 @@ export class CodeModeSession {
         }
         const opts = asObj(args[1]);
         const root = scopeLocator(page, opts);
-        return findElements(await this.#ariaEntries(root, { signal }), revivePattern(query), {
+        return findElements(await this.#ariaEntries(root, { signal, flags: false }), revivePattern(query), {
           role: typeof opts.role === "string" ? opts.role : "",
           maxResults: opts.maxResults,
           offset: opts.offset,
@@ -2160,7 +2305,7 @@ export class CodeModeSession {
             : `No link matches "${goal.slice(0, 80)}". ${closest ? `Closest: ${closest}` : "No related links on this page"}`);
         }
         this.#assertOperational(signal);
-        const nav = await this.#dispatchOnPage("goto", [link.url, opts], execCtx, { context, page, pages, signal, stopPageLoad });
+        const nav = await this.#dispatchOnPage("goto", [link.url, opts], execCtx, { context, page, pages, signal, stopPageLoad, growth });
         const alternatives = others.slice(0, 3).map(({ text, url }) => ({ text, url }));
         return { ...nav, link, ...(alternatives.length ? { alternatives } : {}) };
       }
@@ -2907,35 +3052,43 @@ export class CodeModeSession {
       }
       case "newTab": {
         const [rawUrl] = args;
-        const next = await context.newPage();
-        this.#assertOperational(signal);
-        if (next.isClosed?.()) {
-          throw new StructuredError({
-            layer: LAYERS.BROWSER,
-            code: ERROR_CODES.MAX_PAGES_EXCEEDED,
-            message: "Unable to open new tab (MAX_PAGES_PER_SESSION limit reached)",
-            remediation: "Close unused tabs with browser.closeTab(index) before opening another tab",
-            httpStatus: 429,
-          });
-        }
-        // Open at the active tab's size so a resized session keeps its viewport across tabs.
-        const activeVp = typeof page?.viewportSize === "function" ? page.viewportSize() : null;
-        if (activeVp) {
-          await next.setViewportSize?.(activeVp).catch(() => {});
-        } else {
-          await applyViewportIfMissing(next);
-        }
-        this.#assertOperational(signal);
-        this.#bindPage(next);
-        if (rawUrl) {
-          await next.goto(String(rawUrl), { waitUntil: "domcontentloaded", timeout: DEFAULT_NAV_TIMEOUT_MS });
+        const tabGrowth = this.#growthScope("tab");
+        tabGrowth.reserve(pages.length);
+        let opened = false;
+        try {
+          const next = await context.newPage();
           this.#assertOperational(signal);
+          if (next.isClosed?.()) {
+            throw new StructuredError({
+              layer: LAYERS.BROWSER,
+              code: ERROR_CODES.MAX_PAGES_EXCEEDED,
+              message: "Unable to open new tab (MAX_PAGES_PER_SESSION limit reached)",
+              remediation: "Close unused tabs with browser.closeTab(index) before opening another tab",
+              httpStatus: 429,
+            });
+          }
+          // Open at the active tab's size so a resized session keeps its viewport across tabs.
+          const activeVp = typeof page?.viewportSize === "function" ? page.viewportSize() : null;
+          if (activeVp) {
+            await next.setViewportSize?.(activeVp).catch(() => {});
+          } else {
+            await applyViewportIfMissing(next);
+          }
+          this.#assertOperational(signal);
+          this.#bindPage(next);
+          if (rawUrl) {
+            await next.goto(String(rawUrl), { waitUntil: "domcontentloaded", timeout: DEFAULT_NAV_TIMEOUT_MS });
+            this.#assertOperational(signal);
+          }
+          const updatedPages = this.#openPages(context);
+          const idx = updatedPages.indexOf(next);
+          if (idx < 0) throw tabGone();
+          this.#setActivePage(context, next, updatedPages);
+          opened = true;
+          return { index: idx, ...tabIdentity(this.session, context, next), url: next.url() };
+        } finally {
+          tabGrowth.settle(opened);
         }
-        const updatedPages = this.#openPages(context);
-        const idx = updatedPages.indexOf(next);
-        if (idx < 0) throw tabGone();
-        this.#setActivePage(context, next, updatedPages);
-        return { index: idx, ...tabIdentity(this.session, context, next), url: next.url() };
       }
       case "switchTab": {
         const rawTab = args[0];

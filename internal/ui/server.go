@@ -837,7 +837,8 @@ func (s *Server) handleLiveAPI(w http.ResponseWriter, r *http.Request) {
 	} else if r.Method == http.MethodPost {
 		s.mu.Lock()
 		closing := s.closed || s.idleClosing
-		if !closing {
+		// The page refetches the journal on its own, so a read does not show that someone is there.
+		if !closing && !strings.HasPrefix(r.URL.Path, "/api/live/journal/") {
 			s.lastActivity = time.Now()
 		}
 		s.mu.Unlock()
@@ -1034,7 +1035,8 @@ func isLivePostRoute(p string) bool {
 		return true
 	}
 	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
-	if len(parts) == 4 && parts[0] == "api" && parts[1] == "live" && (parts[2] == "takeover" || parts[2] == "rename" || parts[2] == "close" || parts[2] == "upload") {
+	// journal-approve is deliberately absent: only the session creator's own `agbr mcp` sends it.
+	if len(parts) == 4 && parts[0] == "api" && parts[1] == "live" && (parts[2] == "takeover" || parts[2] == "rename" || parts[2] == "close" || parts[2] == "upload" || parts[2] == "journal" || parts[2] == "journal-access") {
 		seg := parts[3]
 		return seg != "" && seg != "." && seg != ".." && !strings.ContainsAny(seg, "/\\")
 	}

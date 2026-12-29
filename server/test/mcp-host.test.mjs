@@ -1002,6 +1002,7 @@ test("McpHost Round 2: timezone/locale query validation, browser.resetContext (s
       };
     },
     snapshot: () => ({ activeSessions: slotAcquireCount - slotReleaseCount, queuedSessions: 0, memoryWorkingSetPct: 10, effectiveMemoryPct: 10, shmPct: 5, filesFreeMiB: 4096 }),
+    reserveGrowth: () => () => {},
     close: () => {},
   };
 
@@ -1230,6 +1231,7 @@ test("McpHost applies server-wide defaultTimezoneId and defaultLocale and restor
   const admission = {
     acquireSlot: async () => () => {},
     snapshot: () => ({ activeSessions: 0, queuedSessions: 0, memoryWorkingSetPct: 10, effectiveMemoryPct: 10, shmPct: 5, filesFreeMiB: 4096 }),
+    reserveGrowth: () => () => {},
     close: () => {},
   };
   const acquiredOpts = [];
@@ -1435,4 +1437,99 @@ test("McpHost setTakeover keeps takeover.ready=false until in-flight calls drain
     admission.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("emergency eviction follows the admission ceiling of large containers and shields Takeover longer", async (t) => {
+  let snap;
+  const admission = { snapshot: () => snap };
+  const host = new McpHost({ admission, pool: {}, files: {}, toolMode: "code" });
+  t.after(() => host.close());
+  const idle = (takeover) => ({ id: "s", closed: false, inFlightCalls: new Set(), lastAgentActivityAt: 0,
+    takeover: { active: takeover }, activeStream: null });
+  host.closeSession = async (id) => { host.sessions.delete(id); };
+  const evicts = async (values, { takeover = false, ceiling, fallback } = {}) => {
+    admission.memoryAdmissionPct = fallback;
+    snap = { queuedSessions: 0, memoryWorkingSetPct: 0, effectiveMemoryPct: 0, shmPct: 0,
+      ...(ceiling === undefined ? {} : { thresholds: { memoryAdmissionPct: ceiling } }), ...values };
+    host.sessions.clear();
+    host.sessions.set("s", idle(takeover));
+    return (await host.enforceResourcePressure(Date.now())).evicted.length === 1;
+  };
+  const at = (memoryWorkingSetPct, options) => evicts({ memoryWorkingSetPct }, options);
+
+  // [ceiling, ordinary eviction threshold, Takeover eviction threshold]
+  for (const [ceiling, ordinary, held] of [[80, 90, 95], [90, 90, 95], [95, 95, 97.5], [96, 96, 98]]) {
+    assert.equal(await at(ordinary - 0.1, { ceiling }), false, `ceiling ${ceiling}: below ${ordinary}`);
+    assert.equal(await at(ordinary, { ceiling }), true, `ceiling ${ceiling}: at ${ordinary}`);
+    assert.equal(await at(held - 0.1, { ceiling, takeover: true }), false, `ceiling ${ceiling}: Takeover below ${held}`);
+    assert.equal(await at(held, { ceiling, takeover: true }), true, `ceiling ${ceiling}: Takeover at ${held}`);
+  }
+  for (const mem of [90, 95]) assert.equal(await at(mem, { ceiling: 96 }), false);
+  assert.equal(await at(97.5, { ceiling: 96, takeover: true }), false);
+
+  // Without a ceiling in the snapshot: the controller's own, then 90.
+  assert.equal(await at(95.9, { fallback: 96 }), false);
+  assert.equal(await at(96, { fallback: 96 }), true);
+  assert.equal(await at(89.9, {}), false);
+  assert.equal(await at(90, {}), true);
+
+  // SHM pressure and queued sessions keep their rules.
+  assert.equal(await evicts({ shmPct: 80 }, { ceiling: 96 }), true);
+  assert.equal(await evicts({ shmPct: 89 }, { ceiling: 96, takeover: true }), false);
+  assert.equal(await evicts({ shmPct: 90 }, { ceiling: 96, takeover: true }), true);
+  assert.equal(await evicts({ queuedSessions: 1, effectiveMemoryPct: 94 }, { ceiling: 95 }), false);
+  assert.equal(await evicts({ queuedSessions: 1, effectiveMemoryPct: 95 }, { ceiling: 95 }), true);
+});
+
+test("emergency eviction uses the exact byte budget of automatic sizing and guesses nothing from an invalid reading", async (t) => {
+  const GIB = 1024 ** 3;
+  let snap;
+  const host = new McpHost({ admission: { snapshot: () => snap }, pool: {}, files: {}, toolMode: "code" });
+  t.after(() => host.close());
+  host.closeSession = async (id) => { host.sessions.delete(id); };
+  const pressure = async (memoryBudget, { takeover = false, shmPct = 0, queuedSessions = 0, pct }) => {
+    snap = { memoryBudget, shmPct, queuedSessions, memoryWorkingSetPct: pct, effectiveMemoryPct: pct,
+      thresholds: { memoryAdmissionPct: 50 } };
+    host.sessions.clear();
+    host.sessions.set("s", { id: "s", closed: false, inFlightCalls: new Set(), lastAgentActivityAt: 0,
+      takeover: { active: takeover }, activeStream: { isHd: () => true, demoteFromHd: () => true } });
+    return host.enforceResourcePressure(Date.now());
+  };
+  // Percentages are display only with a byte budget, so each call gets ones which point the other way.
+  const check = async (expected, budget, options, label) => {
+    const out = await pressure(budget, { ...options, pct: expected ? 0 : 100 });
+    assert.equal(out.evicted.length === 1, expected, label);
+  };
+  const bytes = (limitBytes, ceilingBytes, workingSetBytes, effectiveBytes = workingSetBytes) =>
+    ({ limitBytes, ceilingBytes, workingSetBytes, effectiveBytes });
+
+  const anchors = [[3, 2.75], [7, 6.5], [14.5, 14], [30, 29], [62, 61], [94, 93], [254, 253]];
+  for (const [limit, ceiling] of anchors.map((pair) => pair.map((gib) => gib * GIB))) {
+    const mid = (limit + ceiling) / 2;
+    const label = `${limit / GIB} GiB`;
+    await check(false, bytes(limit, ceiling, ceiling - 1), {}, `${label}: 1 byte below the ceiling`);
+    await check(true, bytes(limit, ceiling, ceiling), {}, `${label}: at the ceiling`);
+    await check(false, bytes(limit, ceiling, mid - 1), { takeover: true }, `${label}: Takeover below midpoint`);
+    await check(true, bytes(limit, ceiling, mid), { takeover: true }, `${label}: Takeover at midpoint`);
+    const queued = { queuedSessions: 1 };
+    await check(false, bytes(limit, ceiling, 0, ceiling - 1), queued, `${label}: queued below the ceiling`);
+    await check(true, bytes(limit, ceiling, 0, ceiling), queued, `${label}: queued at the ceiling`);
+  }
+
+  // Sizes which are no multiple of a MiB, with a midpoint between two bytes.
+  const odd = 3 * GIB + 3;
+  const ceiling = 2816 * 1024 ** 2;
+  await check(false, bytes(odd, ceiling, Math.floor((odd + ceiling) / 2)), { takeover: true }, "under midpoint");
+  await check(true, bytes(odd, ceiling, Math.ceil((odd + ceiling) / 2)), { takeover: true }, "over midpoint");
+
+  for (const [name, budget] of [["low", bytes(odd, ceiling, 0)], ["invalid", null]]) {
+    await check(true, budget, { shmPct: 80 }, `${name}: SHM pressure`);
+    await check(false, budget, { shmPct: 89, takeover: true }, `${name}: Takeover under SHM 89`);
+    await check(true, budget, { shmPct: 90, takeover: true }, `${name}: Takeover under SHM 90`);
+  }
+
+  await check(false, null, {}, "invalid reading");
+  await check(false, null, { queuedSessions: 1 }, "invalid reading with a queue");
+  assert.equal((await pressure(null, { queuedSessions: 1, pct: 100 })).demotedHd, 1);
+  assert.equal((await pressure(null, { pct: 100 })).demotedHd, 0);
 });

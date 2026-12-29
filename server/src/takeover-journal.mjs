@@ -9,7 +9,7 @@ const SENSITIVE_FIELD_RE =
 const SENSITIVE_QUERY_KEY_RE =
   /(?:token|secret|auth|jwt|key|pass(?:word|wd)?|pwd|cred|session|sid|ticket|sig(?:nature)?|code|otp|nonce|csrf|xsrf|saml|bearer)/i;
 
-const SENSITIVE_VALUE_RE =
+export const SENSITIVE_VALUE_RE =
   /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|\bagbr_v\d+_[A-Za-z0-9_-]{8,}|\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{12,})/i;
 
 const INSPECT_TIMEOUT_MS = 150;

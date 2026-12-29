@@ -416,6 +416,7 @@ test("guest steps verify changes, stop on uncertainty and preserve the RPC budge
     dispatchRpc: async (method, args) => {
       calls.push(method);
       if (method === "text") return state;
+      if (method === "stepsWaitText") return { matched: state === args[1], text: state };
       if (method === "value") return "private";
       if (method === "click") state = "1";
       if (method === "screenshot") return { attached: true, index: 0 };
@@ -425,7 +426,7 @@ test("guest steps verify changes, stop on uncertainty and preserve the RPC budge
   try {
     const code = 'return browser.steps([["click","#add","#qty","1"],["fill","#q","private"]])';
     assert.deepEqual((await run(code)).result, { verified: 2 });
-    assert.deepEqual(calls, ["text", "click", "text", "fill", "value"]);
+    assert.deepEqual(calls, ["text", "click", "stepsWaitText", "fill", "value"]);
     calls.length = 0;
     await assert.rejects(run(code), /already/i);
     await assert.rejects(run('return browser.steps([["click","#add","#qty"," 1 "]])'), /already/i);
@@ -505,6 +506,204 @@ test("guest steps stop after a no-op, verify nested forms and return a compact c
       assert.equal(await page.frameLocator("iframe").locator("#q").inputValue(), "yes");
       assert.equal(await page.inputValue("#q"), "");
     } finally { await executor.close(); }
+  });
+});
+
+async function withSteps(t, fn) {
+  await withHarness(t, async ({ cm, execCtx, context }) => {
+    const page = context.pages()[0];
+    await page.setContent(`<button id="go">Go</button><output id="other">done</output><output id="status">idle</output>
+      <script>window.clicks = 0; window.plan = [0, " done "]; const label = document.querySelector("#status");
+      go.onclick = () => { clicks++; const [ms, text] = window.plan; if (text === null) return;
+        if (ms) setTimeout(() => label.textContent = text, ms); else label.textContent = text; };</script>`);
+    const executor = new CodeModeExecutor({ maxWorkers: 1 });
+    const methods = [];
+    const run = async (code, { hook, signal = execCtx.signal, ...opts } = {}) => {
+      methods.length = 0;
+      // One context per execution, as the server passes it.
+      const ctx = { ...execCtx, signal };
+      return executor.execute({
+        code, methods: SDK_METHODS, signal, ...opts,
+        dispatchRpc: (method, args) => {
+          methods.push(method);
+          const out = cm.dispatch(method, args, ctx);
+          hook?.(method, out);
+          return out;
+        },
+      });
+    };
+    const arrange = (ms, text) => page.evaluate(([ms, text]) => {
+      window.clicks = 0; window.plan = [ms, text]; document.querySelector("#status").textContent = "idle";
+    }, [ms, text]);
+    const clicks = () => page.evaluate(() => window.clicks);
+    try {
+      await fn({ run, arrange, clicks, methods, cm, page });
+    } finally {
+      await executor.close();
+    }
+  });
+}
+
+const VERIFIED_CLICK = 'return browser.steps([["click","#go","#status","done"]],{diff:true})';
+
+test("verified_steps_waits_for_exact_target_once", async (t) => {
+  await withSteps(t, async ({ run, arrange, clicks, methods }) => {
+    for (const delay of [0, 20, 200, 270]) {
+      await arrange(delay, " done ");
+      const out = await run(VERIFIED_CLICK, { maxOps: 3 })
+        .catch((err) => assert.fail(`delay ${delay}: ${err.message}`));
+      assert.deepEqual(out.result, { verified: 1, changes: [[1, "idle", "done"]] }, `delay ${delay}`);
+      assert.equal(await clicks(), 1, `delay ${delay}`);
+      assert.deepEqual(methods, ["text", "click", "stepsWaitText"], `delay ${delay}`);
+    }
+
+    // The same text elsewhere on the page, or in another case, is not the named target.
+    for (const text of [null, "Done", "done!"]) {
+      await arrange(0, text);
+      const started = performance.now();
+      await assert.rejects(run(VERIFIED_CLICK), /unverified; inspect before retrying/);
+      assert.ok(performance.now() - started >= 300, "the verification window must not shrink");
+      assert.equal(await clicks(), 1, "an unverified click is never sent again");
+    }
+
+    await arrange(0, "done");
+    await run(VERIFIED_CLICK);
+    await assert.rejects(run(VERIFIED_CLICK), /already satisfied; click withheld/);
+    assert.equal(await clicks(), 1);
+
+    const expected = await run('return browser.steps([["expect","#status","done"]])');
+    assert.equal(expected.result.verified, 1);
+    assert.equal(await clicks(), 1);
+  });
+});
+
+test("a step wait stops on cancel or Takeover without sending the click again", async (t) => {
+  await withSteps(t, async ({ run, arrange, clicks, cm }) => {
+    for (const stop of ["cancel", "takeover"]) {
+      await arrange(0, null);
+      const controller = new AbortController();
+      let wait, stoppedAt;
+      const hook = (method, out) => {
+        if (method !== "stepsWaitText") return;
+        wait = out.then(() => "resolved", () => performance.now() - stoppedAt);
+        setTimeout(() => {
+          stoppedAt = performance.now();
+          if (stop === "cancel") controller.abort();
+          else cm.session.takeover = { active: true };
+        }, 100);
+      };
+      try {
+        await assert.rejects(run(VERIFIED_CLICK, { hook, signal: controller.signal }));
+        const stoppedAfter = await wait;
+        assert.ok(typeof stoppedAfter === "number" && stoppedAfter < 100, `${stop}: ${stoppedAfter}`);
+      } finally {
+        cm.session.takeover = null;
+      }
+      assert.equal(await clicks(), 1, stop);
+    }
+  });
+});
+
+// Delays innerText per call. Call 1 is the read before the click, call 2 the first one after it.
+async function withReads(page, onRead, fn) {
+  const proto = Object.getPrototypeOf(page.locator("html"));
+  const { innerText } = proto;
+  const reads = { count: 0 };
+  proto.innerText = async function (...args) {
+    const n = ++reads.count;
+    const text = await innerText.apply(this, args);
+    await onRead(n);
+    return text;
+  };
+  try {
+    await fn(reads);
+  } finally {
+    proto.innerText = innerText;
+  }
+}
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("one slow read keeps the rest of the verification window", async (t) => {
+  await withSteps(t, async ({ run, arrange, clicks, page }) => {
+    await arrange(0, null);
+    await withReads(page, async (n) => {
+      if (n !== 3) return;
+      await pause(400);
+      setTimeout(() => page.evaluate(() => { document.querySelector("#status").textContent = "done"; }), 120);
+    }, async () => {
+      const out = await run(VERIFIED_CLICK);
+      assert.equal(out.result.verified, 1);
+    });
+    assert.equal(await clicks(), 1);
+  });
+});
+
+test("reads that keep getting slower still end the wait", async (t) => {
+  await withSteps(t, async ({ run, arrange, clicks, page }) => {
+    await arrange(0, null);
+    await withReads(page, (n) => (n > 2 ? pause(20 * 2 ** (n - 3)) : undefined), async (reads) => {
+      await assert.rejects(run(VERIFIED_CLICK, { timeoutMs: 8000 }), /unverified; inspect before retrying/);
+      assert.ok(reads.count <= 9, `reads: ${reads.count}`);
+    });
+    assert.equal(await clicks(), 1);
+  });
+});
+
+const POPUP_DOC = '<output id="status">done</output>';
+const OPEN_POPUP_THEN_VERIFY = `const popup = browser.waitForPopup();
+try { return await browser.steps([["click","#go","#status","done"]]) } finally { await popup }`;
+
+test("a tab selected during the wait never verifies the clicked step", async (t) => {
+  await withSteps(t, async ({ run, page }) => {
+    await page.evaluate((html) => {
+      go.onclick = () => window.open("").document.write(html);
+    }, POPUP_DOC);
+    await assert.rejects(run(OPEN_POPUP_THEN_VERIFY), /unverified; inspect before retrying/);
+  });
+});
+
+test("the clicked tab still verifies when another tab gets selected", async (t) => {
+  await withSteps(t, async ({ run, page }) => {
+    await page.evaluate(() => {
+      go.onclick = () => {
+        window.open("").document.write('<output id="status">idle</output>');
+        setTimeout(() => { document.querySelector("#status").textContent = "done"; }, 150);
+      };
+    });
+    assert.equal((await run(OPEN_POPUP_THEN_VERIFY)).result.verified, 1);
+  });
+});
+
+test("closing the clicked tab fails the wait instead of reading a sibling", async (t) => {
+  await withSteps(t, async ({ run, page }) => {
+    const sibling = await page.context().newPage();
+    await sibling.setContent(POPUP_DOC);
+    await page.bringToFront();
+    await page.evaluate(() => { go.onclick = () => {}; });
+    const hook = (method) => { if (method === "stepsWaitText") setTimeout(() => page.close(), 80); };
+    await assert.rejects(run(VERIFIED_CLICK, { hook }), /selected tab no longer exists/);
+  });
+});
+
+test("a read that returns during Takeover verifies nothing", async (t) => {
+  await withSteps(t, async ({ run, arrange, clicks, cm, page }) => {
+    await arrange(0, "done");
+    await withReads(page, (n) => { if (n === 2) cm.session.takeover = { active: true }; }, async () => {
+      await assert.rejects(run(VERIFIED_CLICK), /abort|Takeover/i);
+    });
+    cm.session.takeover = null;
+    assert.equal(await clicks(), 1);
+  });
+});
+
+test("the step wait is private to browser.steps", async (t) => {
+  await withSteps(t, async ({ run, page }) => {
+    assert.ok(!SDK_METHODS.includes("stepsWaitText"));
+    const out = await run('return [typeof browser.stepsWaitText, typeof waitText, typeof globalThis.waitText, typeof browser.steps]');
+    assert.deepEqual(out.result, ["undefined", "undefined", "undefined", "function"]);
+    await page.evaluate(() => { document.querySelector("#status").textContent = "Ready"; });
+    const byRole = await run('return browser.steps([["expect",{role:"status",name:/^$/,nth:1},"Ready"]])');
+    assert.equal(byRole.result.verified, 1, "RegExp targets stay usable in steps");
   });
 });
 

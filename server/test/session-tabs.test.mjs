@@ -7,6 +7,54 @@ import { EventEmitter } from "node:events";
 import { CodeModeSession, SDK_METHODS } from "../src/codemode/sdk.mjs";
 import { CodeModeExecutor } from "../src/codemode/executor.mjs";
 import { acquireExecuteLease, executeLeaseHeld, waitForExecuteLeaseIdle, captureHumanWrite } from "../src/codemode/writer-lease.mjs";
+import { beginTabModel, declaredModelId, tabIdentity, tabModel } from "../src/session-tabs.mjs";
+
+test("declared_model_follows_actual_tab: stable tab identity, late finishes and closed tabs", async () => {
+  const { context, session, all } = fixture(["a", "b"]);
+  const [a, b] = all;
+  const ida = tabIdentity(session, context, a);
+  const idb = tabIdentity(session, context, b);
+  assert.deepEqual(tabModel(session, ida), { modelId: null, running: 0, state: "none" });
+
+  const firstA = beginTabModel(session, ida, "model-one");
+  const onB = beginTabModel(session, idb, "model-two");
+  assert.deepEqual(tabModel(session, ida), { modelId: "model-one", running: 1, state: "running" });
+  onB();
+  const secondA = beginTabModel(session, ida, "model-three");
+  assert.deepEqual(tabModel(session, ida), { modelId: "model-three", running: 2, state: "running" });
+  secondA();
+  firstA(); // A late finish of the older action must not overwrite the newer one.
+  firstA();
+  assert.deepEqual(tabModel(session, ida), { modelId: "model-three", running: 0, state: "last" });
+  assert.deepEqual(tabModel(session, idb), { modelId: "model-two", running: 0, state: "last" });
+
+  // Reordering and closing B keeps A's identity; a popup never inherits a model.
+  await b.close();
+  assert.equal(tabModel(session, tabIdentity(session, context, a)).modelId, "model-three");
+  const popup = beginTabModel(session, ida, null);
+  popup();
+  assert.deepEqual(tabModel(session, ida), { modelId: null, running: 0, state: "last" });
+});
+
+test("declared model IDs are optional, strictly shaped and never conflicting", () => {
+  const meta = id => ({ _meta: { "agbr-kit/model-id": id } });
+  assert.equal(declaredModelId({ arguments: { code: "x" } }), null);
+  assert.equal(declaredModelId({ arguments: { model_id: "" } }), null);
+  assert.equal(declaredModelId({ arguments: { model_id: "vendor/model-1.5:latest@v2+x" } }), "vendor/model-1.5:latest@v2+x");
+  assert.equal(declaredModelId({ arguments: {}, ...meta("m-1") }), "m-1");
+  assert.equal(declaredModelId({ arguments: { model_id: "m-1" }, ...meta("m-1") }), "m-1");
+  for (const params of [
+    { arguments: { model_id: "m-1" }, ...meta("m-2") },
+    { arguments: { model_id: "x".repeat(129) } },
+    { arguments: { model_id: "two words" } },
+    { arguments: { model_id: "<img>" } },
+    { arguments: { model_id: 5 } },
+    meta({}),
+  ]) {
+    assert.throws(() => declaredModelId(params), error => error.code === "tool_execution_failed", JSON.stringify(params));
+  }
+  assert.equal(declaredModelId({ arguments: { model_id: "x".repeat(128) } }).length, 128);
+});
 
 const gone = error => error.code === "tab_gone";
 const busy = error => error.code === "session_busy";

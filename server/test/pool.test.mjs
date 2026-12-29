@@ -660,6 +660,142 @@ test("Real Chromium integration: native HttpsUpgrades attempts CONNECT :443 and 
   }
 });
 
+// One context per worker, so every extra session is a surplus Chromium once released.
+function trimmingPool(options = {}) {
+  const state = { pct: 10, launches: 0, closed: [], contextGate: null };
+  const pool = new WorkerPool({
+    warmWorkers: 1,
+    maxWorkers: 3,
+    targetSessionsPerWorker: 1,
+    shmReapIntervalMs: 0,
+    idleTrimMs: 40,
+    getWorkingSetPct: () => state.pct,
+    launchBrowser: async () => {
+      const id = ++state.launches;
+      const browser = new EventEmitter();
+      browser.isConnected = () => true;
+      browser.close = async () => {
+        state.closed.push(id);
+      };
+      browser.newContext = async () => {
+        if (state.contextGate) await state.contextGate;
+        const ctx = new EventEmitter();
+        ctx.pages = () => [];
+        ctx.close = async () => {};
+        return ctx;
+      };
+      return browser;
+    },
+    ...options,
+  });
+  return { pool, state };
+}
+
+async function waitMs(ms) {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test("surplus empty workers are trimmed after a grace period, keeping the warm floor", async () => {
+  const { pool, state } = trimmingPool();
+  try {
+    const handles = await Promise.all([1, 2, 3].map(() => pool.acquireContext()));
+    await Promise.all(handles.map((h) => h.release()));
+    assert.equal(state.closed.length, 0, "a short idle gap keeps the workers");
+    await waitMs(120);
+    assert.equal(state.closed.length, 2);
+    assert.equal(pool.stats().total, 1);
+    assert.equal(state.launches, 3, "trimming must not spawn replacements");
+  } finally {
+    await pool.close();
+  }
+});
+
+test("high memory pressure trims surplus empty workers at once, sparing busy ones", async () => {
+  const { pool, state } = trimmingPool({ idleTrimMs: 60_000 });
+  try {
+    const [busy, first, second] = await Promise.all([1, 2, 3].map(() => pool.acquireContext()));
+    state.pct = 75;
+    await Promise.all([first.release(), second.release()]);
+    assert.equal(state.closed.length, 2);
+    assert.ok(!state.closed.includes(busy.workerIndex + 1));
+    assert.equal(pool.stats().total, 1);
+    await busy.release();
+    assert.equal(pool.stats().total, 1, "the last worker is the warm floor");
+    assert.equal(state.launches, 3);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("a worker with a pending context survives both the grace timer and pressure", async () => {
+  const { pool, state } = trimmingPool({ maxWorkers: 2, idleTrimMs: 20 });
+  try {
+    const [a, b] = await Promise.all([pool.acquireContext(), pool.acquireContext()]);
+    await a.release();
+    let openGate;
+    state.contextGate = new Promise((resolve) => {
+      openGate = resolve;
+    });
+    const pending = pool.acquireContext();
+    await waitMs(60);
+    state.pct = 75;
+    await b.release();
+    assert.equal(pool.stats().total, 1, "only the released, unused worker goes");
+    openGate();
+    const handle = await pending;
+    assert.ok(!state.closed.includes(handle.workerIndex + 1));
+    await handle.release();
+  } finally {
+    await pool.close();
+  }
+});
+
+test("reuse during the grace period restarts it, and close() cancels pending trims", async () => {
+  const { pool, state } = trimmingPool({ warmWorkers: 0, maxWorkers: 1, idleTrimMs: 300 });
+  const first = await pool.acquireContext();
+  await first.release();
+  await waitMs(180);
+  const second = await pool.acquireContext();
+  await second.release();
+  await waitMs(180);
+  assert.equal(state.closed.length, 0);
+  assert.equal(state.launches, 1);
+  await pool.close();
+  await waitMs(350);
+  assert.deepEqual(state.closed, [1], "closed once by close(), never again by the timer");
+});
+
+test("no idle timer is armed for a busy, draining, closed or shutting-down worker", async () => {
+  const { pool } = trimmingPool({ warmWorkers: 0, maxWorkers: 1, targetSessionsPerWorker: 2 });
+  const busy = await pool.acquireContext();
+  const other = await pool.acquireContext();
+  const [drained] = pool.workers;
+  await busy.release();
+  assert.equal(drained.idleTimer, null, "still serving another context");
+  await pool.drainIdleWorkers();
+  await other.release();
+  assert.equal(drained.idleTimer, null, "drained and closed on release");
+
+  const last = await pool.acquireContext();
+  const [shutDown] = pool.workers;
+  await pool.close();
+  await last.release();
+  assert.equal(shutDown.idleTimer, null, "release after close() arms nothing");
+});
+
+test("a failed context on a surplus worker still leaves it eligible for trimming", async () => {
+  const { pool, state } = trimmingPool({ warmWorkers: 0, maxWorkers: 1, idleTrimMs: 20 });
+  try {
+    state.contextGate = Promise.reject(new Error("newContext boom"));
+    state.contextGate.catch(() => {});
+    await assert.rejects(() => pool.acquireContext(), /newContext boom/);
+    await waitMs(60);
+    assert.equal(pool.stats().total, 0);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("acquireContext defaults to a 24-inch desktop viewport (1920x1080); an explicit viewport still wins", async () => {
   const seen = [];
   const pool = new WorkerPool({

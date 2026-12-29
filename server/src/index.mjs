@@ -13,7 +13,7 @@ import { ERROR_CODES, LAYERS, StructuredError, sendJson, sendJsonResponse, sendS
 import { FileStagingStore } from "./files.mjs";
 import { McpHost } from "./mcp-host.mjs";
 import { captureHumanWrite } from "./codemode/writer-lease.mjs";
-import { resolveActiveTab, tabIdentity } from "./session-tabs.mjs";
+import { resolveActiveTab, tabIdentity, tabModel } from "./session-tabs.mjs";
 import { LoopbackTrustStore } from "./nss.mjs";
 import { WorkerPool } from "./pool.mjs";
 import { acceptWebSocket, attachSessionStream } from "./stream.mjs";
@@ -537,6 +537,38 @@ export function createBrowserServer(options = {}) {
       return;
     }
 
+    // Live View journal. The tunnel ID is set by the gateway only; it is what tells the session
+    // owner's connection apart from everyone else holding the same key. Nothing here is logged.
+    const journalMatch = pathname.match(/^\/api\/live\/(journal|journal-access)\/([^/]+)$/);
+    if (req.method === "POST" && (journalMatch || pathname === "/api/live/journal-approve")) {
+      const body = (await readJsonBody(req, { maxBytes: 4 * 1024, emptyValue: {} })) || {};
+      const tunnelId = String(req.headers["x-agbr-tunnel-id"] || "").trim();
+      const badRequest = (message) => new StructuredError({
+        layer: LAYERS.PLAYWRIGHT_MCP, code: ERROR_CODES.TOOL_EXECUTION_FAILED, message, httpStatus: 400,
+      });
+      let payload;
+      if (!journalMatch) {
+        payload = mcpHost.approveJournalAccess(body.code, clientId, tunnelId, body.confirm === true);
+      } else {
+        const sessionId = decodePathSegment(journalMatch[2]);
+        if (journalMatch[1] === "journal") {
+          if (body.cursor != null && !(Number.isInteger(body.cursor) && body.cursor > 0)) {
+            throw badRequest("Journal cursor must be a positive integer");
+          }
+          payload = mcpHost.readLiveJournal(sessionId, clientId, tunnelId, body);
+        } else if (body.action === "request") {
+          payload = mcpHost.requestJournalAccess(sessionId, clientId, tunnelId);
+        } else if (body.action === "revoke") {
+          mcpHost.revokeJournalAccess(sessionId, clientId, body.ticket);
+          payload = { ok: true };
+        } else {
+          throw badRequest("Journal access action must be request or revoke");
+        }
+      }
+      sendJsonResponse(res, { statusCode: 200, payload, headers: { "Cache-Control": "no-store" } });
+      return;
+    }
+
     sendJson(
       res,
       404,
@@ -675,7 +707,10 @@ export function createBrowserServer(options = {}) {
       initialPageIndex,
       isTakeoverHeld: (vid) => Boolean(session.takeover.active && session.takeover.ready && session.takeover.viewerId === vid),
       captureWrite: (page) => captureHumanWrite(session, viewerId, page, () => session.activeStream?.getActivePage?.() ?? null),
-      describeTab: (page) => tabIdentity(session, session.context, page),
+      describeTab: (page) => {
+        const identity = tabIdentity(session, session.context, page);
+        return { ...identity, model: tabModel(session, identity) };
+      },
       onTakeoverControl: (active, vid) => mcpHost.setTakeover(session.id, clientId, { active, viewerId: vid }),
       onInputActivity: () => {
         const now = Date.now();
@@ -688,6 +723,7 @@ export function createBrowserServer(options = {}) {
           ? session.takeover.journal
           : null,
       getActionHistory: () => session.actionHistory || [],
+      reserveGrowth: (kind, initial) => session.reserveGrowth?.(kind, initial),
       onDispose: () => {
         disposed = true;
         // Both are null when the stream disposes during attach; the viewer's Takeover still has to end.

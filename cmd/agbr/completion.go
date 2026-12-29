@@ -47,7 +47,7 @@ _agbr_completions() {
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
 
-  local top_cmds="setup start stop restart status logs upgrade destroy keys config backup restore support-bundle mcp mcp-config init profile sessions ui vpn doctor completion version help"
+  local top_cmds="setup start stop restart status logs upgrade destroy keys config backup restore support-bundle mcp mcp-config init profile sessions ui journal vpn doctor completion version help"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${top_cmds}" -- "${cur}") )
     return 0
@@ -65,6 +65,9 @@ _agbr_completions() {
       ;;
     sessions)
       [[ ${COMP_CWORD} -eq 2 ]] && COMPREPLY=( $(compgen -W "list close rename" -- "${cur}") )
+      ;;
+    journal)
+      [[ ${COMP_CWORD} -eq 2 ]] && COMPREPLY=( $(compgen -W "approve" -- "${cur}") )
       ;;
     vpn)
       [[ ${COMP_CWORD} -eq 2 ]] && COMPREPLY=( $(compgen -W "add remove list test" -- "${cur}") )
@@ -100,6 +103,7 @@ _agbr() {
     'profile:Manage ~/.agbr/profiles.json profiles'
     'sessions:List, rename, or close live browser sessions'
     'ui:Open local Live View & Takeover console'
+    'journal:Approve a Live View to see typed values'
     'vpn:Manage and test Mode B routing rules'
     'doctor:Verify transport, auth, health, and test URL'
     'completion:Generate shell completion scripts'
@@ -114,6 +118,7 @@ _agbr() {
     config) _values 'config subcommand' get set list ;;
     profile) _values 'profile subcommand' list use show remove rename ;;
     sessions) _values 'sessions subcommand' list close rename ;;
+    journal) _values 'journal subcommand' approve ;;
     vpn) _values 'vpn subcommand' add remove list test ;;
     completion) _values 'shell' bash zsh fish powershell ;;
   esac
@@ -122,12 +127,13 @@ compdef _agbr agbr
 `
 
 const fishCompletionScript = `# fish completion for agbr
-set -l top_cmds setup start stop restart status logs upgrade destroy keys config backup restore support-bundle mcp mcp-config init profile sessions ui vpn doctor completion version help
+set -l top_cmds setup start stop restart status logs upgrade destroy keys config backup restore support-bundle mcp mcp-config init profile sessions ui journal vpn doctor completion version help
 complete -c agbr -f -n "not __fish_seen_subcommand_from $top_cmds" -a "$top_cmds"
 complete -c agbr -f -n "__fish_seen_subcommand_from keys" -a "create list rotate revoke"
 complete -c agbr -f -n "__fish_seen_subcommand_from config" -a "get set list"
 complete -c agbr -f -n "__fish_seen_subcommand_from profile" -a "list use show remove rename"
 complete -c agbr -f -n "__fish_seen_subcommand_from sessions" -a "list close rename"
+complete -c agbr -f -n "__fish_seen_subcommand_from journal" -a "approve"
 complete -c agbr -f -n "__fish_seen_subcommand_from vpn" -a "add remove list test"
 complete -c agbr -f -n "__fish_seen_subcommand_from completion" -a "bash zsh fish powershell"
 `
@@ -136,12 +142,13 @@ const powershellCompletionScript = `# PowerShell completion for agbr
 Register-ArgumentCompleter -Native -CommandName agbr -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
   $tokens = $commandAst.CommandElements | ForEach-Object { $_.Extent.Text }
-  $top = @('setup','start','stop','restart','status','logs','upgrade','destroy','keys','config','backup','restore','support-bundle','mcp','mcp-config','init','profile','sessions','ui','vpn','doctor','completion','version','help')
+  $top = @('setup','start','stop','restart','status','logs','upgrade','destroy','keys','config','backup','restore','support-bundle','mcp','mcp-config','init','profile','sessions','ui','journal','vpn','doctor','completion','version','help')
   $sub = @{
     'keys' = @('create','list','rotate','revoke')
     'config' = @('get','set','list')
     'profile' = @('list','use','show','remove','rename')
     'sessions' = @('list','close','rename')
+    'journal' = @('approve')
     'vpn' = @('add','remove','list','test')
     'completion' = @('bash','zsh','fish','powershell')
   }

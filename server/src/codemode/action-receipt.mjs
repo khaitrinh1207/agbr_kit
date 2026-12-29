@@ -9,7 +9,9 @@ export function trackActionReceipt(dispatch, allowedMethods, signal) {
   return {
     async dispatch(method, args) {
       const id = ++ordinal;
-      uncertain.set(id, allowedMethods.includes(method) ? method : "unknown");
+      // browser.steps() waits through a private RPC; for the caller it is a read of text.
+      const known = allowedMethods.includes(method) ? method : "unknown";
+      uncertain.set(id, method === "stepsWaitText" ? "text" : known);
       const out = await dispatch(method, args);
       if (!signal?.aborted) { uncertain.delete(id); completedOps++; }
       return out;

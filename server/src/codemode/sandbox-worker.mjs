@@ -27,9 +27,9 @@ function loadQuickJsModule() {
 const MAX_REGEXP_SOURCE_LEN = 512;
 const MAX_ARG_DEPTH = 32;
 
-// Serialized into QuickJS. Each operation uses the regular guest RPC bridge,
-// including its cancellation, action receipts and per-call limits.
-async function steps(plan, { diff = false } = {}) {
+// Serialized into QuickJS. Each operation uses the regular guest RPC bridge, including cancellation and per-call limits.
+// INVARIANT: waitText is closed over, never set on browser or globalThis, so guest code cannot call it.
+async function steps(waitText, plan, { diff = false } = {}) {
   if (!Array.isArray(plan) || !plan.length || plan.length > 32) throw Error("Expected 1 to 32 steps");
   const target = t => typeof t === "string" ? Boolean(t.trim()) : t && typeof t === "object" && !Array.isArray(t);
   for (let i = 0; i < plan.length; i++) {
@@ -64,14 +64,9 @@ async function steps(plan, { diff = false } = {}) {
         if (before === expected) throw Error("Step " + n + " already satisfied; click withheld");
         await browser.click(to);
       }
-      let after;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        if (attempt) await browser.sleep(60);
-        after = (await browser.text(status)).trim();
-        if (after === expected) break;
-      }
-      if (after !== expected) throw Error("Step " + n + " unverified; inspect before retrying");
-      if (click && diff) result.changes.push([n, before.slice(0, 120), after.slice(0, 120)]);
+      const after = await waitText(status, expected, click);
+      if (!after.matched) throw Error("Step " + n + " unverified; inspect before retrying");
+      if (click && diff) result.changes.push([n, before.slice(0, 120), after.text]);
     } else if (op === "select") {
       await browser.select(to, arg);
       if (await browser.value(to) !== arg) throw Error("Step " + n + " unverified");
@@ -87,7 +82,9 @@ async function steps(plan, { diff = false } = {}) {
   return result;
 }
 
-const installSteps = "browser.steps = " + steps.toString() + ";";
+const INSTALL_STEPS_SOURCE = "(function (waitText) { const run = " + steps.toString() +
+  "; browser.steps = (plan, opts) => run(waitText, plan, opts); })";
+const STEPS_WAIT_METHOD = "stepsWaitText";
 
 const GUEST_ARG_SERIALIZER_SOURCE = `((hrefOf) => {
   const jsonStringify = JSON.stringify;
@@ -210,7 +207,7 @@ const GUEST_ARG_SERIALIZER_SOURCE = `((hrefOf) => {
     "screenshot", "click", "dblclick", "fill", "type", "clear", "focus",
     "select", "check", "hover", "scroll", "setInputFiles", "waitFor",
     "waitForURL", "waitForResponse", "waitForText", "saveResponseBody",
-    "clearCookies", "mockRoute", "abortRoute", "modifyRoute", "unroute", "network"
+    "clearCookies", "mockRoute", "abortRoute", "modifyRoute", "unroute", "network", "stepsWaitText"
   ];
   for (let i = 0; i < patternArg0.length; i += 1) {
     PATTERN_ARG_INDICES[patternArg0[i]] = [0];
@@ -700,9 +697,9 @@ async function runExecution(msg) {
 
   // Install JSON + eval(fn)/RegExp async RPC bindings on global `browser`.
   const browserObj = trackHandle(vm.newObject());
-  for (const methodName of methods) {
+  const newRpcFunction = (methodName) => {
     const methodNameHandle = trackHandle(vm.newString(methodName));
-    const rpcFn = trackHandle(
+    return trackHandle(
       vm.newFunction(methodName, (...argHandles) => {
         if (finished) {
           throw new Error("Execution already terminated");
@@ -744,9 +741,15 @@ async function runExecution(msg) {
         return deferred.handle;
       })
     );
-    vm.setProp(browserObj, methodName, rpcFn);
+  };
+  for (const methodName of methods) {
+    vm.setProp(browserObj, methodName, newRpcFunction(methodName));
   }
   vm.setProp(vm.global, "browser", browserObj);
+  if (!evalFactory(INSTALL_STEPS_SOURCE, "agbr-steps.js", newRpcFunction(STEPS_WAIT_METHOD))) {
+    finishError("Failed initializing browser.steps", "tool_execution_failed", true);
+    return;
+  }
 
   // Completion callbacks passed as private closure args (never exposed on vm.global).
   const onResolveFn = trackHandle(
@@ -828,7 +831,7 @@ async function runExecution(msg) {
     },
   };
 
-  const runnerSource = `(function(__res, __rej) { ${installSteps} Promise.resolve().then(() => ${wrapUserCode(code)}).then(__res, __rej); })`;
+  const runnerSource = `(function(__res, __rej) { Promise.resolve().then(() => ${wrapUserCode(code)}).then(__res, __rej); })`;
   beginSlice();
   let evalRes;
   let invokeErr = null;

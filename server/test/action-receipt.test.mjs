@@ -8,6 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { CodeModeExecutor } from "../src/codemode/executor.mjs";
 import { createCodeModeServer } from "../src/codemode/server.mjs";
+import { trackActionReceipt } from "../src/codemode/action-receipt.mjs";
+import { SDK_METHODS } from "../src/codemode/sdk.mjs";
 import { McpHost } from "../src/mcp-host.mjs";
 import { FileStagingStore } from "../src/files.mjs";
 import { AdmissionController } from "../src/admission.mjs";
@@ -81,6 +83,27 @@ test("rejection and parallel caught failures have method-only unknown ordinals",
   const big=await call('await Promise.allSettled(Array.from({length:7},()=>browser.click("#a")));throw Error("stop")',{actionReceipt:true});
   assert.equal(big.actionReceipt.unknownOps,7);assert.equal(big.actionReceipt.uncertain.length,4);
   assert.ok(Buffer.byteLength(JSON.stringify(big.actionReceipt))<400);
+});
+test("the private step wait is receipted as text and dispatched unchanged",async()=>{
+  const seen=[];
+  const receipt=trackActionReceipt((method,args)=>{seen.push([method,args]);return Promise.reject(Error(secret));},SDK_METHODS,null);
+  const args=[`#${secret}`,secret,true];
+  for(const method of ["stepsWaitText","constructor",secret]) await assert.rejects(receipt.dispatch(method,args));
+  assert.deepEqual(seen.map(([method])=>method),["stepsWaitText","constructor",secret]);
+  assert.equal(seen[0][1],args);
+  assert.deepEqual(receipt.snapshot().uncertain.map(x=>x.method),["text","unknown","unknown"]);
+  assert.ok(!JSON.stringify(receipt.snapshot()).includes(secret));
+});
+test("a timeout inside a step wait reports one unknown text read without the expected text",async t=>{
+  const fx=fixture();let reads=0;const click=fx.page.locator().click;
+  fx.page.locator=()=>({click,innerText:()=>++reads>2?new Promise(()=>{}):Promise.resolve("idle")});
+  const {call}=direct(t,fx);
+  await call("return 42;");
+  const out=await call(`return browser.steps([["click","#go","#status","${secret}"]])`,{timeoutMs:1000,actionReceipt:true});
+  assert.equal(out.code,"run_code_timeout");
+  assert.deepEqual(out.actionReceipt.uncertain,[{ordinal:3,method:"text",state:"unknown"}]);
+  assert.equal(out.actionReceipt.completedOps,2);
+  assert.ok(!JSON.stringify(out).includes(secret));assert.equal(fx.count(),1);
 });
 test("default diagnostics and successful result have no receipt",async t=>{
   const {call}=direct(t,fixture());

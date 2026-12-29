@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -153,6 +154,14 @@ func RunSetup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 		fmt.Fprintln(stdout, "[setup] Rootless Docker detected; configuring agbr-gateway with AGBR_GATEWAY_UID=0 (mapped to your unprivileged host user).")
 	}
 
+	existingEnv := readEnvFile(filepath.Join(stateDir, ".env"))
+	// A re-run keeps the stored browser ceiling unless --ram-mib replaces it.
+	if opts.RAMCeilingMiB == 0 {
+		if opts.RAMCeilingMiB, err = storedRAMCeilingMiB(existingEnv["BROWSER_MEM_LIMIT"], hostRAM); err != nil {
+			return nil, err
+		}
+	}
+
 	resolved, err := resolveSetupConfig(hostRAM, opts, prompter{in: bufio.NewReader(stdin), out: stdout})
 	if err != nil {
 		return nil, err
@@ -164,7 +173,6 @@ func RunSetup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 		}
 	}
 
-	existingEnv := readEnvFile(filepath.Join(stateDir, ".env"))
 	if err := RenderStateDir(RenderOptions{
 		StateDir:              stateDir,
 		GatewayUID:            gatewayUID,
@@ -309,6 +317,46 @@ func resolveSetupConfig(hostRAM int64, opts SetupOptions, p prompter) (resolvedS
 		return resolvedSetupConfig{}, err
 	}
 	return resolvedSetupConfig{Port: port, Sizing: sizing, TTLMin: ttlMin, KeyLabel: keyLabel}, nil
+}
+
+// storedRAMCeilingMiB validates a previously rendered BROWSER_MEM_LIMIT. An unset value returns 0
+// so that auto sizing applies. Errors never include the stored value.
+func storedRAMCeilingMiB(raw string, hostRAM int64) (int, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	size, ok := parseByteSize(raw)
+	mib := int(size >> 20)
+	maxMiB := int(hostRAM - HostReserveRAMMiB)
+	const hint = "pass --ram-mib to replace it"
+	switch {
+	case !ok:
+		return 0, fmt.Errorf("stored BROWSER_MEM_LIMIT is not a whole byte size such as 4096m or 4g; %s", hint)
+	case mib >= MinBrowserMemMiB && size%(1<<20) != 0:
+		return 0, fmt.Errorf("stored BROWSER_MEM_LIMIT is not a whole number of MiB; %s", hint)
+	case mib < MinBrowserMemMiB:
+		return 0, fmt.Errorf("stored BROWSER_MEM_LIMIT is below minimum %d MiB; %s", MinBrowserMemMiB, hint)
+	case mib > maxMiB:
+		return 0, fmt.Errorf("stored BROWSER_MEM_LIMIT exceeds maximum %d MiB after reserving %d MiB for the host; %s", maxMiB, HostReserveRAMMiB, hint)
+	}
+	return mib, nil
+}
+
+// parseByteSize converts an integer Docker byte size (bytes, k, m or g with an optional b) to bytes.
+func parseByteSize(raw string) (uint64, bool) {
+	digits := strings.TrimSuffix(strings.ToLower(raw), "b")
+	shift := 0
+	for suffix, bits := range map[string]int{"k": 10, "m": 20, "g": 30} {
+		if rest, found := strings.CutSuffix(digits, suffix); found {
+			digits, shift = rest, bits
+			break
+		}
+	}
+	n, err := strconv.ParseUint(digits, 10, 63)
+	if err != nil || n > math.MaxInt64>>shift {
+		return 0, false
+	}
+	return n << shift, true
 }
 
 // DetectLegacyContainers returns running or stopped legacy cb-gateway / cb-vpn-* container names.

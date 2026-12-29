@@ -6,6 +6,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { ERROR_CODES, LAYERS, StructuredError } from "../errors.mjs";
 import { sanitizeSessionName } from "../utils.mjs";
+import { declaredModelId } from "../session-tabs.mjs";
 import { BROWSER_EXECUTE_DESCRIPTION, DOC_TOPICS, searchBrowserDocs } from "./docs.mjs";
 import { acquireExecuteLease } from "./writer-lease.mjs";
 import { openWriterFence, observeRawOperation, untilAbort, toolBudget } from "./execution-lifetime.mjs";
@@ -44,16 +45,17 @@ export const CODE_MODE_TOOLS = Object.freeze([
         remoteOnly: { type: "boolean", description: "Keep downloads remote for this call. See previewFile/exportFile in files." },
         timeoutMs: {
           type: "number",
-          description: "Optional wall-clock timeout in ms (clamped to server RUN_CODE_TIMEOUT_MS).",
+          description: "Wall-clock timeout in ms (capped by server RUN_CODE_TIMEOUT_MS).",
         },
         maxBytes: {
           type: "number",
-          description: "Optional max UTF-8 response size in bytes (default 32768, hard cap 262144).",
+          description: "Max response bytes (default 32768, hard cap 262144).",
         },
         session_name: {
           type: "string",
-          description: "Optional human-readable session label displayed in Live View (max 64 chars).",
+          description: "Session label in Live View (max 64 chars).",
         },
+        model_id: { type: "string", description: "Your exact model ID; never guess." },
       },
       required: ["code"],
     },
@@ -520,6 +522,9 @@ export function createCodeModeServer({
       }
       const code = typeof args.code === "string" ? args.code : "";
       if (!code.trim()) return formatToolError(new Error("browser_execute requires a non-empty `code` string"));
+      let modelId;
+      try { modelId = declaredModelId(request.params); }
+      catch (err) { return formatToolError(err); }
       let release;
       try { release=acquireExecuteLease(session); }
       catch(err){return formatToolError(err);}
@@ -544,7 +549,7 @@ export function createCodeModeServer({
         remediation:"Inspect current state before retrying any action.",
       })),effectiveTimeoutMs);
       clock.unref?.();
-      const execCtx={signal,deadline,attachedImages:[],reservedImages:0,previewRenderer:{},actions:[]};
+      const execCtx={signal,deadline,modelId,attachedImages:[],reservedImages:0,previewRenderer:{},actions:[]};
       if (args.remoteOnly === true) execCtx.exports = new Map();
       const dispatchRpc=(method,rpcArgs)=>observeRawOperation(cmSession.dispatch(method,rpcArgs,execCtx),signal);
       const receipt=args.actionReceipt===true?trackActionReceipt(dispatchRpc,SDK_METHODS,signal):null;

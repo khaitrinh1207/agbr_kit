@@ -62,6 +62,59 @@ export function resolveActiveTab(session, context = session.context, { human = f
   return { page: index >= 0 ? selected : null, index,
     ...tabIdentity(session, context, selected), stale: Boolean(selected && index < 0) };
 }
+export const MODEL_ID_META_KEY = "agbr-kit/model-id";
+const MODEL_ID_RE = /^[A-Za-z0-9._:/@+-]{1,128}$/;
+const MAX_MODEL_TABS = 256;
+const tabModels = new WeakMap();
+
+function invalidModelId(message) {
+  return new StructuredError({
+    layer: LAYERS.PLAYWRIGHT_MCP, code: ERROR_CODES.TOOL_EXECUTION_FAILED, httpStatus: 400, message,
+    remediation: `Send your exact model ID (1-128 characters from A-Z a-z 0-9 . _ : / @ + -) as model_id or _meta["${MODEL_ID_META_KEY}"], or omit it.`,
+  });
+}
+
+// The agent states which model it is, per request. Nothing is inferred when it does not.
+export function declaredModelId(params) {
+  const stated = [params?.arguments?.model_id, params?._meta?.[MODEL_ID_META_KEY]]
+    .filter(value => value !== undefined && value !== null && value !== "");
+  if (!stated.length) return null;
+  if (stated.some(value => typeof value !== "string" || !MODEL_ID_RE.test(value))) {
+    throw invalidModelId("Invalid model ID");
+  }
+  if (stated.some(value => value !== stated[0])) throw invalidModelId("model_id and _meta declare different models");
+  return stated[0];
+}
+
+const modelKey = identity => `${identity.contextGeneration}:${identity.tabId}`;
+
+// Marks a tab as being operated by this model until the returned function is called.
+export function beginTabModel(session, identity, modelId) {
+  if (!identity?.tabId) return () => {};
+  let state = tabModels.get(session);
+  if (!state) tabModels.set(session, state = { seq: 0, tabs: new Map() });
+  const key = modelKey(identity);
+  let tab = state.tabs.get(key);
+  if (!tab) {
+    if (state.tabs.size >= MAX_MODEL_TABS) {
+      for (const [oldKey, old] of state.tabs) if (!old.running.size) { state.tabs.delete(oldKey); break; }
+    }
+    state.tabs.set(key, tab = { seq: 0, modelId: null, running: new Map() });
+  }
+  const seq = ++state.seq;
+  const model = modelId || null;
+  tab.seq = seq;
+  tab.modelId = model;
+  tab.running.set(seq, model);
+  return () => { tab.running.delete(seq); };
+}
+
+export function tabModel(session, identity) {
+  const tab = identity?.tabId ? tabModels.get(session)?.tabs.get(modelKey(identity)) : undefined;
+  if (!tab) return { modelId: null, running: 0, state: "none" };
+  if (!tab.running.size) return { modelId: tab.modelId, running: 0, state: "last" };
+  return { modelId: tab.running.get(Math.max(...tab.running.keys())), running: tab.running.size, state: "running" };
+}
 export function tabGone() {
   return new StructuredError({
     layer: LAYERS.BROWSER, code: ERROR_CODES.TAB_GONE, httpStatus: 409,

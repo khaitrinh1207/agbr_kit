@@ -32,6 +32,12 @@ const (
 	DefaultBrowserImageRepo  = "ghcr.io/khaitrinh1207/agbr-kit-browser"
 	DefaultGatewayImageTag   = "v1"
 	DefaultBrowserImageTag   = "v1"
+
+	// Auto sizing reserves more for the host above these sizes (HostReserveRAMMiB below them).
+	mediumHostRAMMiB     = 8192
+	mediumHostReserveMiB = 1536
+	largeHostRAMMiB      = 16384
+	largeHostReserveMiB  = 2048
 )
 
 // Image references optionally injected via -ldflags during release builds.
@@ -90,16 +96,16 @@ func ComputeAutoSizing(hostRAMMiB int64) (SizingConfig, error) {
 	if hostRAMMiB < MinHostRAMMiB {
 		return SizingConfig{}, fmt.Errorf("host RAM %d MiB is below minimum required %d MiB", hostRAMMiB, MinHostRAMMiB)
 	}
-	seventyFivePct := (hostRAMMiB * 3) / 4
-	leavingHostReserve := hostRAMMiB - HostReserveRAMMiB
-	browserMem := seventyFivePct
-	if leavingHostReserve < browserMem {
-		browserMem = leavingHostReserve
+	// Above each breakpoint the reserve grows only with the memory beyond it, so a larger
+	// host never gets a smaller browser budget.
+	reserve := int64(HostReserveRAMMiB)
+	switch {
+	case hostRAMMiB > largeHostRAMMiB:
+		reserve = min(largeHostReserveMiB, mediumHostReserveMiB+hostRAMMiB-largeHostRAMMiB)
+	case hostRAMMiB > mediumHostRAMMiB:
+		reserve = min(mediumHostReserveMiB, HostReserveRAMMiB+hostRAMMiB-mediumHostRAMMiB)
 	}
-	if browserMem < MinBrowserMemMiB {
-		browserMem = MinBrowserMemMiB
-	}
-	return ComputeSizingFromBrowserMem(int(browserMem))
+	return ComputeSizingFromBrowserMem(int(hostRAMMiB - reserve))
 }
 
 // ComputeSizingFromBrowserMem computes /dev/shm and worker counts from an explicit browser RAM ceiling.

@@ -226,33 +226,7 @@
   .seg-sm { height: 26px; border-radius: 9999px; padding: 2px; }
   .seg-sm button { height: 20px; padding: 0 9px; font-size: 11px; border-radius: 9999px; }
 
-  /* Iconic Topbar Layout Strip + Popover Trigger */
-  .grid-controls {
-    display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
-  }
-  .layout-strip {
-    display: inline-flex; align-items: center; gap: 2px; padding: 2px;
-    height: 30px; background: var(--bg-input); border: 1px solid var(--line);
-    border-radius: 8px; flex-shrink: 0;
-  }
-  .layout-preset-btn {
-    border: 1px solid transparent; background: transparent; color: var(--text-muted);
-    font: inherit; font-size: 11.5px; font-weight: 550;
-    height: 24px; width: 26px; padding: 0; border-radius: 6px; cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-    white-space: nowrap;
-    transition: color 150ms var(--ease-ui), background 150ms var(--ease-ui), border-color 150ms var(--ease-ui), transform 150ms var(--ease-ui);
-  }
-  .layout-preset-btn:hover { color: var(--text); background: var(--bg-hover); }
-  .layout-preset-btn .preset-label { display: none; }
-  .layout-preset-btn.active {
-    width: auto; padding: 0 8px;
-    background: var(--bg-elevated); color: var(--text); font-weight: 600;
-    border-color: var(--line-strong); box-shadow: var(--shadow-sm);
-  }
-  .layout-preset-btn.active .preset-label { display: inline; }
-  .strip-div { width: 1px; height: 14px; background: var(--line-strong); margin: 0 2px; flex-shrink: 0; }
-
+  /* Topbar layout trigger */
   .layout-pop-btn {
     border: 1px solid transparent; background: transparent; color: var(--text-secondary);
     font: inherit; font-size: 12px; font-weight: 550;
@@ -266,32 +240,6 @@
   }
   .layout-pop-btn .pop-chev { width: 12px; height: 12px; transition: transform 150ms var(--ease-ui); }
   .layout-pop-btn[aria-expanded="true"] .pop-chev { transform: rotate(180deg); }
-
-  /* Focus mode: show compact [◧ Layout ▾] pill only; hide Grid preset strip & Pin all */
-  .grid-controls:not(.show) .layout-preset-btn,
-  .grid-controls:not(.show) .strip-div,
-  .grid-controls:not(.show) .pin-all-btn { display: none; }
-  .grid-controls:not(.show) .layout-strip { background: transparent; border-color: var(--line); padding: 0; }
-  .grid-controls:not(.show) .layout-pop-btn { height: 28px; padding: 0 9px; border-radius: 7px; }
-  .grid-controls:not(.show) .layout-pop-btn:hover,
-  .grid-controls:not(.show) .layout-pop-btn[aria-expanded="true"] { background: var(--bg-hover); }
-
-  /* Grid mode: hide Focus-mode Layout label/icon so trigger becomes compact ▾ inside layout-strip */
-  .grid-controls.show .layout-pop-btn .pop-focus-ic,
-  .grid-controls.show .layout-pop-btn .pop-focus-label { display: none; }
-  .grid-controls.show .layout-pop-btn { width: 22px; padding: 0; }
-
-  .pin-all-btn {
-    height: 30px; padding: 0 9px; border-radius: 8px; font-size: 12px;
-  }
-  .pin-all-btn .pin-count {
-    font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-  }
-  .pin-all-btn.is-all-pinned {
-    background: var(--emerald-soft); border-color: rgba(52, 211, 153, 0.32); color: var(--emerald-text);
-  }
-  .pin-all-btn.is-all-pinned .pin-count { color: var(--emerald-text); }
 
   /* Topbar VPS Telemetry Pill */
   .vps-pill {
@@ -360,6 +308,7 @@
     background: var(--bg-hover); border-color: var(--line-strong); color: var(--text);
   }
   .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn[hidden] { display: none; }
   .btn-ghost { border-color: transparent; }
   :where(.btn-ghost:hover:not(:disabled)) { border-color: transparent; background: var(--bg-hover); }
   .btn-icon { width: 30px; padding: 0; }
@@ -518,19 +467,6 @@
     width: 100%; height: 22px; padding: 0 6px; font: inherit; font-size: 12.5px; font-weight: 600;
     background: var(--bg-input); color: var(--text); border: 1px solid var(--accent); border-radius: 5px;
   }
-  .srow-sub {
-    font-size: 11.5px; color: var(--text-muted);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  .srow-foot {
-    display: flex; align-items: center; gap: 7px; margin-top: 2px;
-    font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums;
-    min-width: 0; overflow: hidden;
-  }
-  .agent-tag {
-    display: inline-flex; align-items: center; gap: 4px; font-weight: 550; color: var(--text-secondary);
-    flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
   .state-label {
     margin-left: auto; font-family: var(--font-mono); font-size: 10.5px;
     flex-shrink: 1; max-width: 56%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -597,6 +533,7 @@
     background: var(--accent-soft); color: var(--accent);
   }
   .tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tab-model { flex: 0 0 auto; max-width: 14ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 10.5px/1.4 var(--font-mono); color: var(--text-muted); }
   .tab-close {
     display: inline-flex; align-items: center; justify-content: center;
     width: 15px; height: 15px; border-radius: 4px; margin-left: 2px;
@@ -983,15 +920,6 @@
   .takeover-active .tile-dock .dock-btn-hide {
     display: none;
   }
-  /* Align the rightmost visible HD button tooltip inside Grid takeover docks where trailing buttons are hidden */
-  .takeover-active .tile-dock .btn-hd[data-tip]::after {
-    left: auto; right: 0; transform: translateY(3px);
-  }
-  .takeover-active .tile-dock .btn-hd[data-tip]:hover::after,
-  .takeover-active .tile-dock .btn-hd[data-tip]:focus-visible::after {
-    transform: translateY(0);
-  }
-
   /* Ambient Cold-Start Placeholder */
   .tile-empty-msg {
     position: absolute; inset: 0; z-index: 1;
@@ -1529,15 +1457,12 @@
 
   @media (max-width: 1279px) {
     .topbar-stage-zone { gap: 6px; padding: 0 10px; }
-    .pin-all-btn .pin-text { display: none; }
-    .pin-all-btn { padding: 0 7px; gap: 4px; }
   }
   @media (max-width: 1120px) {
     :root { --sidebar-w: 220px; }
     .topbar-sidebar-zone { padding: 0 8px 0 10px; gap: 6px; }
     .topbar-stage-zone { gap: 5px; padding: 0 8px; }
     .seg button { padding: 0 7px; gap: 4px; }
-    .layout-preset-btn.active { padding: 0 6px; }
     .btn-inspect { padding: 0 8px; gap: 4px; }
     .topbar .vdiv { display: none; }
     .vps-pill .vps-seg-wide { display: none; }
@@ -1598,12 +1523,15 @@
     position:fixed; inset:55px 14px auto auto; width:min(408px,96vw); max-height:80vh; overflow:auto;
     padding:14px; background:var(--bg-panel); color:var(--text); border-radius:14px; border:1px solid var(--line); box-shadow:var(--shadow-md);
   }
-  #workspace-actions:popover-open { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
-  #workspace-actions .nav-row { padding:0; display:flex; flex-wrap:wrap; height:auto; }
-  #workspace-actions .nav-group,#workspace-actions .url-input { display:none; }
-  #workspace-actions .footer { width:100%; height:auto; padding:8px 0; flex-wrap:wrap; }
-  #workspace-actions .grid-controls { display:flex; }
-  #workspace-actions .layout-strip:has(:only-child) { display:none; }
+  #workspace-actions:popover-open { display:flex; flex-direction:column; gap:4px; align-items:stretch; }
+  #workspace-actions .nav-row { display:none; }
+  #workspace-actions .footer { width:100%; height:auto; padding:2px 8px 4px; flex-wrap:wrap; border:0; background:none; }
+  .ws-over { font-size:10.5px; letter-spacing:.11em; text-transform:uppercase; font-weight:600; color:var(--text-muted); padding:4px 8px; overflow-wrap:anywhere; }
+  .ws-row,.ws-item { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:5px 8px; border-radius:8px; }
+  .ws-item { border:0; background:none; color:var(--text); font:inherit; cursor:pointer; text-align:left; }
+  .ws-item:hover { background:var(--bg-hover); }
+  .ws-value { color:var(--text-muted); font-size:12px; }
+  #vp-reason { color:var(--text-muted); font-size:12px; padding:0 8px 4px; overflow-wrap:anywhere; }
   #browser-chrome.grid-takeover-only, #browser-chrome:not(:has(.tab-btn:nth-child(2))) { display:none; }
   .in-control .live-title { display:none; }
   .in-control .topbar-stage-zone .stage-header-row { flex:1; min-width:0; background:none; border:0; padding:0; }
@@ -1622,12 +1550,17 @@
   .find-session .search-input { border:none; padding:0; min-width:0; background:none; height:auto; box-shadow:none; font-size:13px; }
   .find-session kbd { font-size:11px; padding:0 4px; border:1px solid var(--line); border-radius:4px; }
   .held-note { display:none; }
-  .session-list { padding:1px 13px 0; }
-  .session-row { --session-height:73px; padding:8px 10px 8px 52px; gap:2px; margin-bottom:5px; border:none; border-radius:10px; line-height:1.4; }
-  .session-row:not(:has(.state-takeover,.state-waiting,.state-hidden,.rename-input)) { height:var(--session-height); flex:none; }
-  .session-row:has(.state-waiting) { min-height:calc(var(--session-height) + 20px); }
-  .state-waiting { color:var(--amber-text); font-weight:550; font-size:12px; }
-  .state-waiting::before { content:""; display:inline-block; width:5px; height:5px; background:currentColor; margin:0 6px 2px 0; border-radius:50%; }
+  /* Compact rows: 8px padding around 18 + 16 + 14px lines, logo and status dot in one column.
+     Only the list scrolls, with the native thin scrollbar in the theme's colors. */
+  .app { --scroll-thumb:#646672; }
+  :root[data-theme=light] .app { --scroll-thumb:#9699a8; }
+  .session-list { padding:1px 13px 0; gap:0; min-height:0; overflow-x:hidden; overscroll-behavior:contain; color-scheme:dark; scrollbar-width:thin; scrollbar-color:var(--scroll-thumb) transparent; }
+  :root[data-theme=light] .session-list { color-scheme:light; }
+  @media (forced-colors:active) { .session-list { scrollbar-width:auto; scrollbar-color:auto; } }
+  .session-row { display:grid; grid-template-columns:18px minmax(0,1fr); grid-template-rows:18px 16px 14px; column-gap:8px; row-gap:0; flex:none; height:64px; padding:8px; margin:0; border:none; border-radius:8px; }
+  .session-row:has(.rename-input) { height:auto; grid-template-rows:auto 16px 14px; }
+  .session-row:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+  .state-waiting { color:var(--amber-text); font-weight:550; }
   .session-row[draggable=true], .browser-title { cursor:grab; }
   .session-row.focused { background:var(--accent-soft); color:var(--accent); }
   .session-row.focused:before { display:none; }
@@ -1636,24 +1569,18 @@
   .agent-mark > * { width:100%; height:100%; border-radius:20%; object-fit:contain; }
   .agent-mark > span { background:currentColor; mask:center / contain no-repeat; }
   .agent-mark svg.ic { width:100%; height:100%; color:var(--text-muted); }
-  .session-row .agent-mark { position:absolute; left:12px; top:12px; width:27px; height:27px; }
-  .session-row .srow-name { font-size:14px; line-height:1.4; font-weight:600; color:inherit; letter-spacing:-.02em; }
-  .session-row .srow-sub { display:none; }
-  .session-row .agent-tag { min-width:50px; }
-  .session-row .agent-task { color:var(--text); font-size:12.5px; }
-  .session-row .agent-model { position:absolute; right:10px; top:10px; max-width:35%; font-size:11px; }
-  .session-row .srow-name { max-width:65%; }
-  .session-row:hover .agent-model,.session-row:focus-within .agent-model { display:none; }
-  .session-row .srow-foot { order:4; margin:0; }
-  .session-row .state-label { margin:0; max-width:100%; font-family:inherit; }
-  .session-row .srow-foot:not(:has(.state-takeover,.state-waiting,.state-hidden)), .session-row .agent-tag { display:none; }
-  .session-info { order:3; }
+  .session-row .agent-mark { grid-column:1; grid-row:1 / span 2; width:18px; height:18px; margin-top:1px; }
+  .srow-dot { grid-column:1; grid-row:3; justify-self:center; align-self:center; width:6px; height:6px; border-radius:50%; background:var(--text-muted); }
+  .srow-dot.is-running { background:#32b792; }
+  .session-row .srow-top { grid-column:2; grid-row:1; min-width:0; }
+  .session-row .srow-name { font-size:12.5px; line-height:18px; font-weight:600; color:inherit; letter-spacing:-.01em; }
+  .session-row .agent-model { grid-column:2; grid-row:2; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:11.5px/16px var(--font-mono); letter-spacing:0; color:var(--text); }
+  .session-info { grid-column:2; grid-row:3; display:flex; min-width:0; overflow:hidden; white-space:nowrap; font:11px/14px -apple-system,BlinkMacSystemFont,sans-serif; font-variant-numeric:tabular-nums; color:var(--text-secondary); }
+  .session-row .state-label { flex:none; margin:0; padding:0; max-width:none; border:0; background:none; font:inherit; }
+  .session-row .state-takeover,.session-row .state-waiting,.session-row .state-running,.session-row .state-held { font-weight:600; }
+  .stream-stats { overflow:hidden; text-overflow:ellipsis; white-space:pre; }
   .session-row .srow-hover-actions { z-index:1; }
-  .agent-task,.session-info { font-size:11.5px; color:var(--text-secondary); }
-  .agent-task,.agent-model,.stream-stats { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .session-info { display:flex; align-items:center; gap:8px; justify-content:space-between; }
-  .stream-stats { white-space:pre; font-variant-numeric:tabular-nums; flex:none; }
-  .agent-model { color:var(--text-muted); }
+  .session-row.is-hidden .srow-name { padding-right:40px; }
   .session-row.is-hidden:not(:hover):not(:focus-within) .srow-hover-actions { opacity:1; pointer-events:auto; background:none; box-shadow:none; border:0; }
   .session-row.is-hidden:not(:hover):not(:focus-within) .srow-hover-actions > :not(.srow-act-show) { display:none; }
   .resources { margin:auto 13px 12px; padding-top:12px; border-top:1px solid var(--line); }
@@ -1676,13 +1603,13 @@
   .grid-stage.show:is(.layout-auto,.layout-2x2,.layout-3x3) { grid-template-columns:repeat(var(--grid-cols,2),var(--column-width,1fr)); grid-auto-rows:max-content; justify-content:safe center; }
   @media (min-height:821px) {
     .sidebar-head { padding-block:18px 13px; gap:20px; }
-    .session-row { --session-height:81px; padding-block:11px; gap:3px; }
-    .session-row .agent-mark,.session-row .agent-model { top:13px; }
     .resources { margin-bottom:17px; }
   }
   @media (max-width:1170px) {
     :root { --sidebar-w:220px; }
     .sidebar-head,.session-list { padding-inline:9px; }
+    .session-row { column-gap:6px; padding-inline:5px; }
+    .session-info { font-size:10.5px; letter-spacing:-.1px; }
     .resources { margin-inline:9px; }
     .stage-wrap,.grid-stage { padding:14px; gap:13px; }
   }
@@ -1722,7 +1649,6 @@
   .browser-title .short-url { cursor:pointer; padding-left:8px; font-size:12.5px; }
   .browser-title .short-url:hover { color:var(--text); }
   .browser-title .tile-grip .ic { width:14px; height:18px; }
-  #session-tools { margin:auto; }
   .browser-title .short-url { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--text-muted); }
   .short-url strong { color:var(--text-secondary); font-weight:500; }
   .browser-title > button { flex:none; display:grid; place-items:center; width:26px; height:26px; padding:0; border-radius:6px; }
@@ -1740,18 +1666,17 @@
   }
   .tile-dock .dock-btn { width:32px; height:32px; min-inline-size:0; min-block-size:0; padding:0; }
   .tile-dock .dock-btn .ic { width:17px; height:17px; }
-  .tile-dock .dock-handle { order:2; touch-action:none; }
-  .tile-dock .dock-upload { order:1; }
+  .tile-dock .dock-handle { touch-action:none; }
   .tile-dock.expanded .dock-handle { cursor:grab; }
   .tile-dock:not(.expanded):not(:has(:focus-visible)) > :not(.dock-handle),
   .tile-dock:not(.expanded):not(:has(:focus-visible)) .dock-handle svg:last-child,
   .tile-dock:is(.expanded,:has(:focus-visible)) .dock-handle svg:first-child { display:none; }
-  .takeover-active .tile-dock:not(.expanded):not(:has(:focus-visible)) .dock-handle { display:none; }
-  .takeover-active .tile-dock:not(.expanded):not(:has(:focus-visible)) .btn-takeover[aria-pressed=true] { display:inline-flex; }
-  .takeover-active .tile-dock:not(.expanded) .dock-handle,
+  /* In Takeover moving and hiding are locked: Upload, HD and the lit Release stay, Release last. */
+  .takeover-active .tile-dock .dock-handle,
+  .takeover-active .tile-dock .dock-btn-hide { display:none; }
+  .takeover-active .tile-dock .btn-takeover[aria-pressed=true] { display:inline-flex; }
   .tile-dock .btn-takeover[aria-pressed=true] { background:#7561e5; color:white; }
   .tile-dock .dock-upload:disabled { opacity:.46; }
-  .takeover-active .tile-dock .dock-upload { display:inline-flex; }
   @container (max-width:380px) {
     .browser-title { gap:1px; padding:0 4px; }
     .browser-title .nav-group, .browser-title .title-ping { display:none; }
@@ -1765,13 +1690,15 @@
     .browser-title .copy-url { margin-left:auto; }
     .screen-surface .tile-dock { padding:2px; border-radius:14px; }
   }
-  #session-tools { width:min(360px,92vw); padding:14px; color:var(--text); background:var(--bg-panel); border:1px solid var(--line); border-radius:16px; box-shadow:var(--shadow-md); }
-  #session-tools::backdrop { background:#05071166; }
-  #session-tools h3 { display:flex; justify-content:space-between; align-items:center; margin:0 0 6px; padding:6px 8px 12px; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
-  #session-tools > button { width:100%; justify-content:flex-start; height:34px; }
-  #session-tools > button:last-child { color:var(--rose-text); }
+  #session-tools { position:fixed; inset:auto; margin:0; z-index:90; width:min(256px,92vw); max-height:calc(100dvh - 16px); overflow:auto; padding:6px; color:var(--text); background:var(--bg-panel); border:1px solid var(--line); border-radius:13px; box-shadow:var(--shadow-md); }
+  #session-tools > button { display:flex; width:100%; justify-content:flex-start; height:32px; }
+  #session-tools > p { margin:2px 8px 8px; font-size:12.5px; }
+  #session-tools .menu-group { border-top:1px solid var(--line); margin-top:4px; padding-top:8px; }
+  #session-tools > [data-action=end], #session-tools > [data-action=confirm-end] { color:var(--rose-text); }
+  .app :is(.tile,.spotlight-inner,.browser-window):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   .content-split { position:relative; }
-  #journal { position:relative; flex:none; min-height:0; width:346px; max-width:46%; border-left:1px solid var(--line); background:var(--bg-panel); }
+  #journal { position:relative; flex:none; min-height:0; width:clamp(355px,29vw,434px); max-width:46%; border-left:1px solid var(--line); background:var(--bg-panel); }
+  #journal:not([hidden]) { display:flex; flex-direction:column; }
   @media (max-width:760px) {
     .workspace { position:relative; }
     #journal { position:absolute; inset:0 0 0 auto; max-width:100%; z-index:12; box-shadow:var(--shadow-md); }
@@ -1779,7 +1706,41 @@
   .journal-head { height:46px; padding:0 12px; display:flex; align-items:center; gap:8px; border-bottom:1px solid var(--line); }
   .journal-head button { font-size:18px; }
   #journal-session { color:var(--text-muted); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #insp-timeline-list { overflow:auto; height:calc(100% - 46px); padding:8px; }
+  .journal-who { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 14px 0; font-size:12px; }
+  #journal-pages { display:flex; gap:4px; flex-wrap:wrap; }
+  .jr-chip { font:inherit; font-size:11px; padding:3px 8px; border:1px solid var(--line); border-radius:7px; background:none; color:var(--text-muted); cursor:pointer; }
+  .jr-chip[aria-pressed=true] { background:var(--accent-soft); color:var(--accent); }
+  #journal-model { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:11.5px/16px var(--font-mono); }
+  .journal-tabs { display:flex; gap:14px; padding:6px 15px 0; border-bottom:1px solid var(--line); flex:none; }
+  .journal-tabs button { font:inherit; font-weight:550; background:none; border:0; border-bottom:2px solid transparent; color:var(--text-muted); padding:6px 3px 9px; cursor:pointer; }
+  .journal-tabs button[aria-selected=true] { color:var(--accent); border-bottom-color:var(--accent); }
+  #journal-status { padding:10px 15px 0; color:var(--text-muted); font-size:12.5px; }
+  .journal-body { position:relative; flex:1; min-height:0; display:flex; flex-direction:column; }
+  #journal-entries,#insp-timeline-list { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:var(--scroll-thumb) transparent; }
+  #journal-entries { padding:16px 16px 10px; }
+  #insp-timeline-list { padding:8px; }
+  #journal-new { position:absolute; left:50%; bottom:10px; transform:translateX(-50%); box-shadow:var(--shadow-md); background:var(--bg-panel); }
+  .jr-older { display:block; margin:0 auto 14px; }
+  .jr-entry { position:relative; display:flex; gap:12px; align-items:flex-start; padding-bottom:20px; font-size:13px; }
+  .jr-entry:not(:last-child)::before { content:""; position:absolute; top:27px; bottom:1px; left:12px; border-left:1px solid var(--line); }
+  .jr-num { width:25px; height:25px; flex:none; display:grid; place-items:center; border-radius:50%; background:var(--accent-soft); color:var(--accent); font-size:11.5px; font-weight:600; }
+  .jr-desc { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .jr-head { display:flex; align-items:baseline; gap:8px; min-height:25px; }
+  .jr-title { font-weight:600; min-width:0; }
+  .jr-time { margin-left:auto; flex:none; font-size:11px; color:var(--text-muted); font-variant-numeric:tabular-nums; }
+  .jr-url { font:11.5px/1.5 var(--font-mono); color:var(--text-secondary); padding-top:2px; }
+  .jr-muted { color:var(--text-muted); font-size:12px; }
+  .jr-value { white-space:pre-wrap; }
+  .jr-warn { color:var(--amber-text); font-size:12px; font-weight:550; }
+  .jr-good { color:var(--emerald-text); font-size:12px; }
+  .jr-desc details,.jr-form details { padding-top:4px; }
+  .jr-desc summary,.jr-form summary { cursor:pointer; color:var(--text-secondary); font-size:12px; }
+  .jr-field { display:flex; flex-direction:column; padding:6px 0 0; overflow-wrap:anywhere; }
+  .jr-form { padding-bottom:14px; font-size:13px; }
+  .journal-foot { flex:none; border-top:1px solid var(--line); padding:8px 14px; font-size:12px; color:var(--text-muted); }
+  .journal-foot-row { display:flex; align-items:center; gap:10px; justify-content:space-between; }
+  #journal-code { padding-bottom:8px; color:var(--text); }
+  #journal-code code { display:block; margin-top:4px; padding:6px 8px; border-radius:7px; background:var(--bg-input); font:12.5px/1.5 var(--font-mono); user-select:all; }
   #journal .tl-row { display:grid; grid-template-columns:auto 1fr; gap:6px; padding:12px; border-radius:8px; }
   #journal .tl-detail { grid-column:1/-1; white-space:normal; overflow-wrap:anywhere; }
   #journal .tl-name { grid-column:1/-1; overflow-wrap:anywhere; }
@@ -1804,54 +1765,26 @@
 
     <div class="topbar-stage-zone" id="topbar-stage-zone">
       <b class="live-title">Live View</b>
+      <button type="button" class="layout-pop-btn" id="layout-popover-btn" aria-expanded="false" aria-controls="layout-popover" title="Stage layout" aria-label="Stage layout">
+        <svg class="ic pop-focus-ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18M12 3v18"/></svg>
+        <span class="pop-focus-label">Layout</span>
+        <svg class="ic pop-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+      </button>
       <button type="button" id="workspace-btn" popovertarget="workspace-actions" title="Workspace tools" aria-label="Workspace tools">
         <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.5"/></svg>
       </button>
       <div id="workspace-actions" popover>
-      <div class="seg" id="view-mode-seg" role="tablist" aria-label="View Mode">
-        <button id="mode-list-btn" type="button" class="active" role="tab" aria-selected="true" title="Focus mode (Alt+1)">
-          <svg class="ic" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/></svg>
-          <span>Focus</span>
+        <div class="ws-over">Workspace · <span id="ws-target">No session</span></div>
+        <div class="ws-row" id="ws-scale"><span class="ws-label">Display scale</span></div>
+        <div class="ws-row" id="ws-viewport"><span class="ws-label">Viewport</span></div>
+        <small id="vp-reason"></small>
+        <button type="button" class="ws-item" id="ws-notify-btn" aria-pressed="false">
+          <span>Takeover alerts</span><span class="ws-value" id="ws-notify-value">Off</span>
         </button>
-        <button id="mode-grid-btn" type="button" role="tab" aria-selected="false" title="Grid mode (Alt+2)">
-          <svg class="ic" viewBox="0 0 16 16"><rect x="2" y="2.5" width="5.2" height="4.7" rx="1.1"/><rect x="8.8" y="2.5" width="5.2" height="4.7" rx="1.1"/><rect x="2" y="8.8" width="5.2" height="4.7" rx="1.1"/><rect x="8.8" y="8.8" width="5.2" height="4.7" rx="1.1"/></svg>
-          <span>Grid</span>
+        <button type="button" class="ws-item" id="shortcuts-btn" title="Keyboard shortcuts (?)">
+          <span>Keyboard shortcuts</span><kbd>?</kbd>
         </button>
-      </div>
-
-      <div class="grid-controls" id="grid-controls">
-        <div class="layout-strip" id="layout-strip" role="group" aria-label="Grid Layout">
-          <button type="button" class="layout-preset-btn active" data-grid="spotlight" aria-label="Spotlight layout" title="Spotlight layout">
-            <svg class="ic" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="8.5" height="11" rx="1.5"/><rect x="11.5" y="2.5" width="3" height="4.8" rx="1"/><rect x="11.5" y="8.7" width="3" height="4.8" rx="1"/></svg>
-            <span class="preset-label">Spotlight</span>
-          </button>
-          <button type="button" class="layout-preset-btn" data-grid="2x2" aria-label="2×2 Grid layout" title="2×2 Grid layout">
-            <svg class="ic" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="5.8" height="4.8" rx="1.2"/><rect x="8.7" y="2.5" width="5.8" height="4.8" rx="1.2"/><rect x="1.5" y="8.7" width="5.8" height="4.8" rx="1.2"/><rect x="8.7" y="8.7" width="5.8" height="4.8" rx="1.2"/></svg>
-            <span class="preset-label">2×2</span>
-          </button>
-          <button type="button" class="layout-preset-btn" data-grid="3x3" aria-label="3×3 Grid layout" title="3×3 Grid layout">
-            <svg class="ic" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="3.5" height="3" rx="0.8"/><rect x="6.25" y="2.5" width="3.5" height="3" rx="0.8"/><rect x="11" y="2.5" width="3.5" height="3" rx="0.8"/><rect x="1.5" y="6.5" width="3.5" height="3" rx="0.8"/><rect x="6.25" y="6.5" width="3.5" height="3" rx="0.8"/><rect x="11" y="6.5" width="3.5" height="3" rx="0.8"/><rect x="1.5" y="10.5" width="3.5" height="3" rx="0.8"/><rect x="6.25" y="10.5" width="3.5" height="3" rx="0.8"/><rect x="11" y="10.5" width="3.5" height="3" rx="0.8"/></svg>
-            <span class="preset-label">3×3</span>
-          </button>
-          <button type="button" class="layout-preset-btn" data-grid="auto" aria-label="Auto Fit layout" title="Auto Fit layout">
-            <svg class="ic" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="7" height="5" rx="1.2"/><rect x="10" y="2.5" width="4.5" height="5" rx="1.2"/><rect x="1.5" y="9" width="4.5" height="4.5" rx="1.2"/><rect x="7.5" y="9" width="7" height="4.5" rx="1.2"/></svg>
-            <span class="preset-label">Auto</span>
-          </button>
-          <span class="strip-div" aria-hidden="true"></span>
-          <button type="button" class="layout-pop-btn" id="layout-popover-btn" aria-expanded="false" aria-controls="layout-popover" title="Stage layouts &amp; workspace options" aria-label="Stage layouts and workspace options">
-            <svg class="ic pop-focus-ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18M12 3v18"/></svg>
-            <span class="pop-focus-label">Layout</span>
-            <svg class="ic pop-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
-          </button>
-        </div>
-        <button class="btn pin-all-btn" id="pin-all-btn" type="button" title="Pin all visible sessions to Grid">
-          <svg class="ic" id="pin-ic-pin" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
-          <svg class="ic hidden" id="pin-ic-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
-          <span class="pin-text" id="pin-all-label">Pin all</span>
-          <span class="pin-count" id="pin-count">0/0</span>
-        </button>
-      </div>
-
+        <div class="ws-over">Stream details</div>
       </div>
       <button type="button" id="vps-telemetry-btn" class="vps-pill state-loading" aria-expanded="false" aria-controls="vps-popover" title="VPS performance &amp; admission telemetry">
         <span class="dot dot-muted" id="health-dot"></span>
@@ -1876,9 +1809,6 @@
       <button class="btn btn-ghost" id="journal-btn" type="button" title="Journal" aria-label="Journal" aria-controls="journal" aria-expanded="false">
         <svg class="ic" viewBox="0 0 24 24"><rect x="5" y="3" width="15" height="18" rx="2"/><path d="M3 7h4m-4 5h4m-4 5h4m4-9h5m-5 4h5"/></svg>
         <span class="action-label">Journal</span>
-      </button>
-      <button class="btn btn-ghost btn-icon" id="shortcuts-btn" type="button" title="Keyboard Shortcuts (?)" aria-label="Keyboard Shortcuts">
-        <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
       </button>
       <button class="btn btn-ghost btn-icon" id="theme-btn" type="button" title="Switch Theme" aria-label="Switch Theme">
         <svg class="ic" id="theme-ic-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
@@ -2049,7 +1979,28 @@
         <button type="button" class="btn btn-ghost btn-icon" id="refresh-journal" aria-label="Refresh journal">↻</button>
         <button type="button" class="btn btn-ghost btn-icon" id="close-journal-btn" aria-label="Close journal">×</button>
       </div>
-      <div id="insp-timeline-list"></div>
+      <div class="journal-who">
+        <div id="journal-pages" role="group" aria-label="Filter by tab"></div>
+        <span id="journal-model"></span>
+      </div>
+      <div class="journal-tabs" role="tablist" aria-label="Journal view">
+        <button type="button" role="tab" data-jtab="actions" aria-selected="true">Actions</button>
+        <button type="button" role="tab" data-jtab="fields" aria-selected="false">Fields</button>
+        <button type="button" role="tab" data-jtab="technical" aria-selected="false">Technical</button>
+      </div>
+      <div id="journal-status" role="status"></div>
+      <div class="journal-body">
+        <div id="journal-entries" tabindex="0" aria-label="Journal entries"></div>
+        <div id="insp-timeline-list" hidden></div>
+        <button type="button" class="btn btn-sm" id="journal-new" hidden>New steps ↓</button>
+      </div>
+      <div class="journal-foot">
+        <div id="journal-code" hidden></div>
+        <div class="journal-foot-row">
+          <span id="journal-note"></span>
+          <button type="button" class="btn btn-sm" id="journal-unlock" hidden>Show values</button>
+        </div>
+      </div>
     </aside>
   </div>
 </div>
@@ -2230,19 +2181,6 @@
             <span>Reset tile order</span>
           </span>
         </button>
-        <button type="button" class="layout-act-row" id="lp-toggle-sidebar">
-          <span class="layout-act-left">
-            <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
-            <span id="lp-sidebar-label">Hide sidebar</span>
-          </span>
-        </button>
-        <button type="button" class="layout-act-row" id="lp-toggle-notify">
-          <span class="layout-act-left">
-            <svg class="ic" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-            <span id="lp-notify-label">Takeover alerts</span>
-          </span>
-          <span class="layout-act-badge" id="lp-notify-badge">Off</span>
-        </button>
       </div>
     </div>
   </div>
@@ -2277,7 +2215,7 @@
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <textarea id="ime-proxy" aria-label="Remote browser keyboard and IME input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
 
-<dialog id="session-tools" closedby="any"></dialog>
+<dialog id="session-tools" role="menu"></dialog>
 <script nonce="__AGBR_CSP_NONCE__">
 (() => {
   "use strict";
@@ -2388,14 +2326,6 @@
   const sessionListEl = document.getElementById("session-list");
   const sidebarCountEl = document.getElementById("sidebar-count");
   const searchInputEl = document.getElementById("search-input");
-  const modeListBtn = document.getElementById("mode-list-btn");
-  const modeGridBtn = document.getElementById("mode-grid-btn");
-  const gridControlsEl = document.getElementById("grid-controls");
-  const pinAllBtn = document.getElementById("pin-all-btn");
-  const pinIcPinEl = document.getElementById("pin-ic-pin");
-  const pinIcCheckEl = document.getElementById("pin-ic-check");
-  const pinAllLabelEl = document.getElementById("pin-all-label");
-  const pinCountEl = document.getElementById("pin-count");
   const layoutPopoverBtn = document.getElementById("layout-popover-btn");
   const layoutPopoverEl = document.getElementById("layout-popover");
   const layoutStageSummaryEl = document.getElementById("layout-stage-summary");
@@ -2404,10 +2334,10 @@
   const lpRestoreHiddenBtn = document.getElementById("lp-restore-hidden");
   const lpHiddenBadgeEl = document.getElementById("lp-hidden-badge");
   const lpResetOrderBtn = document.getElementById("lp-reset-order");
-  const lpToggleSidebarBtn = document.getElementById("lp-toggle-sidebar");
-  const lpSidebarLabelEl = document.getElementById("lp-sidebar-label");
-  const lpToggleNotifyBtn = document.getElementById("lp-toggle-notify");
-  const lpNotifyBadgeEl = document.getElementById("lp-notify-badge");
+  const wsNotifyBtn = document.getElementById("ws-notify-btn");
+  const wsNotifyValueEl = document.getElementById("ws-notify-value");
+  const wsTargetEl = document.getElementById("ws-target");
+  const vpReasonEl = document.getElementById("vp-reason");
   const shortcutsBtn = document.getElementById("shortcuts-btn");
   const shortcutsModalEl = document.getElementById("shortcuts-modal");
   const closeShortcutsBtn = document.getElementById("close-shortcuts-btn");
@@ -2708,12 +2638,24 @@
     }
   }
 
-  function applyTheme(theme) {
+  // persist: only a theme the user picked is remembered; until then Live View follows the system.
+  function applyTheme(theme, { persist = true } = {}) {
     state.theme = theme === "light" ? "light" : "dark";
     document.documentElement.dataset.theme = state.theme;
     themeSunEl.classList.toggle("hidden", state.theme === "light");
     themeMoonEl.classList.toggle("hidden", state.theme !== "light");
+    if (!persist) return;
     try { localStorage.setItem("agbr-theme", state.theme); } catch { /* ignore */ }
+  }
+
+  const systemLight = window.matchMedia("(prefers-color-scheme: light)");
+  function pickedTheme() {
+    try {
+      const saved = localStorage.getItem("agbr-theme");
+      return saved === "light" || saved === "dark" ? saved : "";
+    } catch {
+      return "";
+    }
   }
 
   // persist: only an explicit layout pick (preset strip / layout popover) is remembered across
@@ -3139,6 +3081,11 @@
   function sendCdp(sock, method, params = {}, replyId = null) {
     if (!sock || sock.readyState !== WebSocket.OPEN) return;
     sock.send(JSON.stringify({ type: "cdp", id: replyId, method, params }));
+  }
+
+  // Toolbar navigations ask for a reply, so a refusal for memory is not silent.
+  function sendToolbarCdp(sock, method, params = {}) {
+    sendCdp(sock, method, params, "toolbar-" + reqIdSeq++);
   }
 
   // --- Tier Calculation (Benchmark-Backed) ---
@@ -3777,11 +3724,17 @@
     st.currentUrl = active?.url || "";
     refreshTitle(byId(st.id));
     if (st.id === tabTargetSessionId()) renderTabs();
+    renderSidebar();
   }
 
   function handleStreamJsonMessage(st, msg) {
     if (msg.type === "pong") {
       st.awaitingPongSince = 0;
+      return;
+    }
+
+    if (msg.type === "cdpResult" && String(msg.id).startsWith("toolbar-")) {
+      if (msg.error?.code === "memory_limit_reached") showToast(msg.error.message);
       return;
     }
 
@@ -4878,21 +4831,6 @@
     layoutPopoverBtn.querySelector(".pop-focus-label").textContent =
       state.autoLayout ? "Auto" : state.mode === "list" ? "Focus" :
       ({spotlight:"Spotlight", "2x2":"2×2", "3x3":"3×3", auto:"Grid"})[state.gridLayout];
-    const visibleSessions = state.sessions.filter((s) => !state.hiddenIds.has(s.id));
-    const pinnedVisibleCount = state.pinnedOrder.filter(
-      (id) => !state.hiddenIds.has(id) && visibleSessions.some((s) => s.id === id)
-    ).length;
-    const totalVisible = visibleSessions.length;
-    const allPinned = totalVisible > 0 && pinnedVisibleCount >= totalVisible;
-
-    pinAllBtn.classList.toggle("is-all-pinned", allPinned);
-    pinIcPinEl.classList.toggle("hidden", allPinned);
-    pinIcCheckEl.classList.toggle("hidden", !allPinned);
-    pinAllLabelEl.textContent = allPinned ? "Pinned" : "Pin all";
-    pinCountEl.textContent = `${pinnedVisibleCount}/${totalVisible}`;
-    pinAllBtn.title = allPinned
-      ? `All ${totalVisible} visible sessions pinned in Grid`
-      : `Pin all visible sessions to Grid (${pinnedVisibleCount}/${totalVisible})`;
 
     if (state.openPopover === "layout") {
       renderLayoutPopover();
@@ -4919,7 +4857,6 @@
     lpHiddenBadgeEl.textContent = String(hiddenCount);
     lpRestoreHiddenBtn.disabled = hiddenCount === 0;
     lpResetOrderBtn.disabled = visibleSessions.length <= 1;
-    lpSidebarLabelEl.textContent = sidebarEl.classList.contains("collapsed") ? "Show sidebar" : "Hide sidebar";
     positionOpenPopover();
   }
 
@@ -4951,10 +4888,33 @@
     const tel = streams.get(id)?.telemetry;
     const label = (value, unit) => (Number.isFinite(value) ? Math.round(value) : "—") + " " + unit;
     const stats = sidebarRowEls.get(id)?.querySelector(".stream-stats");
-    if (stats) stats.textContent = label(tel?.rttMs, "ms") + "   " + label(tel?.fps, "fps");
+    if (stats) stats.textContent = ` · ${label(tel?.rttMs, "ms")} · ${label(tel?.fps, "fps")}`;
     const title = state.mode === "grid" ? gridTileEls.get(id) : id === state.focusId ? focusBrowserWinEl : null;
     const ping = title?.querySelector(".title-ping");
     if (ping) ping.textContent = label(tel?.rttMs, "ms");
+  }
+
+  // --- Declared model per tab ---
+  function viewedPage(s) {
+    const st = streams.get(s.id);
+    const pages = st?.pages?.length ? st.pages : (s.pages || []);
+    const index = st?.pages?.length ? st.activePageIndex : (s.activePageIndex || 0);
+    return pages.find(p => p.index === index) || null;
+  }
+
+  // The session list is polled, so it is fresher than the page list the stream sent.
+  function tabModelOf(s, page) {
+    if (!page) return s?.model || null;
+    const polled = s?.pages?.find(p => page.tabId ? p.tabId === page.tabId : p.index === page.index);
+    return polled?.model || page.model || null;
+  }
+
+  // Only what the agent declared; a model is never guessed from the client name.
+  function modelTextOf(model, held = false) {
+    const id = model?.modelId;
+    if (!id) return "Unknown model";
+    if (model.state !== "running" || held) return `Last · ${id}`;
+    return model.running > 1 ? `${id} +${model.running - 1}` : id;
   }
 
   function renderSidebar() {
@@ -5033,42 +4993,37 @@
           focusSession(s.id, { promotePinned: !state.pinnedOrder.includes(s.id) || state.gridLayout === "spotlight" });
         });
 
+        row.addEventListener("keydown", (e) => {
+          if (e.target !== row || (e.key !== "Enter" && e.key !== " ")) return;
+          e.preventDefault();
+          row.click();
+        });
+        row.tabIndex = 0;
+        row.setAttribute("role", "group");
+
         const top = document.createElement("div");
         top.className = "srow-top";
-        const sub = document.createElement("div");
-        sub.className = "srow-sub";
-        const foot = document.createElement("div");
-        foot.className = "srow-foot";
-        const ag = document.createElement("span");
-        ag.className = "agent-tag";
-        const agDot = document.createElement("span");
-        const agTxt = document.createElement("span");
-        ag.append(agDot, agTxt);
-        const stLbl = document.createElement("span");
-        foot.append(ag, stLbl);
-
+        const model = document.createElement("div");
+        model.className = "agent-model";
         const info = document.createElement("div");
         info.className = "session-info";
-        const model = document.createElement("span");
-        model.className = "agent-model";
+        const stLbl = document.createElement("span");
         const stats = document.createElement("span");
         stats.className = "stream-stats";
         stats.title = "Stream RTT · frames per second";
-        const task = document.createElement("div");
-        task.className = "agent-task";
-        info.append(model, stats);
+        info.append(stLbl, stats);
         const mark = document.createElement("span");
         mark.className = "agent-mark";
-        row.append(mark, top, task, sub, foot, info);
-        row._refs = { top, sub, agDot, agTxt, stLbl, wasRenaming: false };
+        const dot = document.createElement("span");
+        dot.className = "srow-dot";
+        row.append(mark, dot, top, model, info);
+        row._refs = { top, model, dot, stLbl, wasRenaming: false };
         sidebarRowEls.set(s.id, row);
       }
 
       row.className = "session-row" + (isFocused ? " focused" : "") + (isHidden ? " is-hidden" : "");
       row.draggable = !state.takeoverId && !isRenaming && isPinned;
       setMark(row.querySelector(".agent-mark"), s);
-      row.querySelector(".agent-model").textContent = s.model || s.modelName || "—";
-      row.querySelector(".agent-task").textContent = s.task || s.taskName || "—";
       updateStreamStats(s.id);
 
       const refs = row._refs;
@@ -5183,11 +5138,7 @@
       const activeTab = s.pages?.[s.activePageIndex || 0];
       const pageLabel = activeTab ? (activeTab.title || activeTab.url || "about:blank") : "Idle (no page yet)";
       const tabSuffix = s.pages && s.pages.length > 1 ? ` · ${s.pages.length} tabs` : "";
-      refs.sub.textContent = pageLabel + tabSuffix;
       row.title = [s.agentName, pageLabel + tabSuffix, s.lastAction?.name].filter(Boolean).join(" · ");
-
-      refs.agDot.className = `dot ${agentDotClass(s.agentName)}`;
-      refs.agTxt.textContent = s.agentName || "agent";
 
       if (isHidden) {
         refs.stLbl.className = "state-label state-hidden";
@@ -5195,27 +5146,29 @@
         refs.stLbl.title = "";
       } else if (isTakeover) {
         refs.stLbl.className = "state-label state-takeover";
-        refs.stLbl.textContent = "Takeover";
-        refs.stLbl.title = "";
+        refs.stLbl.textContent = "You";
+        refs.stLbl.title = "Takeover: you are in control";
       } else if (s.takeoverWaitActive && !s.takeoverActive) {
         refs.stLbl.className = "state-label state-waiting";
         refs.stLbl.textContent = "Needs input";
         refs.stLbl.title = "Agent is waiting for human takeover";
       } else if (s.running) {
         refs.stLbl.className = "state-label state-running";
-        refs.stLbl.textContent = s.lastAction?.name ? `Run · ${s.lastAction.name}` : "Running";
+        refs.stLbl.textContent = "Running";
         refs.stLbl.title = formatLastAction(s.lastAction);
-      } else if (isHeld || s.viewerPinned) {
-        const idle = idleLabelOf(s);
-        refs.stLbl.className = "state-label state-held";
-        refs.stLbl.textContent = idle ? `Held · ${idle}` : "Held";
-        refs.stLbl.title = idle ? `No agent action for ${idle.slice(5)}; kept open while you view it` : "";
       } else {
         const idle = idleLabelOf(s);
-        refs.stLbl.className = "state-label";
-        refs.stLbl.textContent = idle ? `${s.status || "idle"} · ${idle.slice(5)}` : s.status || "idle";
-        refs.stLbl.title = idle ? `No agent action for ${idle.slice(5)}` : "";
+        const held = isHeld || s.viewerPinned;
+        refs.stLbl.className = "state-label" + (held ? " state-held" : "");
+        refs.stLbl.textContent = "Idle";
+        refs.stLbl.title = !idle ? "" : `No agent action for ${idle.slice(5)}${held ? "; kept open while you view it" : ""}`;
       }
+
+      refs.dot.classList.toggle("is-running", Boolean(s.running) && !isTakeover && !isHidden);
+      const modelText = modelTextOf(tabModelOf(s, viewedPage(s)), isTakeover);
+      refs.model.textContent = modelText;
+      refs.model.title = modelText;
+      row.setAttribute("aria-label", `${displayNameOf(s)}, ${modelText}, ${refs.stLbl.textContent}`);
 
       if (row !== cursor) {
         sessionListEl.insertBefore(row, cursor);
@@ -5275,8 +5228,13 @@
       const sp = document.createElement("span");
       sp.className = "tab-title";
       sp.textContent = formatTabLabel(pg);
-      btn.title = pg.url || "";
-      btn.append(idx, sp);
+      const modelText = modelTextOf(tabModelOf(s, pg), isTk);
+      const model = document.createElement("span");
+      model.className = "tab-model";
+      model.textContent = modelText;
+      btn.title = [pg.url, modelText].filter(Boolean).join(" · ");
+      btn.setAttribute("aria-label", `Tab ${pg.index + 1}: ${formatTabLabel(pg)}, ${modelText}`);
+      btn.append(idx, sp, model);
       if (isTk && pages.length > 1) {
         const cls = document.createElement("span");
         cls.className = "tab-close";
@@ -5358,6 +5316,10 @@
     const vpW = st?.frameMeta?.deviceWidth || s?.viewport?.width || 1920;
     const vpH = st?.frameMeta?.deviceHeight || s?.viewport?.height || 1080;
     vpCurrentOptEl.textContent = `${vpW}×${vpH}`;
+    const target = s ? displayNameOf(s) : "";
+    wsTargetEl.textContent = target || "No session";
+    vpReasonEl.textContent = !s ? "Select a session to change its viewport."
+      : isTk ? `Applies to ${target}.` : `Take control of ${target} to change its viewport.`;
 
     scaleFitBtn.classList.toggle("active", state.scaleMode === "fit");
     scaleNativeBtn.classList.toggle("active", state.scaleMode === "native");
@@ -5382,11 +5344,14 @@
   const toolsDialog = document.getElementById("session-tools");
   const navGroup = document.querySelector(".nav-group");
   const navRow = navGroup.parentElement;
-  const navAnchor = urlInputEl.nextElementSibling;
+  const navAnchor = navRow.querySelector(".nav-tools");
   const workspace = document.getElementById("workspace-actions");
   const workspaceButton = document.getElementById("workspace-btn");
-  workspaceButton.before(layoutPopoverBtn);
-  workspace.append(navRow, shortcutsBtn, document.querySelector(".footer"));
+  document.getElementById("ws-scale").append(scaleFitBtn.parentElement);
+  document.getElementById("ws-viewport").append(vpPresetSelect.closest(".select-wrap"));
+  // navRow stays parked here (not shown): it holds the address bar between Takeovers and the
+  // tool buttons the tile menu clicks.
+  workspace.append(navRow, document.querySelector(".footer"));
   document.getElementById("workspace-bottom").append(vpsTelemetryBtn, document.getElementById("theme-btn"));
   workspace.addEventListener("click", event => {
     if (event.target.closest("button")) workspace.hidePopover();
@@ -5492,52 +5457,184 @@
     return streams.get(s.id)?.currentUrl || s.pages?.[s.activePageIndex || 0]?.url || "";
   }
 
-  function openSessionTools(id) {
+  // --- Session menu: the tile ⋯ button, right-click and Shift+F10 share these actions ---
+  let menuSessionId = null;
+  let menuAnchor = null;
+
+  function sessionActions(id) {
     const s = byId(id);
-    if (!s) return;
-    const heading = document.createElement("h3");
-    heading.textContent = displayNameOf(s) + " · Session tools";
-    heading.append(iconButton("Close", "btn btn-ghost", "×", () => toolsDialog.close()));
-    toolsDialog.replaceChildren(heading);
-    function option(label, action, disabled = false, icon = null) {
-      const btn = iconButton(label, "btn btn-ghost", label, () => {
-        toolsDialog.close();
-        if (byId(id)) action();
-      });
-      if (icon) btn.prepend(icon);
-      btn.disabled = disabled;
-      toolsDialog.append(btn);
-    }
-    const locked = Boolean(state.takeoverId && state.takeoverId !== id);
-    const select = action => {
+    if (!s) return [];
+    const st = streams.get(id);
+    const connected = Boolean(st?.ws && st.ws.readyState === WebSocket.OPEN && st.ready);
+    const mine = state.takeoverId === id;
+    // While a browser is held, commands that would move the focus or the pointer elsewhere wait.
+    const held = Boolean(state.takeoverId);
+    const locked = held && !mine;
+    const select = action => () => {
       focusSession(id, { promotePinned: false });
       updateChromeControls();
       action();
     };
-    option(state.hdIds.includes(id) ? "Turn off HD" : "HD quality", () => toggleHD(id));
+    const inspect = tab => select(() => {
+      state.inspectorOpen = true;
+      document.querySelector('[data-itab="' + tab + '"]').click();
+    });
+    const actions = [
+      { id: "takeover", label: mine ? "Release" : "Take Control", disabled: locked || (!mine && !connected), run: () => void handleScreenTakeoverClick(id) },
+      { id: "journal", label: "Open Journal", disabled: locked, run: () => { focusSession(id, { promotePinned: false }); openJournal(); } },
+      { id: "copy-url", label: "Copy URL", disabled: !sessionUrl(s), run: () => copyStorageValue(sessionUrl(s), "URL") },
+    ];
     if (state.mode === "grid") {
-      option("Focus screen", () => focusSession(id, { promotePinned: true }), Boolean(state.takeoverId), makeSpotlightFocusSvg());
-      option("Expand to Focus view", () => {
-        setAutoLayout(false);
-        state.mode = "list";
-        state.focusId = id;
-        renderAll();
-      }, Boolean(state.takeoverId), makeExpandSvg());
+      actions.push(
+        { id: "spotlight", label: "Focus screen", disabled: held, icon: makeSpotlightFocusSvg, run: () => focusSession(id, { promotePinned: true }) },
+        { id: "expand", label: "Expand to Focus view", disabled: held, icon: makeExpandSvg, run: () => {
+          setAutoLayout(false);
+          state.mode = "list";
+          state.focusId = id;
+          renderAll();
+        } });
     }
-    for (const [label, target] of [["Fullscreen", "fullscreen-btn"], ["Capture PNG", "screenshot-png-btn"],
-      [state.recordingSessionId ? "Stop recording" : "Record WebM", "record-webm-btn"]]) {
-      option(label, () => select(() => document.getElementById(target).click()), locked);
-    }
-    for (const tab of ["network", "storage"]) {
-      option(tab === "network" ? "Network · HAR / cURL" : "Storage & session", () => select(() => {
-        state.inspectorOpen = true;
-        document.querySelector('[data-itab="' + tab + '"]').click();
-      }), locked);
-    }
-    option("Hide browser", () => hideSession(id), Boolean(state.takeoverId));
-    option("End session", () => void closeSessionById(id), Boolean(state.takeoverId));
-    toolsDialog.showModal();
+    actions.push(
+      { id: "hd", label: state.hdIds.includes(id) ? "Turn off HD" : "HD quality", disabled: false, run: () => toggleHD(id) },
+      { id: "png", label: "Capture PNG", disabled: locked || !connected, run: () => captureLosslessPng(id) },
+      { id: "hide", label: "Hide browser", disabled: held, run: () => hideSession(id) },
+      { id: "fullscreen", label: "Fullscreen", group: "More", disabled: locked, run: select(toggleFullscreen) },
+      { id: "record", label: state.recordingSessionId ? "Stop recording" : "Record WebM", group: "More",
+        disabled: locked || (!connected && !state.recordingSessionId), run: () => toggleWebmRecording(id) },
+      { id: "network", label: "Network · HAR / cURL", group: "More", disabled: locked, run: inspect("network") },
+      { id: "storage", label: "Storage & session", group: "More", disabled: locked, run: inspect("storage") },
+      { id: "end", label: "End session", group: "More", disabled: held, keepOpen: true, run: () => renderSessionMenu(true) });
+    return actions;
   }
+
+  function menuButton(id, label, run, disabled = false) {
+    const btn = iconButton(label, "btn btn-ghost", label, run);
+    btn.setAttribute("role", "menuitem");
+    btn.dataset.action = id;
+    btn.disabled = disabled;
+    return btn;
+  }
+
+  // The session, its stream and the rights may all have changed since the menu opened.
+  function runSessionAction(sessionId, actionId) {
+    const action = sessionActions(sessionId).find(a => a.id === actionId);
+    if (!action || action.disabled) {
+      closeSessionMenu();
+      showToast("That action is no longer available");
+      return;
+    }
+    if (!action.keepOpen) closeSessionMenu();
+    action.run();
+  }
+
+  function renderSessionMenu(confirmEnd = false) {
+    const id = menuSessionId;
+    const s = byId(id);
+    if (!s) return;
+    const heading = document.createElement("div");
+    heading.className = "ws-over";
+    heading.textContent = displayNameOf(s);
+    toolsDialog.setAttribute("aria-label", `Session tools for ${displayNameOf(s)}`);
+    toolsDialog.replaceChildren(heading);
+    if (confirmEnd) {
+      const note = document.createElement("p");
+      note.textContent = "End this session? The agent loses its browser.";
+      toolsDialog.append(note,
+        menuButton("cancel-end", "Cancel", () => closeSessionMenu()),
+        menuButton("confirm-end", "End session", () => {
+          closeSessionMenu();
+          if (byId(id) && !state.takeoverId) void closeSessionById(id);
+        }));
+    } else {
+      let group = "";
+      for (const action of sessionActions(id)) {
+        if (action.group && action.group !== group) {
+          group = action.group;
+          const label = document.createElement("div");
+          label.className = "ws-over menu-group";
+          label.textContent = group;
+          toolsDialog.append(label);
+        }
+        const btn = menuButton(action.id, action.label, () => runSessionAction(id, action.id), action.disabled);
+        if (action.icon) btn.prepend(action.icon());
+        toolsDialog.append(btn);
+      }
+    }
+    toolsDialog.querySelector('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+  }
+
+  // point: where the pointer was; without it the menu sits next to the anchor.
+  function openSessionMenu(sessionId, anchor, point = null) {
+    if (!byId(sessionId)) return;
+    closeSessionMenu({ restore: false });
+    menuSessionId = sessionId;
+    menuAnchor = anchor;
+    toolsDialog.show();
+    renderSessionMenu();
+    const box = toolsDialog.getBoundingClientRect();
+    const rect = anchor.getBoundingClientRect();
+    const isButton = anchor.localName === "button";
+    const x = point ? point.x : isButton ? rect.right - box.width : rect.left + 24;
+    const y = point ? point.y : isButton ? rect.bottom + 4 : rect.top + 40;
+    const clamp = (value, max) => Math.max(8, Math.min(max, value));
+    toolsDialog.style.left = `${clamp(x, window.innerWidth - box.width - 8)}px`;
+    toolsDialog.style.top = `${clamp(y, window.innerHeight - box.height - 8)}px`;
+  }
+
+  function closeSessionMenu({ restore = true } = {}) {
+    if (!toolsDialog.open) return;
+    const sessionId = menuSessionId;
+    const anchor = menuAnchor;
+    menuSessionId = null;
+    menuAnchor = null;
+    toolsDialog.close();
+    if (!restore) return;
+    if (state.takeoverId) {
+      imeProxyEl.focus({ preventScroll: true });
+      return;
+    }
+    const tile = anchor?.isConnected ? anchor
+      : [...document.querySelectorAll("#grid-stage [data-session-id]")].find(el => el.dataset.sessionId === sessionId);
+    tile?.focus({ preventScroll: true });
+  }
+
+  const tileUnder = target => target?.closest?.("#grid-stage [data-session-id], #focus-browser-window");
+  const tileSessionId = tile => tile.dataset.sessionId || state.focusId;
+
+  document.addEventListener("contextmenu", e => {
+    const tile = tileUnder(e.target);
+    if (!tile || e.target.closest("input, textarea, select")) return;
+    e.preventDefault();
+    const id = tileSessionId(tile);
+    // In Takeover a right-click on the screen belongs to the remote page (sent by the canvas).
+    if (state.takeoverId === id && e.target.closest("canvas")) return;
+    openSessionMenu(id, tile, { x: e.clientX, y: e.clientY });
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+    const tile = tileUnder(e.target);
+    if (!tile || e.target.closest("input, textarea, select")) return;
+    e.preventDefault();
+    openSessionMenu(tileSessionId(tile), tile);
+  });
+  document.addEventListener("pointerdown", e => {
+    if (toolsDialog.open && !toolsDialog.contains(e.target)) closeSessionMenu({ restore: false });
+  }, true);
+  toolsDialog.addEventListener("keydown", e => {
+    e.stopPropagation();
+    if (e.key === "Escape" || e.key === "Tab") {
+      e.preventDefault();
+      closeSessionMenu();
+      return;
+    }
+    const step = { ArrowDown: 1, ArrowUp: -1, Home: "first", End: "last" }[e.key];
+    if (step === undefined) return;
+    e.preventDefault();
+    const items = [...toolsDialog.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+    const at = items.indexOf(document.activeElement);
+    const next = step === "first" ? 0 : step === "last" ? items.length - 1 : (at + step + items.length) % items.length;
+    items[next]?.focus({ preventScroll: true });
+  });
 
   function installTitle(host, chip, dock, getId) {
     const title = document.createElement("div");
@@ -5554,7 +5651,9 @@
     const ping = document.createElement("span");
     ping.className = "title-ping";
     const more = iconButton("Session tools", "session-tools", makeSvg([5,12,19].map(cx =>
-      ({tag:"circle",attrs:{cx,cy:12,r:1,fill:"currentColor"}}))), () => openSessionTools(getId()));
+      ({tag:"circle",attrs:{cx,cy:12,r:1,fill:"currentColor"}}))), () => openSessionMenu(getId(), more));
+    more.setAttribute("aria-haspopup", "menu");
+    host.tabIndex = 0;
     title.append(chip, url, copy, ping, more);
     const mark = document.createElement("span");
     mark.className = "agent-mark";
@@ -5568,16 +5667,15 @@
     const upload = iconButton("Upload file", "dock-btn dock-upload", makeSvg([
       {tag:"path",attrs:{d:"M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4"}}
     ]), () => { if (state.takeoverId === getId()) uploadFileBtn.click(); });
-    dock.append(upload);
-    if (host === focusBrowserWinEl) {
-      dock.append(iconButton("Hide screen", "dock-btn dock-btn-hide", makeEyeOffSvg(), () => hideSession(getId())));
-    }
-    const handle = iconButton("Show browser controls", "dock-btn dock-handle", makePointerSvg(), () => {
+    const handle = iconButton("Move dock", "dock-btn dock-handle", makePointerSvg(), () => {
       dock.classList.add("expanded");
       handle.focus({ preventScroll:true });
     });
     handle.append(makeGripSvg());
-    dock.append(handle);
+    const hide = dock.querySelector(".dock-btn-hide") ||
+      iconButton("Hide screen", "dock-btn dock-btn-hide", makeEyeOffSvg(), () => hideSession(getId()));
+    // DOM order is the visual order, so Tab walks the dock left to right.
+    dock.append(handle, upload, hide, dock.querySelector(".btn-hd"), dock.querySelector(".btn-takeover"));
     dock.addEventListener("click", e => {
       if (!dock.classList.contains("expanded") && e.target.closest(".btn-takeover") && e.detail) {
         e.stopImmediatePropagation();
@@ -5630,10 +5728,6 @@
   }
 
   installTitle(focusBrowserWinEl, document.getElementById("focus-chip"), document.getElementById("focus-dock"), () => state.focusId);
-  toolsDialog.addEventListener("click", e => {
-    const box = toolsDialog.getBoundingClientRect();
-    if (e.target === toolsDialog && (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)) toolsDialog.close();
-  });
   document.getElementById("system-stats").onclick = () => vpsTelemetryBtn.click();
   document.querySelectorAll("#frame-style button").forEach((button, index, buttons) => {
     button.onclick = () => {
@@ -6216,8 +6310,7 @@
     }
   }
 
-  function captureLosslessPng() {
-    const sid = state.focusId;
+  function captureLosslessPng(sid = state.focusId) {
     const st = sid ? streams.get(sid) : null;
     if (!st?.ws || st.ws.readyState !== WebSocket.OPEN || !st.ready) {
       showToast("No connected stream to capture");
@@ -6248,12 +6341,11 @@
     updateChromeControls();
   }
 
-  function toggleWebmRecording() {
+  function toggleWebmRecording(sid = state.focusId) {
     if (activeRecorder) {
       stopWebmRecording();
       return;
     }
-    const sid = state.focusId;
     const st = sid ? streams.get(sid) : null;
     if (!st || !st.canvas || typeof st.canvas.captureStream !== "function" || typeof MediaRecorder === "undefined") {
       showToast("WebM recording is unsupported in this browser");
@@ -6607,28 +6699,540 @@
 
   const journal = document.getElementById("journal");
   const journalBtn = document.getElementById("journal-btn");
+  // --- Journal: what the agent did. Everything shown lives in this page's memory only and is
+  // dropped on close, session switch, lost access or lost connection. ---
+  const journalEntriesEl = document.getElementById("journal-entries");
+  const journalTimelineEl = document.getElementById("insp-timeline-list");
+  const journalStatusEl = document.getElementById("journal-status");
+  const journalPagesEl = document.getElementById("journal-pages");
+  const journalModelEl = document.getElementById("journal-model");
+  const journalNoteEl = document.getElementById("journal-note");
+  const journalUnlockBtn = document.getElementById("journal-unlock");
+  const journalCodeEl = document.getElementById("journal-code");
+  const journalNewBtn = document.getElementById("journal-new");
+  const journalTabBtns = [...journal.querySelectorAll("[data-jtab]")];
+  const JOURNAL_FIELD_ACTIONS = new Set(["fill", "type", "select", "check", "clear"]);
+  const journalTickets = new Map(); // sessionId -> owner ticket, never written to storage
+  let journalPairing = null;
+  let journalPairingTimer = null;
+  const journalView = {
+    sessionId: null, gen: 0, tab: "actions", pageFilter: "all",
+    entries: new Map(), nextCursor: null, seenVersion: null, access: "viewer", lost: null,
+    status: "loading", loading: false, attemptAt: 0, open: new Set(), painted: "", notice: "",
+  };
+
+  function clearJournalData() {
+    journalView.entries.clear();
+    journalView.nextCursor = null;
+    journalView.lost = null;
+    journalView.access = "viewer";
+    journalView.painted = "";
+    journalEntriesEl.replaceChildren();
+    journalNewBtn.hidden = true;
+  }
+
+  function endJournalPairing() {
+    journalPairing = null;
+    clearTimeout(journalPairingTimer);
+  }
+
+  function resetJournalView(sessionId) {
+    journalView.gen += 1;
+    journalView.sessionId = sessionId;
+    journalView.pageFilter = "all";
+    journalView.seenVersion = null;
+    journalView.status = "loading";
+    journalView.loading = false;
+    journalView.notice = "";
+    journalView.open.clear();
+    endJournalPairing();
+    clearJournalData();
+    journalTimelineEl.replaceChildren();
+    journalPagesEl.replaceChildren();
+    journalModelEl.textContent = "";
+  }
+
+  function journalEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  const journalTime = at => {
+    const date = new Date(at);
+    return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString([], { hour12: false });
+  };
+
+  async function postJournal(path, body) {
+    return fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify(body),
+    });
+  }
+
+  function mergeJournalPage(data, older) {
+    const access = data.access === "owner" ? "owner" : "viewer";
+    // Owner and viewer copies never mix.
+    if (access !== journalView.access) {
+      if (journalView.access === "owner") journalTickets.delete(journalView.sessionId);
+      clearJournalData();
+      journalView.access = access;
+    }
+    const page = Array.isArray(data.entries) ? data.entries : [];
+    const held = [...journalView.entries.keys()];
+    const gap = !older && page.length && held.length && Math.max(...held) < page[0].seq - 1;
+    if (!older && (gap || !data.nextCursor)) journalView.entries.clear();
+    const keptOlder = !older && page.length && [...journalView.entries.keys()].some(seq => seq < page[0].seq);
+    for (const entry of page) journalView.entries.set(entry.seq, entry);
+    if (!keptOlder) journalView.nextCursor = data.nextCursor || null;
+    journalView.lost = data.lost || null;
+    for (const seq of [...journalView.entries.keys()]) {
+      if (journalView.lost && seq <= journalView.lost.throughSeq) journalView.entries.delete(seq);
+    }
+  }
+
+  async function loadJournal({ cursor = null } = {}) {
+    const sessionId = journalView.sessionId;
+    if (!sessionId) return;
+    const gen = journalView.gen;
+    const pairing = journalPairing?.sessionId === sessionId ? journalPairing : null;
+    const ticket = pairing?.ticket || journalTickets.get(sessionId);
+    const version = byId(sessionId)?.journalVersion ?? 0;
+    journalView.loading = true;
+    journalView.attemptAt = Date.now();
+    let status = 0;
+    let data = null;
+    try {
+      const response = await postJournal(`/api/live/journal/${encodeURIComponent(sessionId)}`,
+        { ...(cursor ? { cursor } : {}), ...(ticket ? { ticket } : {}) });
+      status = response.status;
+      if (response.ok) data = await response.json();
+    } catch { /* reported as disconnected */ }
+    // The panel closed or moved to another session while this was in flight.
+    if (gen !== journalView.gen) return;
+    journalView.loading = false;
+    journalView.seenVersion = version;
+    if (!data) {
+      const denied = status === 401 || status === 403 || status === 404;
+      clearJournalData();
+      endJournalPairing();
+      if (denied) journalTickets.delete(sessionId);
+      journalView.status = denied ? "denied" : "disconnected";
+      paintJournal();
+      return;
+    }
+    if (pairing && journalPairing === pairing && data.access === "owner") {
+      journalTickets.set(sessionId, pairing.ticket);
+      endJournalPairing();
+    }
+    journalView.status = "ready";
+    mergeJournalPage(data, Boolean(cursor));
+    paintJournal({ older: Boolean(cursor) });
+  }
+
+  function journalTitle(e) {
+    const named = e.label ? `“${e.label}”` : "an element";
+    const field = e.label || "a field";
+    switch (e.action) {
+      case "goto": return "Open page";
+      case "reload": return "Reload page";
+      case "back": return "Go back";
+      case "forward": return "Go forward";
+      case "tab_new": return "Open new tab";
+      case "tab_switch": return "Switch tab";
+      case "tab_close": return "Close tab";
+      case "click": return `Click ${named}`;
+      case "dblclick": return `Double-click ${named}`;
+      case "mouse_click": return "Click at a screen position";
+      case "drag": return `Drag ${named}`;
+      case "upload": return `Upload ${e.count || 0} file${e.count === 1 ? "" : "s"}`;
+      case "press": return e.key ? `Press ${e.key}` : "Press a key";
+      case "script": return "Run JavaScript";
+      case "fill": case "type": return `Enter into ${field}`;
+      case "select": return `Select in ${field}`;
+      case "check": return `${e.value === "unchecked" ? "Uncheck" : e.value === "checked" ? "Check" : "Set"} ${field}`;
+      case "clear": return `Clear ${field}`;
+      case "takeover_acquired": return "Human took control";
+      case "takeover_released": return "Human released control";
+      default: return String(e.action || "Action");
+    }
+  }
+
+  function journalValue(e) {
+    const note = e.withheld === "sensitive" ? "Redacted at source"
+      : e.withheld ? "Not captured: field could not be identified"
+      : e.valueOmitted ? "Too large to keep"
+      : e.masked ? "Hidden" : "";
+    if (note) return journalEl("div", "jr-muted", note);
+    if (typeof e.value !== "string") return null;
+    const box = journalEl("div");
+    box.append(journalEl("div", "jr-value", e.value));
+    if (typeof e.previousValue === "string") box.append(journalEl("div", "jr-muted jr-value", `Previously: ${e.previousValue}`));
+    return box;
+  }
+
+  function journalOutcome(e) {
+    if (e.state === "unknown") return journalEl("div", "jr-warn", "Unknown result — check the page before repeating");
+    if (e.state === "error") return journalEl("div", "jr-warn", "Failed");
+    if (e.state === "running") return journalEl("div", "jr-muted", "Running…");
+    return e.verified ? journalEl("div", "jr-good", "Confirmed in the field") : null;
+  }
+
+  function journalDisclosure(key, summaryText) {
+    const details = document.createElement("details");
+    const summary = journalEl("summary", "", summaryText);
+    summary.dataset.jkey = key;
+    details.open = journalView.open.has(key);
+    details.addEventListener("toggle", () => {
+      if (details.open) journalView.open.add(key);
+      else journalView.open.delete(key);
+    });
+    details.append(summary);
+    return details;
+  }
+
+  // Consecutive field entries of one form read as one step.
+  function journalSteps(entries) {
+    const steps = [];
+    for (const e of entries) {
+      const key = JOURNAL_FIELD_ACTIONS.has(e.action) && e.field?.formKey
+        ? `${e.tabId}|${e.contextGeneration}|${e.field.formKey}` : null;
+      const last = steps.at(-1);
+      if (key && last?.key === key) last.entries.push(e);
+      else steps.push({ key, entries: [e] });
+    }
+    return steps;
+  }
+
+  function journalStep(step, number, tabName) {
+    const [first] = step.entries;
+    const item = journalEl("div", "jr-entry");
+    const body = journalEl("div", "jr-desc");
+    const head = journalEl("div", "jr-head");
+    const group = step.entries.length > 1;
+    const formName = group ? step.entries.map(e => e.field.formName).find(Boolean) : "";
+    head.append(
+      journalEl("span", "jr-title", group ? `Fill form${formName ? ` “${formName}”` : ""}` : journalTitle(first)),
+      journalEl("time", "jr-time", journalTime(first.at)));
+    body.append(head);
+    if (tabName) body.append(journalEl("div", "jr-muted", tabName));
+    if (group) {
+      const fields = new Set(step.entries.map(e => e.field.key));
+      const edits = step.entries.length - fields.size;
+      const redacted = step.entries.filter(e => e.withheld).length;
+      const details = journalDisclosure(`form-${first.seq}`, [
+        `${fields.size} field${fields.size === 1 ? "" : "s"}`,
+        edits ? `${edits} edit${edits === 1 ? "" : "s"}` : "",
+        redacted ? `${redacted} redacted` : "",
+      ].filter(Boolean).join(" · "));
+      for (const e of step.entries) {
+        const row = journalEl("div", "jr-field");
+        row.append(journalEl("span", "jr-muted", e.label || "Field"));
+        row.append(journalValue(e) || journalEl("span", "jr-muted", journalTitle(e)));
+        const outcome = journalOutcome(e);
+        if (outcome) row.append(outcome);
+        details.append(row);
+      }
+      body.append(details);
+    } else {
+      if (first.url) body.append(journalEl("div", "jr-url", first.url));
+      if (first.menuPath?.length) body.append(journalEl("div", "jr-muted", first.menuPath.join(" › ")));
+      if (first.action === "script") body.append(journalEl("div", "jr-muted", "No page action details"));
+      for (const node of [journalValue(first), journalOutcome(first)]) if (node) body.append(node);
+    }
+    item.append(journalEl("span", "jr-num", String(number)), body);
+    return item;
+  }
+
+  function journalFields(entries) {
+    const forms = new Map();
+    for (const e of entries) {
+      if (!JOURNAL_FIELD_ACTIONS.has(e.action) || !e.field) continue;
+      const formKey = `${e.tabId}|${e.contextGeneration}|${e.field.formKey || ""}`;
+      if (!forms.has(formKey)) forms.set(formKey, { name: "", at: e.at, fields: new Map() });
+      const form = forms.get(formKey);
+      form.name ||= e.field.formName || "";
+      form.at = e.at;
+      if (!form.fields.has(e.field.key)) form.fields.set(e.field.key, []);
+      form.fields.get(e.field.key).push(e);
+    }
+    return [...forms].map(([formKey, form]) => {
+      const card = journalEl("div", "jr-form");
+      card.append(journalEl("div", "ws-over", `${form.name || "Page fields"} · ${journalTime(form.at)}`));
+      for (const [fieldKey, history] of form.fields) {
+        const latest = history.at(-1);
+        const label = latest.label || "Field";
+        const row = journalEl("div", "jr-field");
+        row.append(journalEl("span", "jr-muted", label),
+          journalValue(latest) || journalEl("span", "jr-muted", journalTitle(latest)));
+        const outcome = journalOutcome(latest);
+        if (outcome) row.append(outcome);
+        card.append(row);
+        if (history.length < 2) continue;
+        const details = journalDisclosure(`history-${formKey}-${fieldKey}`, `Edit history · ${label}`);
+        for (const e of history) {
+          const past = journalEl("div", "jr-field");
+          past.append(journalEl("time", "jr-muted", journalTime(e.at)),
+            journalValue(e) || journalEl("span", "jr-muted", journalTitle(e)));
+          details.append(past);
+        }
+        card.append(details);
+      }
+      return card;
+    });
+  }
+
+  function journalPageName(tabId) {
+    if (!tabId) return "";
+    const page = byId(journalView.sessionId)?.pages?.find(p => p.tabId === tabId);
+    return page ? `Tab ${page.index + 1}` : "Closed tab";
+  }
+
+  function paintJournalHeader() {
+    const s = byId(journalView.sessionId);
+    const pages = (s?.pages || []).filter(p => p.tabId);
+    const chips = pages.length ? [["all", "All tabs"], ...pages.map(p => [p.tabId, `Tab ${p.index + 1}`])] : [];
+    if (journalView.pageFilter !== "all" && !pages.some(p => p.tabId === journalView.pageFilter)) journalView.pageFilter = "all";
+    const signature = JSON.stringify([chips, journalView.pageFilter]);
+    if (journalPagesEl.dataset.signature !== signature || journalPagesEl.childElementCount !== chips.length) {
+      journalPagesEl.dataset.signature = signature;
+      journalPagesEl.replaceChildren(...chips.map(([id, name]) => {
+        const chip = journalEl("button", "jr-chip", name);
+        chip.type = "button";
+        chip.setAttribute("aria-pressed", String(journalView.pageFilter === id));
+        // Filtering the journal never selects a tab in the browser.
+        chip.onclick = () => {
+          journalView.pageFilter = id;
+          journalView.painted = "";
+          renderJournal();
+        };
+        return chip;
+      }));
+    }
+    if (!s) {
+      journalModelEl.textContent = "";
+      return;
+    }
+    const held = state.takeoverId === s.id || s.takeoverActive;
+    const page = pages.find(p => p.tabId === journalView.pageFilter) || viewedPage(s);
+    const text = (held ? "You · " : "") + modelTextOf(tabModelOf(s, page), held);
+    journalModelEl.textContent = text;
+    journalModelEl.title = text;
+  }
+
+  function paintJournalFoot() {
+    const owner = journalView.access === "owner";
+    const ready = journalView.status === "ready";
+    journalNoteEl.textContent = !ready ? ""
+      : owner ? "Only in this session · deleted automatically when it closes"
+      : "Values hidden for viewers";
+    const pairing = journalPairing?.sessionId === journalView.sessionId ? journalPairing : null;
+    journalUnlockBtn.hidden = !ready || Boolean(pairing);
+    journalUnlockBtn.textContent = owner ? "Hide values" : "Show values";
+    journalCodeEl.hidden = !pairing && !journalView.notice;
+    if (pairing) {
+      const command = journalEl("code", "", `agbr journal approve ${pairing.code}`);
+      if (journalCodeEl.dataset.code !== pairing.code) {
+        journalCodeEl.dataset.code = pairing.code;
+        journalCodeEl.replaceChildren(
+          journalEl("div", "", "To see values, run this on the computer that started this session:"), command);
+      }
+    } else {
+      delete journalCodeEl.dataset.code;
+      journalCodeEl.textContent = journalView.notice;
+    }
+  }
+
+  function paintJournal({ older = false } = {}) {
+    if (journal.hidden) return;
+    paintJournalHeader();
+    paintJournalFoot();
+    const technical = journalView.tab === "technical";
+    for (const btn of journalTabBtns) btn.setAttribute("aria-selected", String(btn.dataset.jtab === journalView.tab));
+    journalEntriesEl.hidden = technical;
+    journalTimelineEl.hidden = !technical;
+
+    const all = [...journalView.entries.values()].sort((a, b) => a.seq - b.seq);
+    const entries = journalView.pageFilter === "all" ? all : all.filter(e => e.tabId === journalView.pageFilter);
+    const lost = journalView.lost ? `${journalView.lost.count} earlier steps were dropped to stay within memory limits.` : "";
+    journalStatusEl.textContent = technical ? ""
+      : !journalView.sessionId ? "No session selected."
+      : journalView.status === "loading" ? "Loading journal…"
+      : journalView.status === "disconnected" ? "Disconnected — reconnecting…"
+      : journalView.status === "denied" ? "You no longer have access to this journal."
+      : !entries.length ? "No agent actions recorded yet." : lost;
+    journalStatusEl.hidden = !journalStatusEl.textContent;
+    if (technical) {
+      journalNewBtn.hidden = true;
+      return;
+    }
+
+    const signature = JSON.stringify([journalView.tab, journalView.pageFilter, journalView.nextCursor, entries]);
+    if (signature === journalView.painted) return;
+    const firstPaint = !journalEntriesEl.childElementCount;
+    const top = journalEntriesEl.scrollTop;
+    const height = journalEntriesEl.scrollHeight;
+    const atBottom = height - top - journalEntriesEl.clientHeight < 30;
+    const lastSeq = Number(journalEntriesEl.dataset.lastSeq || 0);
+    const focusKey = journalEntriesEl.contains(document.activeElement) ? document.activeElement.dataset.jkey : null;
+    journalView.painted = signature;
+
+    let nodes = [];
+    if (journalView.tab === "fields") {
+      nodes = journalFields(entries);
+      if (!nodes.length && entries.length) nodes = [journalEl("div", "jr-muted", "No fields recorded yet in this session.")];
+    } else {
+      const named = journalView.pageFilter === "all" && new Set(all.map(e => e.tabId).filter(Boolean)).size > 1;
+      nodes = journalSteps(entries).map((step, index) =>
+        journalStep(step, index + 1, named ? journalPageName(step.entries[0].tabId) : ""));
+    }
+    if (journalView.nextCursor) {
+      const more = journalEl("button", "btn btn-sm jr-older", "Load earlier steps");
+      more.type = "button";
+      more.id = "journal-older";
+      more.dataset.jkey = "older";
+      more.onclick = () => {
+        if (!journalView.loading) void loadJournal({ cursor: journalView.nextCursor });
+      };
+      nodes.unshift(more);
+    }
+    journalEntriesEl.replaceChildren(...nodes);
+    const newest = entries.at(-1)?.seq || 0;
+    journalEntriesEl.dataset.lastSeq = String(newest);
+    if (older) {
+      journalEntriesEl.scrollTop = top + journalEntriesEl.scrollHeight - height;
+    } else if (firstPaint || atBottom) {
+      journalEntriesEl.scrollTop = journalView.tab === "fields" ? 0 : journalEntriesEl.scrollHeight;
+      journalNewBtn.hidden = true;
+    } else {
+      journalEntriesEl.scrollTop = top;
+      if (newest > lastSeq) journalNewBtn.hidden = false;
+    }
+    if (focusKey) journalEntriesEl.querySelector(`[data-jkey="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
+  }
+
+  function renderTechnicalJournal() {
+    const st = streams.get(state.focusId);
+    if (journal.stream !== st) {
+      journal.stream = st;
+      journalTimelineEl.replaceChildren();
+      if (st?.ready) requestTimelineSnapshot(st);
+    }
+    if (st) populateTimelineList(journalTimelineEl, st);
+    else journalTimelineEl.textContent = "No active stream";
+  }
+
   function renderJournal() {
     if (journal.hidden) return;
     const s = byId(state.focusId);
-    const st = streams.get(state.focusId);
     document.getElementById("journal-session").textContent = s ? displayNameOf(s) : "No session";
-    const list = document.getElementById("insp-timeline-list");
-    if (journal.stream !== st) {
-      journal.stream = st;
-      list.replaceChildren();
-      if (st?.ready) requestTimelineSnapshot(st);
+    if ((s?.id || null) !== journalView.sessionId) resetJournalView(s?.id || null);
+    if (journalView.tab === "technical") renderTechnicalJournal();
+    else if (s && !journalView.loading) {
+      const stale = journalView.seenVersion !== (s.journalVersion ?? 0);
+      const retry = journalView.status === "disconnected" && Date.now() - journalView.attemptAt > 2000;
+      if (stale || retry) void loadJournal();
     }
-    if (st) populateTimelineList(list, st);
-    else list.textContent = "No active stream";
+    paintJournal();
   }
-  journalBtn.addEventListener("click", () => {
-    journal.hidden = !journal.hidden;
-    journalBtn.setAttribute("aria-expanded", String(!journal.hidden));
+
+  function journalConnectionLost() {
+    if (journal.hidden) return;
+    journalView.gen += 1;
+    journalView.loading = false;
+    journalView.status = "disconnected";
+    journalView.seenVersion = null;
+    endJournalPairing();
+    clearJournalData();
+    journalTimelineEl.replaceChildren();
     journal.stream = null;
-    renderJournal();
+    paintJournal();
+  }
+
+  async function pollJournalPairing() {
+    const pairing = journalPairing;
+    if (!pairing || journal.hidden) return;
+    if (Date.now() >= pairing.expiresAt) {
+      endJournalPairing();
+      journalView.notice = "The code expired. Choose Show values to get a new one.";
+      paintJournal();
+      return;
+    }
+    if (!journalView.loading) await loadJournal();
+    if (journalPairing === pairing) journalPairingTimer = setTimeout(pollJournalPairing, 1500);
+  }
+
+  journalUnlockBtn.addEventListener("click", async () => {
+    const sessionId = journalView.sessionId;
+    const gen = journalView.gen;
+    if (!sessionId) return;
+    const path = `/api/live/journal-access/${encodeURIComponent(sessionId)}`;
+    journalView.notice = "";
+    if (journalView.access === "owner") {
+      const ticket = journalTickets.get(sessionId);
+      journalTickets.delete(sessionId);
+      clearJournalData();
+      journalView.status = "loading";
+      paintJournal();
+      try {
+        if (ticket) await postJournal(path, { action: "revoke", ticket });
+      } catch { /* the ticket is forgotten here either way */ }
+      if (gen === journalView.gen) void loadJournal();
+      return;
+    }
+    try {
+      const response = await postJournal(path, { action: "request" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      if (gen !== journalView.gen) return;
+      endJournalPairing();
+      journalPairing = { sessionId, code: data.code, ticket: data.ticket, expiresAt: Date.parse(data.expiresAt) };
+      paintJournal();
+      journalPairingTimer = setTimeout(pollJournalPairing, 1500);
+    } catch {
+      if (gen !== journalView.gen) return;
+      journalView.notice = "Could not request access. Try again.";
+      paintJournal();
+    }
   });
-  document.getElementById("close-journal-btn").onclick = () => journalBtn.click();
-  document.getElementById("refresh-journal").onclick = () => requestTimelineSnapshot(streams.get(state.focusId));
+
+  function setJournalOpen(open) {
+    journal.hidden = !open;
+    journalBtn.setAttribute("aria-expanded", String(open));
+    journal.stream = null;
+    if (open) renderJournal();
+    else resetJournalView(null);
+  }
+  function openJournal() {
+    if (journal.hidden) setJournalOpen(true);
+    else renderJournal();
+  }
+
+  for (const btn of journalTabBtns) {
+    btn.addEventListener("click", () => {
+      journalView.tab = btn.dataset.jtab;
+      journalView.painted = "";
+      journalEntriesEl.replaceChildren();
+      journal.stream = null;
+      renderJournal();
+    });
+  }
+  journalEntriesEl.addEventListener("scroll", () => {
+    if (journalEntriesEl.scrollHeight - journalEntriesEl.scrollTop - journalEntriesEl.clientHeight < 30) journalNewBtn.hidden = true;
+  });
+  journalNewBtn.addEventListener("click", () => {
+    journalEntriesEl.scrollTop = journalEntriesEl.scrollHeight;
+    journalNewBtn.hidden = true;
+  });
+  journalBtn.addEventListener("click", () => setJournalOpen(journal.hidden));
+  document.getElementById("close-journal-btn").onclick = () => setJournalOpen(false);
+  document.getElementById("refresh-journal").onclick = () => {
+    if (journalView.tab === "technical") requestTimelineSnapshot(streams.get(state.focusId));
+    else if (!journalView.loading) void loadJournal();
+  };
 
   function renderInspectorBody() {
     inspBodyEl.replaceChildren();
@@ -6994,17 +7598,9 @@
   function renderAll() {
     applyAutoLayout();
     const isGrid = state.mode === "grid";
-    modeListBtn.classList.toggle("active", !isGrid);
-    modeListBtn.setAttribute("aria-selected", String(!isGrid));
-    modeGridBtn.classList.toggle("active", isGrid);
-    modeGridBtn.setAttribute("aria-selected", String(isGrid));
-    gridControlsEl.classList.toggle("show", isGrid);
     syncBrowserChromeVisibility();
     focusStageEl.classList.toggle("hidden", isGrid);
     gridStageEl.classList.toggle("show", isGrid);
-    document.querySelectorAll("#grid-controls [data-grid]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.grid === state.gridLayout);
-    });
 
     if (!isGrid) {
       for (const el of gridTileEls.values()) {
@@ -7054,6 +7650,9 @@
     if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
     if (livenessTimer) { clearInterval(livenessTimer); livenessTimer = null; }
     state.authStatus = "idle_closed";
+    journalTickets.clear();
+    journalConnectionLost();
+    closeSessionMenu({ restore: false });
     state.sessions = [];
     state.focusId = null;
     state.pinnedOrder = [];
@@ -7129,6 +7728,7 @@
       }
       if (resp.status === 401) {
         state.authStatus = "unauthorized";
+        journalConnectionLost();
         if (authBannerDotEl) authBannerDotEl.className = "dot dot-rose";
         retryPollBtn.classList.remove("hidden");
         authBannerEl.classList.remove("is-idle");
@@ -7140,6 +7740,7 @@
       }
       if (!resp.ok) {
         state.authStatus = "offline";
+        journalConnectionLost();
         if (authBannerDotEl) authBannerDotEl.className = "dot dot-rose";
         retryPollBtn.classList.remove("hidden");
         authBannerEl.classList.remove("is-idle");
@@ -7174,6 +7775,7 @@
       }
       state.sessions = nextSessions;
       state.health = data.health || null;
+      if (menuSessionId && !byId(menuSessionId)) closeSessionMenu({ restore: false });
 
       // Notify user when any agent calls browser_wait_for_release({ waitForAcquire: true })
       const waitingNow = state.sessions.filter((s) => Boolean(s.takeoverWaitActive) && !s.takeoverActive);
@@ -7293,6 +7895,7 @@
         }
       }
       state.authStatus = "offline";
+      journalConnectionLost();
       if (authBannerDotEl) authBannerDotEl.className = "dot dot-rose";
       retryPollBtn.classList.remove("hidden");
       authBannerEl.classList.remove("is-idle");
@@ -7627,7 +8230,7 @@
           const nextIdx = Number(res.currentIndex) + delta;
           const entry = res.entries[nextIdx];
           if (entry && entry.id !== undefined) {
-            sendCdp(st.ws, "Page.navigateToHistoryEntry", { entryId: entry.id }, null);
+            sendToolbarCdp(st.ws, "Page.navigateToHistoryEntry", { entryId: entry.id });
           }
         }
       }
@@ -7648,30 +8251,6 @@
   }
   toggleSidebarBtn.addEventListener("click", () => {
     toggleSidebar();
-  });
-
-  modeListBtn.addEventListener("click", () => {
-    setAutoLayout(false);
-    state.mode = "list";
-    renderAll();
-  });
-
-  modeGridBtn.addEventListener("click", () => {
-    setAutoLayout(false);
-    state.mode = "grid";
-    ensurePinnedOnEnterGrid();
-    renderAll();
-  });
-
-  document.querySelectorAll("#grid-controls [data-grid]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      setGridLayout(btn.dataset.grid, { switchToGrid: true });
-    });
-  });
-
-  pinAllBtn.addEventListener("click", () => {
-    state.pinnedOrder = state.sessions.filter((s) => !state.hiddenIds.has(s.id)).map((s) => s.id);
-    renderAll();
   });
 
   vpsTelemetryBtn.addEventListener("click", (e) => {
@@ -7732,11 +8311,12 @@
     closeAllPopovers({ restoreImeFocus: true });
   });
 
-  lpToggleSidebarBtn.addEventListener("click", () => {
-    toggleSidebar();
-  });
+  function syncAlertsControl() {
+    wsNotifyValueEl.textContent = state.desktopAlerts ? "On" : "Off";
+    wsNotifyBtn.setAttribute("aria-pressed", String(Boolean(state.desktopAlerts)));
+  }
 
-  lpToggleNotifyBtn.addEventListener("click", async () => {
+  wsNotifyBtn.addEventListener("click", async () => {
     if (!state.desktopAlerts) {
       if (typeof Notification === "function" && Notification.permission === "default") {
         try {
@@ -7749,7 +8329,7 @@
       state.desktopAlerts = false;
       showToast("Takeover desktop alerts disabled");
     }
-    lpNotifyBadgeEl.textContent = state.desktopAlerts ? "On" : "Off";
+    syncAlertsControl();
     try { localStorage.setItem("agbr-desktop-alerts", state.desktopAlerts ? "1" : "0"); } catch { /* ignore */ }
   });
 
@@ -7973,7 +8553,7 @@
   forwardBtn.addEventListener("click", () => navigateHistoryDelta(1));
   reloadBtn.addEventListener("click", () => {
     const st = state.takeoverId ? streams.get(state.takeoverId) : null;
-    if (st?.ws && st.ws.readyState === WebSocket.OPEN) sendCdp(st.ws, "Page.reload", {}, null);
+    if (st?.ws && st.ws.readyState === WebSocket.OPEN) sendToolbarCdp(st.ws, "Page.reload");
   });
 
   urlInputEl.addEventListener("keydown", (e) => {
@@ -7981,7 +8561,7 @@
     const st = state.takeoverId ? streams.get(state.takeoverId) : null;
     const targetUrl = urlInputEl.value.trim();
     if (st?.ws && st.ws.readyState === WebSocket.OPEN && targetUrl) {
-      sendCdp(st.ws, "Page.navigate", { url: targetUrl }, null);
+      sendToolbarCdp(st.ws, "Page.navigate", { url: targetUrl });
       imeProxyEl.focus({ preventScroll: true });
     }
   });
@@ -8096,15 +8676,17 @@
   });
 
   // Init persisted theme & grid layout
+  applyTheme(pickedTheme() || (systemLight.matches ? "light" : "dark"), { persist: false });
+  systemLight.addEventListener("change", () => {
+    if (!pickedTheme()) applyTheme(systemLight.matches ? "light" : "dark", { persist: false });
+  });
   try {
-    const savedTheme = localStorage.getItem("agbr-theme");
-    if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
     const savedLayout = localStorage.getItem("agbr-grid-layout");
     if (savedLayout && VALID_GRID_LAYOUTS.has(savedLayout)) state.gridLayout = savedLayout;
     if (localStorage.getItem("agbr-layout-auto") === "0") state.autoLayout = false;
     if (localStorage.getItem("agbr-desktop-alerts") === "1") {
       state.desktopAlerts = true;
-      lpNotifyBadgeEl.textContent = "On";
+      syncAlertsControl();
     }
   } catch { /* ignore */ }
 

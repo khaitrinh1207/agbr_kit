@@ -14,7 +14,8 @@ import { EXECUTION_PHASES, CodeModeExecutor } from "./codemode/executor.mjs";
 import { createCodeModeServer } from "./codemode/server.mjs";
 import { ERROR_CODES, LAYERS, StructuredError, sendJsonResponse } from "./errors.mjs";
 import { TakeoverJournal, captureSessionPageSnapshot } from "./takeover-journal.mjs";
-import { resolveActiveTab, tabIdentity, openSessionPages } from "./session-tabs.mjs";
+import { resolveActiveTab, tabIdentity, openSessionPages, beginTabModel, declaredModelId, tabModel } from "./session-tabs.mjs";
+import { JournalAccess, LiveJournalStore, beginClassicAction } from "./live-journal.mjs";
 import { executeLeaseHeld, waitForExecuteLeaseIdle } from "./codemode/writer-lease.mjs";
 import {
   BROWSER_VIRTUAL_ORIGIN,
@@ -49,6 +50,60 @@ const CLOSE_FINALIZE_WAIT_MS = 300;
 const TAKEOVER_NOT_GRANTED = Symbol("takeover_not_granted");
 const TAKEOVER_REMEDIATION =
   "Human took control of this session. Immediately call browser_wait_for_release to wait until the user releases control and receive a summary of what they did, then resume automatically.";
+
+const CLASSIC_NAVIGATION_TOOLS = new Set(["browser_navigate", "browser_navigate_back", "browser_navigate_forward", "browser_reload"]);
+
+// What a Classic call is about to allocate in a running context, judged before it runs. Clicks,
+// popups and browser_run_code_unsafe cannot be told apart from reads, so they are not gated here.
+function classicGrowthKind(params, openPages) {
+  const name = String(params?.name || "");
+  const action = params?.arguments?.action;
+  if (name === "browser_tabs") {
+    if (action === "new") return "tab";
+    if (action !== "list") return null;
+  } else if (CLASSIC_NAVIGATION_TOOLS.has(name)) {
+    return "navigation";
+  }
+  // With no tab open, the tool opens one before doing anything else.
+  return openPages === 0 && name !== "browser_close" ? "tab" : null;
+}
+
+// RAM pressure in one snapshot. Automatic sizing gives a byte budget, which is null while the
+// reading is invalid: nothing is evicted on unknown data. Without a budget the percentages rule.
+function memoryPressure(snap, controllerPct) {
+  const budget = snap.memoryBudget;
+  if (budget === null) return { emergency: false, overCeiling: false, evictTakeover: false };
+  if (budget) {
+    const { limitBytes, ceilingBytes, workingSetBytes, effectiveBytes } = budget;
+    return {
+      emergency: workingSetBytes >= ceilingBytes,
+      overCeiling: effectiveBytes >= ceilingBytes,
+      // The midpoint between ceiling and limit, compared without rounding.
+      evictTakeover: 2 * workingSetBytes >= ceilingBytes + limitBytes,
+    };
+  }
+  // Large containers may admit above 90%; being within that ceiling is not an emergency.
+  const admissionPct = [snap.thresholds?.memoryAdmissionPct, controllerPct].find(Number.isFinite) ?? 90;
+  const emergencyPct = Math.max(90, admissionPct);
+  const takeoverEvictPct = Math.max(95, emergencyPct + (100 - emergencyPct) / 2);
+  return {
+    emergency: snap.memoryWorkingSetPct >= emergencyPct,
+    overCeiling: snap.effectiveMemoryPct >= admissionPct,
+    evictTakeover: snap.memoryWorkingSetPct >= takeoverEvictPct,
+  };
+}
+
+function typedToolError(err) {
+  return { isError: true, content: [{ type: "text", text: JSON.stringify(err.toJSON()) }] };
+}
+
+// How a Classic tool result reads in the journal: a timeout may still have acted on the page.
+function classicOutcome(result, signal) {
+  if (signal.aborted) return "unknown";
+  if (!result?.isError) return "done";
+  const text = (result.content || []).map((part) => part?.text || "").join("\n");
+  return /timeout|timed out/i.test(text) ? "unknown" : "error";
+}
 
 function toPublicTakeoverRecord(rec) {
   if (!rec) return null;
@@ -318,6 +373,8 @@ export class McpHost {
     }
 
     this.sessions = new Map();
+    this.liveJournals = new LiveJournalStore();
+    this.journalAccess = new JournalAccess();
     this.tunnelLocalPorts = new Map();
     this.initializingTunnels = new Map();
     this.initializingSessions = new Map();
@@ -509,6 +566,22 @@ export class McpHost {
     }
   }
 
+  // Headroom for growth inside an already admitted session; throws memory_limit_reached. `initial`
+  // marks the session's first page, which a still active startup reservation already pays for.
+  // `owner` lets the core drop the headroom when the session ends.
+  #reserveGrowth(session, kind, initial) {
+    const owner = session.releaseSlot;
+    return this.admission.reserveGrowth({ owner, startup: initial ? owner : undefined, kind });
+  }
+
+  #reserveClassicGrowth(session, params) {
+    // A context which does not exist yet is admitted by its own session slot.
+    if (!session.context) return null;
+    const open = openSessionPages(session.context).length;
+    const kind = classicGrowthKind(params, open);
+    return kind ? this.#reserveGrowth(session, kind, open <= (kind === "tab" ? 0 : 1)) : null;
+  }
+
   async reapplyLoopbackPermission(session) {
     if (!session || session.closed || !session.setLoopbackPermission) return;
     const allow = Boolean(this.tunnelLocalPorts.get(session.tunnelId) ?? session.hasLocalPorts);
@@ -534,9 +607,88 @@ export class McpHost {
       session.actionHistory.shift();
     }
     session.activeStream?.notifyTimelineEvent?.(item);
+    if (item.kind === "takeover" && session.liveJournal) {
+      // Only the hand-over is journaled; what the person does while holding control is not.
+      const marker = session.liveJournal.beginAction({ tabId: null }, { action: item.name });
+      session.liveJournal.finishAction(marker, "done");
+    }
     if (item.kind === "takeover") {
       try { this.actionJournal?.bind(session.clientId, session.id)?.observe(item.name); } catch { /* best effort */ }
     }
+  }
+
+  // The page Classic tools act on, following @playwright/mcp's own current-tab rule.
+  #classicPage(session) {
+    const pages = openSessionPages(session.context);
+    let index = pages.indexOf(session.classicPage);
+    if (index < 0) {
+      index = Math.min(session.classicPageIndex ?? 0, pages.length - 1);
+      session.classicPage = pages[index];
+    }
+    session.classicPageIndex = Math.max(index, 0);
+    return session.classicPage;
+  }
+
+  // Declares the model and journals a Classic call. An invalid model ID rejects the call unrun.
+  async #beginClassicCapture(session, params) {
+    const modelId = declaredModelId(params);
+    const tool = String(params?.name || "");
+    const args = params?.arguments || {};
+    const tabChange = tool === "browser_tabs" && (args.action === "new" || args.action === "select");
+    const tabRead = tool === "browser_tabs" && !tabChange;
+    const before = this.#classicPage(session);
+    const identity = (page) => tabIdentity(session, session.context, page);
+    // The very first call has no page yet; it appears while the tool runs.
+    const page = before ?? {
+      url: () => this.#classicPage(session)?.url() ?? "",
+      locator: (target) => this.#classicPage(session).locator(target),
+    };
+    const startedOn = before ? identity(before) : { tabId: null, contextGeneration: 0 };
+    let finishModel = before && !tabChange && !tabRead ? beginTabModel(session, startedOn, modelId) : null;
+    const finishJournal = await beginClassicAction({ journal: session.liveJournal, identity: startedOn, tool, args, page });
+    return async (outcome) => {
+      if (tabChange && outcome === "done") {
+        const pages = openSessionPages(session.context);
+        session.classicPage = args.action === "new" ? pages.at(-1) : pages[args.index];
+      }
+      const after = this.#classicPage(session);
+      const acted = after && (tabChange || !before) ? identity(after) : null;
+      if (acted && !tabRead) finishModel = beginTabModel(session, acted, modelId);
+      finishModel?.();
+      await finishJournal(outcome, acted ? { tabId: acted.tabId, url: after.url() } : undefined);
+    };
+  }
+
+  requestJournalAccess(sessionId, clientId, tunnelId) {
+    const session = this.getSessionForClient(sessionId, clientId);
+    return this.journalAccess.request(session, tunnelId);
+  }
+
+  // Only the connection that created the session can approve a viewer; the answer for everyone
+  // else does not say whether the code exists.
+  approveJournalAccess(code, clientId, tunnelId, confirm) {
+    const session = this.journalAccess.approve(code, {
+      clientId, tunnelId, confirm, findSession: (id) => this.sessions.get(id),
+    });
+    if (!session) {
+      throw new StructuredError({
+        layer: LAYERS.AUTH,
+        code: ERROR_CODES.SESSION_NOT_FOUND,
+        message: "Unknown or expired approval code for this connection",
+        httpStatus: 404,
+      });
+    }
+    return { sessionId: session.id, sessionName: session.sessionName || "", approved: Boolean(confirm) };
+  }
+
+  readLiveJournal(sessionId, clientId, tunnelId, { cursor = null, ticket } = {}) {
+    const session = this.getSessionForClient(sessionId, clientId);
+    const access = this.journalAccess.access(session, ticket, tunnelId);
+    return { access, ...session.liveJournal.readPage(cursor, access) };
+  }
+
+  revokeJournalAccess(sessionId, clientId, ticket) {
+    this.journalAccess.revoke(this.getSessionForClient(sessionId, clientId).id, ticket);
   }
 
   // Internal only; existing authorized live-session lookup is the ownership boundary.
@@ -667,6 +819,9 @@ export class McpHost {
         ...(cfg.colorScheme ? { colorScheme: cfg.colorScheme } : {}),
       };
     }
+
+    // Admit the replacement before anything of the old context is torn down.
+    const releaseGrowth = this.#reserveGrowth(session, "reset", openSessionPages(session.context).length <= 1);
 
     let resolveGate;
     let rejectGate;
@@ -818,9 +973,14 @@ export class McpHost {
 
     const p = runReset();
     session.resetInFlight = p;
+    let replaced = false;
     try {
-      return await p;
+      const out = await p;
+      replaced = true;
+      return out;
     } finally {
+      if (replaced) releaseGrowth(true);
+      else releaseGrowth();
       if (session.resetInFlight === p) {
         session.resetInFlight = null;
       }
@@ -920,7 +1080,10 @@ export class McpHost {
       flushDownloads: null,
       transport: null,
       mcpServer: null,
+      liveJournal: this.liveJournals.create(),
     };
+    // Code Mode and Live View ask for headroom through the session they already hold.
+    session.reserveGrowth = (kind, initial) => this.#reserveGrowth(session, kind, initial);
 
     let finishInit;
     const pending = { session, cancelled: false, done: new Promise(resolve => { finishInit = resolve; }) };
@@ -994,7 +1157,12 @@ export class McpHost {
                 this.acknowledgePendingTakeoverSummary(session, takeoverId, { stageDownloadsForNextMcp: true }),
               consumePendingTakeoverSummary: () => this.consumePendingTakeoverSummary(session),
             })
-          : await this.createConnection(userConfig, () => this.#ensureContext(session));
+          : await this.createConnection(userConfig, () => this.#ensureContext(session).catch((err) => {
+              // @playwright/mcp flattens this into text; keep it to restore the typed error.
+              const ctx = this.#getRequestContext();
+              if (ctx && err instanceof StructuredError) ctx.contextError = err;
+              throw err;
+            }));
       session.mcpServer = mcpServer;
       if(resolvedMode==="classic"){
         // Pinned Playwright MCP returns a Server with its validated handler
@@ -1011,7 +1179,28 @@ export class McpHost {
               if(extra?.signal?.aborted)cancel?.();
               const signal=extra?.signal?AbortSignal.any([ctx.classicSignal,extra.signal]):ctx.classicSignal;
               signal.throwIfAborted();
-              return await observeRawOperation(original(request,{...extra,signal}),ctx.classicSignal);
+              const settle=await this.#beginClassicCapture(session,request.params);
+              let releaseGrowth;
+              try {
+                releaseGrowth = this.#reserveClassicGrowth(session, request.params);
+              } catch (err) {
+                await settle("error");
+                if (err instanceof StructuredError) return typedToolError(err);
+                throw err;
+              }
+              let result;
+              try {
+                result = await observeRawOperation(original(request, { ...extra, signal }), ctx.classicSignal);
+              } catch (err) {
+                releaseGrowth?.();
+                await settle(signal.aborted ? "unknown" : "error");
+                throw err;
+              }
+              if (!result?.isError) releaseGrowth?.(true);
+              else releaseGrowth?.();
+              if (result?.isError && ctx.contextError) result = typedToolError(ctx.contextError);
+              await settle(classicOutcome(result, signal));
+              return result;
             }finally{if(cancel)extra?.signal?.removeEventListener("abort",cancel);}
           });
           session.classicTracksHandler=true;
@@ -2232,12 +2421,16 @@ export class McpHost {
           const open = openSessionPages(session.context);
           active = resolveActiveTab(session, session.context, { pages: open, human: Boolean(session.takeover.active) });
           pages = await Promise.all(
-            open.map(async (pg, i) => ({
-              index: i,
-              ...tabIdentity(session, session.context, pg),
-              url: typeof pg.url === "function" ? pg.url() : "",
-              title: await this.#readPageTitleFast(pg),
-            }))
+            open.map(async (pg, i) => {
+              const identity = tabIdentity(session, session.context, pg);
+              return {
+                index: i,
+                ...identity,
+                url: typeof pg.url === "function" ? pg.url() : "",
+                title: await this.#readPageTitleFast(pg),
+                model: tabModel(session, identity),
+              };
+            })
           );
           const activePg = active.page;
           const vp = activePg && typeof activePg.viewportSize === "function" ? activePg.viewportSize() : null;
@@ -2291,6 +2484,8 @@ export class McpHost {
           activePageIndex: active.index,
           tabId: active.page ? active.tabId : null,
           contextGeneration: active.contextGeneration,
+          model: tabModel(session, active.page ? active : null),
+          journalVersion: session.liveJournal?.version ?? 0,
         };
       })
     );
@@ -2316,6 +2511,8 @@ export class McpHost {
     );
 
     await this.releaseTakeover(session, "session_closed");
+    session.liveJournal?.dispose();
+    this.journalAccess.dropSession(session.id);
     if (session.activeStream) {
       session.activeStream.cleanup("Session closed");
       session.activeStream = null;
@@ -2360,6 +2557,7 @@ export class McpHost {
   }
 
   async closeTunnelSessions(tunnelId) {
+    this.journalAccess.dropViewer(tunnelId);
     this.tunnelLocalPorts.delete(tunnelId);
     const pending = [...this.initializingSessions.values()].filter(p => p.session.tunnelId === tunnelId);
     for (const init of pending) { init.cancelled = true; init.session.abortController.abort(); }
@@ -2374,8 +2572,9 @@ export class McpHost {
   // passive viewer-pinned sessions past agent idle TTL (protecting active Takeover sessions last).
   async enforceResourcePressure(now = Date.now()) {
     const snap = this.admission.snapshot();
+    const memory = memoryPressure(snap, this.admission.memoryAdmissionPct);
     const underWaitPressure = snap.queuedSessions > 0;
-    const underMemEmergency = snap.memoryWorkingSetPct >= 90;
+    const underMemEmergency = memory.emergency;
     const underShmEmergency = snap.shmPct >= 80;
     if (!underWaitPressure && !underMemEmergency && !underShmEmergency) {
       return { demotedHd: 0, evicted: [] };
@@ -2394,7 +2593,7 @@ export class McpHost {
     const mustEvict =
       underMemEmergency ||
       underShmEmergency ||
-      (underWaitPressure && snap.effectiveMemoryPct >= this.admission.memoryAdmissionPct);
+      (underWaitPressure && memory.overCeiling);
     if (!mustEvict) {
       return { demotedHd, evicted };
     }
@@ -2404,7 +2603,7 @@ export class McpHost {
       if (session.closed || session.inFlightCalls.size > 0) continue;
       const pastNormalTtl = now >= session.lastAgentActivityAt + this.sessionTtlMs;
       if (!pastNormalTtl) continue;
-      if (session.takeover.active && snap.memoryWorkingSetPct < 95 && snap.shmPct < 90) continue;
+      if (session.takeover.active && !memory.evictTakeover && snap.shmPct < 90) continue;
       candidates.push(session);
     }
 

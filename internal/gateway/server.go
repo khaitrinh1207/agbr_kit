@@ -1398,7 +1398,9 @@ func isAllowedBrowserProxyRoute(method, p string) bool {
 		return method == http.MethodGet
 	case len(parts) == 4 && parts[0] == "api" && parts[1] == "live" && parts[2] == "takeover-wait" && isSingleNonEmptySegment(parts[3]):
 		return method == http.MethodGet
-	case len(parts) == 4 && parts[0] == "api" && parts[1] == "live" && (parts[2] == "takeover" || parts[2] == "rename" || parts[2] == "close" || parts[2] == "upload") && isSingleNonEmptySegment(parts[3]):
+	case len(parts) == 4 && parts[0] == "api" && parts[1] == "live" && (parts[2] == "takeover" || parts[2] == "rename" || parts[2] == "close" || parts[2] == "upload" || parts[2] == "journal" || parts[2] == "journal-access") && isSingleNonEmptySegment(parts[3]):
+		return method == http.MethodPost
+	case p == "/api/live/journal-approve":
 		return method == http.MethodPost
 	default:
 		return false

@@ -136,6 +136,7 @@ export function attachSessionStream({
   onDispose = null,
   getTakeoverJournal = null,
   getActionHistory = null,
+  reserveGrowth = null,
   initialFrameFallbackMs = 150,
 }) {
   let disposed = false;
@@ -1377,6 +1378,18 @@ export function attachSessionStream({
     });
   }
 
+  // One reservation per allocation; operation() resolves true only when it really succeeded.
+  async function grow(kind, initial, operation) {
+    const release = reserveGrowth?.(kind, initial);
+    let succeeded = false;
+    try {
+      succeeded = await operation();
+    } finally {
+      if (succeeded) release?.(true);
+      else release?.();
+    }
+  }
+
   async function attachToPage(requestedIndex, pinnedPage = undefined) {
     if (disposed || suspended) return;
     const pages = openPages();
@@ -2052,48 +2065,51 @@ export function attachSessionStream({
         try {
           notifyInputActivityThrottled();
           const guard = captureStreamWrite();
-          await guard.run(async assertCurrent => {
-          const curVp = typeof activePage?.viewportSize === "function" ? activePage.viewportSize() : null;
-          const targetContext = context;
-          assertCurrent();
-          const next = await targetContext.newPage();
-          if (next.isClosed?.()) {
-            clientWs.sendJson({
-              type: "pageCreated",
-              id: replyId,
-              error: { code: ERROR_CODES.MAX_PAGES_EXCEEDED, message: "Maximum tabs per session reached" },
-            });
-            return;
-          }
-          assertCurrent();
-          await next.setViewportSize?.(curVp || { width: 1280, height: 800 }).catch(() => {});
-          trackBackgroundPage(next);
-          if (typeof msg.url === "string" && /^https?:\/\//i.test(msg.url.trim())) {
+          await guard.run(assertCurrent => grow("tab", openPages().length === 0, async () => {
+            const curVp = typeof activePage?.viewportSize === "function" ? activePage.viewportSize() : null;
+            const targetContext = context;
             assertCurrent();
-            await next.goto(msg.url.trim(), { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
-          }
-          const updated = openPages();
-          const idx = updated.indexOf(next);
-          assertCurrent();
-          if (idx < 0) throw new Error("New tab closed before it could be selected");
-          getTakeoverJournal?.()?.recordTabEvent("opened", typeof next.url === "function" ? next.url() : "", idx, next);
-          await attachToPage(idx, next);
-          if (!disposed && !clientWs.closed) {
-            clientWs.sendJson({
-              type: "pageCreated",
-              id: replyId,
-              pageIndex: activePageIndex,
-              pages: describePages(),
-              error: null,
-            });
-          }
-          });
+            const next = await targetContext.newPage();
+            if (next.isClosed?.()) {
+              clientWs.sendJson({
+                type: "pageCreated",
+                id: replyId,
+                error: { code: ERROR_CODES.MAX_PAGES_EXCEEDED, message: "Maximum tabs per session reached" },
+              });
+              return false;
+            }
+            assertCurrent();
+            await next.setViewportSize?.(curVp || { width: 1280, height: 800 }).catch(() => {});
+            trackBackgroundPage(next);
+            let loaded = true;
+            if (typeof msg.url === "string" && /^https?:\/\//i.test(msg.url.trim())) {
+              assertCurrent();
+              await next.goto(msg.url.trim(), { waitUntil: "domcontentloaded", timeout: 15_000 })
+                .catch(() => { loaded = false; });
+            }
+            const updated = openPages();
+            const idx = updated.indexOf(next);
+            assertCurrent();
+            if (idx < 0) throw new Error("New tab closed before it could be selected");
+            getTakeoverJournal?.()?.recordTabEvent("opened", typeof next.url === "function" ? next.url() : "", idx, next);
+            await attachToPage(idx, next);
+            if (!disposed && !clientWs.closed) {
+              clientWs.sendJson({
+                type: "pageCreated",
+                id: replyId,
+                pageIndex: activePageIndex,
+                pages: describePages(),
+                error: null,
+              });
+            }
+            return loaded;
+          }));
         } catch (err) {
           if (!disposed && !clientWs.closed) {
             clientWs.sendJson({
               type: "pageCreated",
               id: replyId,
-              error: { message: err instanceof Error ? err.message : String(err) },
+              error: { ...(err?.code ? { code: err.code } : {}), message: err instanceof Error ? err.message : String(err) },
             });
           }
         }
@@ -2347,7 +2363,7 @@ export function attachSessionStream({
         const needsSeed = Boolean(isLeftPress && !clipboardSeeded && requestedPage);
         const needsFlush = Boolean(journal && isFocusChangingInput && journal.activeInputDirty &&
           typeof journal.flushActiveInputBounded === "function");
-        const raw = guard.run(async assertCurrent => {
+        const dispatch = async assertCurrent => {
           assertCurrent();
           if (needsSeed) {
             clipboardSeeded = true;
@@ -2373,8 +2389,13 @@ export function attachSessionStream({
           const pending = sendCdp(msg.method, params, msg.id ?? null);
           if (isLeftRelease || isActivateKeyUp) schedulePostClickClipboardSync();
           // HTTP/WS control may change before this settles. The writer lease remains held.
-          await pending;
-        }).catch(rejectQueuedTakeover);
+          const result = await pending;
+          return Boolean(result) && !result.errorText;
+        };
+        // Headroom is asked before the journal records a navigation: a refused one never happened.
+        const raw = guard.run(isToolbarNav
+          ? assertCurrent => grow("navigation", openPages().length <= 1, () => dispatch(assertCurrent))
+          : dispatch).catch(rejectQueuedTakeover);
         if (needsSeed || needsFlush) return raw;
         // Normal CDP commands are sent synchronously in order; overlapping raw
         // sends share the same human epoch's writer lease until all have settled.

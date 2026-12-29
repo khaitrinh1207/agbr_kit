@@ -84,6 +84,8 @@ type KeyModifier = "Alt" | "Control" | "ControlOrMeta" | "Meta" | "Shift";
 // "- removed" lines, max 40), or \`elements\` when the page navigated; "interactive" -> + \`elements\`.
 // Changes that happen later than the settle window are not included: waitForText/waitFor, then snapshot({ diff: true }).
 // Element lines look like: e12 button "Sign in" [disabled]. Values of inputs and of role=textbox editors are never included.
+// The Live View Journal lists each action for the person watching; typed values are shown only to the verified session
+// owner and secret-looking ones are never kept. Declare your exact model ID as model_id on browser_execute; never guess.
 type Observe = true | "diff" | "interactive";
 type Observed = { ok: true; url: string; title: string; navigated: boolean; newTab?: { index: number; url: string }; dialog?: { type: string; message: string; action: string }; changes?: string; elements?: string };
 // missTimeout: fail after this many ms when NO element matches (default: wait the full timeout, 15000 ms).

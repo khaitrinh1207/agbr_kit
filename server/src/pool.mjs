@@ -40,6 +40,10 @@ export const CHROMIUM_ENABLED_FEATURES = Object.freeze([
   "HttpsUpgrades",
 ]);
 
+// A surplus empty Chromium lives this long for reuse, or not at all once the working set is this high.
+const DEFAULT_IDLE_TRIM_MS = 10_000;
+const TRIM_PRESSURE_PCT = 70;
+
 const SCRUBBED_ENV_KEYS = [
   "PATH",
   "HOME",
@@ -262,6 +266,7 @@ export class WorkerPool {
         ? Boolean(options.noSandbox)
         : String(process.env.CHROMIUM_NO_SANDBOX || "").toLowerCase() === "true";
     this.getWorkingSetPct = options.getWorkingSetPct || (() => 0);
+    this.idleTrimMs = parsePositiveInt(options.idleTrimMs, DEFAULT_IDLE_TRIM_MS);
     this.launchBrowser = options.launchBrowser || ((launchOpts) => chromium.launch(launchOpts));
     this.shmReapIntervalMs = parsePositiveInt(options.shmReapIntervalMs, 60_000);
     this.shmDir = options.shmDir || "/dev/shm";
@@ -453,9 +458,11 @@ export class WorkerPool {
           closed: false,
           cdpSession: null,
           cdpPromise: null,
+          idleTimer: null,
           contextCreateChain: Promise.resolve(),
         };
         browser.on?.("disconnected", () => {
+          clearTimeout(worker.idleTimer);
           worker.closed = true;
           worker.draining = true;
           worker.cdpSession = null;
@@ -488,6 +495,7 @@ export class WorkerPool {
     if (worker.closed) return;
     worker.closed = true;
     worker.draining = true;
+    clearTimeout(worker.idleTimer);
     this.workers = this.workers.filter((w) => w !== worker);
     if (worker.cdpSession) {
       try {
@@ -502,6 +510,38 @@ export class WorkerPool {
     } catch {
       /* ignore */
     }
+  }
+
+  // Surplus means healthy, with no active or pending context, and above the warm floor.
+  #isSurplusIdle(worker) {
+    return (
+      !this.closed &&
+      !worker.closed &&
+      !worker.draining &&
+      worker.activeContexts + worker.pendingContexts === 0 &&
+      this.#healthyWorkerCount() > Math.min(this.warmWorkers, this.maxWorkers)
+    );
+  }
+
+  // Called when `worker` may have just emptied: trim now under memory pressure, otherwise after a grace period.
+  async #trimIdleWorkers(worker) {
+    if (this.getWorkingSetPct() >= TRIM_PRESSURE_PCT) {
+      const closing = [];
+      // #closeWorker unlists synchronously, so each check sees the floor left by the previous one.
+      for (const candidate of this.workers) {
+        if (this.#isSurplusIdle(candidate)) closing.push(this.#closeWorker(candidate));
+      }
+      await Promise.all(closing);
+      return;
+    }
+    clearTimeout(worker.idleTimer);
+    worker.idleTimer = null;
+    // A later release arms a busy worker; a closed, draining or shutting-down one never needs a timer.
+    if (this.closed || worker.closed || worker.draining || worker.activeContexts + worker.pendingContexts > 0) return;
+    worker.idleTimer = setTimeout(() => {
+      if (this.#isSurplusIdle(worker)) void this.#closeWorker(worker);
+    }, this.idleTrimMs);
+    worker.idleTimer.unref?.();
   }
 
   async #ensureWorkerCdpSession(worker) {
@@ -752,6 +792,8 @@ export class WorkerPool {
       if (!context && worker.draining && worker.activeContexts + worker.pendingContexts === 0) {
         await this.#closeWorker(worker);
         this.#maybeMaintainWarmFloor();
+      } else if (!context) {
+        await this.#trimIdleWorkers(worker);
       }
     }
 
@@ -810,6 +852,7 @@ export class WorkerPool {
       if (worker.draining && worker.activeContexts + worker.pendingContexts === 0) {
         await this.#closeWorker(worker);
       }
+      await this.#trimIdleWorkers(worker);
       // Keep warm floor alive without exceeding maxWorkers if pool isn't shutting down.
       this.#maybeMaintainWarmFloor();
     };

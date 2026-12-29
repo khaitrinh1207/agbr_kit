@@ -314,10 +314,38 @@ type FileStageEntry struct {
 
 // LivePageSummary describes one open browser tab inside a session.
 type LivePageSummary struct {
-	Index int    `json:"index"`
-	URL   string `json:"url"`
-	Title string `json:"title"`
+	Index             int        `json:"index"`
+	URL               string     `json:"url"`
+	Title             string     `json:"title"`
+	TabID             string     `json:"tabId,omitempty"`
+	ContextGeneration int        `json:"contextGeneration,omitempty"`
+	Model             *LiveModel `json:"model,omitempty"`
 }
+
+// LiveModel is the model an agent declared for the calls operating a tab. ModelID is null when the
+// agent did not declare one. State is "running", "last" or "none".
+type LiveModel struct {
+	ModelID *string `json:"modelId"`
+	Running int     `json:"running"`
+	State   string  `json:"state"`
+}
+
+// JournalApproveRequest is sent by the connection that created a session to approve a Live View
+// viewer that asked to see journal values. Confirm false only describes the request.
+type JournalApproveRequest struct {
+	Code    string `json:"code"`
+	Confirm bool   `json:"confirm"`
+}
+
+// JournalApproval names the session a journal approval code belongs to.
+type JournalApproval struct {
+	SessionID   string `json:"sessionId"`
+	SessionName string `json:"sessionName"`
+	Approved    bool   `json:"approved"`
+}
+
+// ErrJournalCodeNotFound means no session of this connection has the approval code.
+var ErrJournalCodeNotFound = errors.New("unknown or expired approval code")
 
 // LiveViewport describes the active page viewport dimensions.
 type LiveViewport struct {
@@ -355,6 +383,8 @@ type LiveSessionSummary struct {
 	Viewport           *LiveViewport     `json:"viewport,omitempty"`
 	Pages              []LivePageSummary `json:"pages"`
 	ActivePageIndex    int               `json:"activePageIndex"`
+	Model              *LiveModel        `json:"model,omitempty"`
+	JournalVersion     int64             `json:"journalVersion,omitempty"`
 }
 
 // LiveSessionsResponse is returned by GET /api/live/sessions.

@@ -4,7 +4,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
@@ -74,6 +76,7 @@ function spawnMCP(opts = {}) {
     profile: "local",
     profilesFile: PROFILES_FILE,
     mode: opts.mode || "",
+    env: opts.env || {},
     clientName: "e2e-live-ui",
   });
 }
@@ -318,5 +321,124 @@ test("E2E-11: Zero-terminal browser_live_view MCP tool, mid-script Code Mode Tak
     if (browser) await browser.close();
     await mcp.closeGraceful();
     server.close();
+  }
+});
+
+// `agbr journal approve` only takes an answer from a terminal, so script(1) provides one.
+async function approveAsPerson(code, env) {
+  const command = [BIN, "journal", "approve", code].map((part) => `'${part}'`).join(" ");
+  const proc = spawn("script", ["-qec", command, "/dev/null"], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+  let output = "";
+  let answered = false;
+  const read = (chunk) => {
+    output += chunk.toString("utf8");
+    if (!answered && output.includes("[y/N]")) {
+      answered = true;
+      proc.stdin.write("y\n");
+    }
+  };
+  proc.stdout.on("data", read);
+  proc.stderr.on("data", read);
+  const timer = setTimeout(() => proc.kill("SIGKILL"), 20000);
+  const status = await new Promise((resolve) => proc.on("exit", resolve));
+  clearTimeout(timer);
+  return { status, output };
+}
+
+async function openLiveView(mcp, browser) {
+  const res = await mcp.callTool("browser_live_view", { open: false });
+  assert.ok(!res.error && !res.result?.isError, `browser_live_view failed: ${JSON.stringify(res)}`);
+  const link = res.result.content[0].text.match(/(http:\/\/127\.0\.0\.1:\d+\/\?nonce=[^\s#]+(#\S+)?)/);
+  assert.ok(link, "browser_live_view returned no link");
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  await page.goto(link[1], { waitUntil: "domcontentloaded" });
+  return page;
+}
+
+async function openJournalOf(page, sessionName) {
+  await page.locator(".session-row", { hasText: sessionName }).click();
+  await page.click("#journal-btn");
+  await page.locator("#journal-entries .jr-entry").first().waitFor({ timeout: 15000 });
+}
+
+async function requestValues(page) {
+  await page.click("#journal-unlock");
+  await page.locator("#journal-code code").waitFor({ timeout: 10000 });
+  const code = /approve ([A-Z0-9-]+)/.exec(await page.locator("#journal-code code").textContent());
+  assert.ok(code, "the panel shows the approval command");
+  return code[1];
+}
+
+test("E2E-12: Journal values reach only the approved viewer, even with one shared connect key", {
+  skip: process.platform !== "linux" && "needs util-linux script(1) to provide a terminal",
+}, async () => {
+  const dirs = ["owner", "other"].map((name) => fs.mkdtempSync(path.join(os.tmpdir(), `agbr-${name}-`)));
+  // Separate registry directories: each `agbr mcp` gets its own Live View and its own approval socket.
+  const [ownerEnv, otherEnv] = dirs.map((dir) => ({ AGBR_UI_REGISTRY_DIR: dir, AGBR_UI_PORT: "0" }));
+  const owner = spawnMCP({ mode: "code", env: ownerEnv });
+  const other = spawnMCP({ mode: "code", env: otherEnv });
+  const form = `data:text/html,${encodeURIComponent('<title>Delivery</title><form aria-label="Delivery"><label for="n">Full name</label><input id="n"></form>')}`;
+  let browser;
+
+  try {
+    await owner.init();
+    await other.init();
+    const filled = await owner.callTool("browser_execute", {
+      code: `await browser.goto(${JSON.stringify(form)}); await browser.fill("#n", "OWNERmarker"); return 1;`,
+      session_name: "journal-owner",
+      model_id: "e2e-model",
+    });
+    assert.ok(!filled.error && !filled.result?.isError, `fill failed: ${JSON.stringify(filled)}`);
+    const idle = await other.callTool("browser_execute", { code: "return 1 + await browser.url().then(() => 0);", session_name: "journal-other" });
+    assert.ok(!idle.error && !idle.result?.isError, `second agent failed: ${JSON.stringify(idle)}`);
+
+    browser = await chromium.launch({ headless: true });
+    const mine = await openLiveView(owner, browser);
+    const theirs = await openLiveView(other, browser);
+    let ticket = "";
+    let sessionId = "";
+    mine.on("request", (request) => {
+      const match = /\/api\/live\/journal\/([^/?]+)$/.exec(request.url());
+      const sent = match && request.postDataJSON()?.ticket;
+      if (sent) [sessionId, ticket] = [match[1], sent];
+    });
+
+    await openJournalOf(mine, "journal-owner");
+    await openJournalOf(theirs, "journal-owner");
+    const journalText = (page) => page.locator("#journal").textContent();
+    for (const page of [mine, theirs]) {
+      assert.ok(!(await journalText(page)).includes("OWNERmarker"), "no value before approval");
+    }
+
+    // The other agent holds the same key, but its connection did not create the session.
+    const theirCode = await requestValues(theirs);
+    const refused = await approveAsPerson(theirCode, otherEnv);
+    assert.notEqual(refused.status, 0, `approval through the wrong process must fail: ${refused.output}`);
+
+    const myCode = await requestValues(mine);
+    const approved = await approveAsPerson(myCode, ownerEnv);
+    assert.equal(approved.status, 0, `owner approval failed: ${approved.output}`);
+    await mine.waitForFunction(() => document.getElementById("journal").textContent.includes("OWNERmarker"), null, { timeout: 15000 });
+
+    // A copied ticket is useless on another connection, and that viewer's own panel stays masked.
+    assert.ok(ticket && sessionId, "the approved viewer sent its ticket");
+    const replay = await theirs.evaluate(async ({ sessionId, ticket }) => {
+      const response = await fetch(`/api/live/journal/${sessionId}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket }),
+      });
+      return { status: response.status, body: await response.json() };
+    }, { sessionId, ticket });
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.access, "viewer");
+    assert.ok(replay.body.entries.some((entry) => entry.action === "fill" && entry.masked));
+    assert.ok(!JSON.stringify(replay.body).includes("OWNERmarker"));
+    await theirs.waitForTimeout(3500); // more than two of its pairing polls
+    assert.ok(!(await journalText(theirs)).includes("OWNERmarker"), "the other viewer never sees the value");
+  } finally {
+    if (browser) await browser.close();
+    await owner.closeGraceful();
+    await other.closeGraceful();
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
