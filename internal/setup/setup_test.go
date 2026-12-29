@@ -254,6 +254,7 @@ func TestSetupRerunRejectsBadStoredRAMCeiling(t *testing.T) {
 		{"1024m", "BROWSER_MEM_LIMIT is below minimum 2560 MiB"},
 		{"2684354559", "BROWSER_MEM_LIMIT is below minimum 2560 MiB"},
 		{"1048576m", "BROWSER_MEM_LIMIT exceeds maximum 15360 MiB"},
+		{"4294971392m", "BROWSER_MEM_LIMIT exceeds maximum 15360 MiB"},
 		{"4294967297", "BROWSER_MEM_LIMIT is not a whole number of MiB"},
 		{"4194305k", "BROWSER_MEM_LIMIT is not a whole number of MiB"},
 		{"2684354561b", "BROWSER_MEM_LIMIT is not a whole number of MiB"},

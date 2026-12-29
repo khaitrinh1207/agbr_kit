@@ -218,6 +218,9 @@ test("trial_missing_sample", async () => {
 
 test("a live process tree is sampled from /proc and cgroup v2", async (t) => {
   if (!linux) return t.skip("needs Linux /proc and cgroup v2");
+  if (!fs.existsSync("/sys/fs/cgroup/memory.current") || !fs.existsSync("/sys/fs/cgroup/memory.max")) {
+    return t.skip("needs the cgroup v2 memory controller");
+  }
   const seen = [];
   // Gaps over three intervals mean a missing sample, so the interval stays wide on a loaded runner.
   const stop = sampleTrial(process.pid, 500, { onSample: (value) => seen.push(value) });

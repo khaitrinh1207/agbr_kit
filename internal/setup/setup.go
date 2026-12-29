@@ -326,9 +326,13 @@ func storedRAMCeilingMiB(raw string, hostRAM int64) (int, error) {
 		return 0, nil
 	}
 	size, ok := parseByteSize(raw)
-	mib := int(size >> 20)
 	maxMiB := int(hostRAM - HostReserveRAMMiB)
 	const hint = "pass --ram-mib to replace it"
+	wholeMiB := size >> 20
+	if wholeMiB > math.MaxInt {
+		return 0, fmt.Errorf("stored BROWSER_MEM_LIMIT exceeds maximum %d MiB after reserving %d MiB for the host; %s", maxMiB, HostReserveRAMMiB, hint)
+	}
+	mib := int(wholeMiB)
 	switch {
 	case !ok:
 		return 0, fmt.Errorf("stored BROWSER_MEM_LIMIT is not a whole byte size such as 4096m or 4g; %s", hint)

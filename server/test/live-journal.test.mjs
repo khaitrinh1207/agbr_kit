@@ -9,6 +9,7 @@ import { LiveJournalStore, beginSdkAction, safeJournalUrl } from "../src/live-jo
 const ID_A = { tabId: "t-aaaaaaaaaaaaaaaa", contextGeneration: 1 };
 const ID_B = { tabId: "t-bbbbbbbbbbbbbbbb", contextGeneration: 1 };
 const MARK = "MARKERvalue123";
+const chromiumTest = { skip: process.env.AGBR_RUN_CHROMIUM_TESTS !== "1" && "requires the Chromium integration image" };
 
 function field(extra = {}) {
   return {
@@ -236,7 +237,7 @@ document.getElementById("plan").addEventListener("change", (event) => {
 });
 </script>`;
 
-test("a value is never readable while running, nor after its field turned sensitive or was replaced", async () => {
+test("a value is never readable while running, nor after its field turned sensitive or was replaced", chromiumTest, async () => {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -281,7 +282,7 @@ const PROBES = `<!doctype html><form aria-label="Cost">
 document.getElementById("host").attachShadow({mode:"open"}).innerHTML = "<label for='sh'>Shadow field</label><input id='sh'>";
 </script>`;
 
-test("a field costs one page call before the action and one after it", async () => {
+test("a field costs one page call before the action and one after it", chromiumTest, async () => {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -362,7 +363,7 @@ const FIXTURE = `<!doctype html>
 document.getElementById("host").attachShadow({mode:"open"}).innerHTML = "<label for='sh'>Shadow field</label><input id='sh'>";
 </script>`;
 
-test("DOM evidence: labels, forms, sensitive fields, verification and menu paths in real Chromium", async () => {
+test("DOM evidence: labels, forms, sensitive fields, verification and menu paths in real Chromium", chromiumTest, async () => {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
