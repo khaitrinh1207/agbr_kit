@@ -69,6 +69,8 @@ curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts
 agbr setup -a
 ```
 
+If the installer prints an `export PATH=…` command, run it before `agbr setup`. When it installs to `~/.local/bin`, it also adds that folder to your bash or zsh startup file for new terminals. To leave your shell files alone, end the first command with `| AGBR_NO_MODIFY_PATH=1 sh`.
+
 Setup picks memory limits, starts two containers, checks them, and prints a **connect key**. The key is shown only once. On a fresh 8 GiB host, setup leaves 1 GiB for the host. The browser keeps 512 MiB of its 7 GiB limit for growth, giving it a 6.5 GiB admission budget. On a 96 GiB host the budget is 93 GiB. Running `agbr setup -a` again keeps the saved browser limit. Use `--ram-mib` to change it. See [memory sizing and examples](docs/configuration.md#server-settings).
 
 ### 2. Save the key on your machine

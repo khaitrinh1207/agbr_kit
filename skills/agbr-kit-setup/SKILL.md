@@ -22,6 +22,8 @@ curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts
 agbr setup -a
 ```
 
+For a `~/.local/bin` install outside `PATH`, the installer adds it to the bash or zsh startup file (`AGBR_NO_MODIFY_PATH=1` on `sh` disables this). The current and non-interactive shells do not pick that up: run `export PATH="$HOME/.local/bin:$PATH"` first.
+
 Stop after the server reports readiness. A fresh setup or explicit rotation shows
 the new key once. Keep it private and never quote it in chat, logs or examples.
 Repeat setup retains the active key. There is no client picker or generated MCP

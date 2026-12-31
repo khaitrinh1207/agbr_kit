@@ -6,6 +6,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | sh
 #   AGBR_VERSION=v1.0.0 curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/khaitrinh1207/agbr_kit/main/scripts/install.sh | AGBR_NO_MODIFY_PATH=1 sh
 set -eu
 
 REPO="khaitrinh1207/agbr_kit"
@@ -85,6 +86,37 @@ check_dir_writable() {
     echo "Hint: omit INSTALL_DIR to install into ${HOME:-~}/.local/bin without sudo, or re-run with sudo for a system-wide install." >&2
     exit 1
   fi
+}
+
+shell_rc_file() {
+  case "${SHELL:-}" in
+    */zsh) echo "${ZDOTDIR:-$HOME}/.zshrc" ;;
+    */bash)
+      # macOS terminals start login shells, which do not read .bashrc.
+      if [ "$OS" != "darwin" ]; then
+        echo "${HOME}/.bashrc"
+      elif [ -e "${HOME}/.bash_profile" ]; then
+        echo "${HOME}/.bash_profile"
+      else
+        echo "${HOME}/.profile"
+      fi
+      ;;
+  esac
+}
+
+# Adds ~/.local/bin to the PATH of future bash or zsh terminals.
+persist_path() {
+  rc="$(shell_rc_file)"
+  [ -n "$rc" ] || return 1
+  # shellcheck disable=SC2016 # expanded by the user's shell, not here
+  line='export PATH="$HOME/.local/bin:$PATH"'
+  if ! grep -qxF "$line" "$rc" 2>/dev/null; then
+    if ! printf '\n# Added by the agbr-kit installer\n%s\n' "$line" 2>/dev/null >>"$rc"; then
+      echo "Note: could not update ${rc}."
+      return 1
+    fi
+  fi
+  echo "PATH is set in ${rc}; new terminals will find agbr."
 }
 
 OS="$(detect_os)"
@@ -204,11 +236,23 @@ case "$RESOLVED_BIN" in
     ;;
 esac
 
-if [ "$IN_PATH" -eq 0 ]; then
-  echo "Note: add ${TARGET_DIR} to your PATH (e.g. export PATH=\"${TARGET_DIR}:\$PATH\")."
-fi
-
 if [ "$SHADOWED" -eq 1 ]; then
   echo "Warning: ${RESOLVED_BIN} appears earlier in your PATH and shadows ${INSTALLED_BIN}." >&2
   echo "  Remove the older binary (e.g. sudo rm -f \"${RESOLVED_BIN}\") or place ${TARGET_DIR} earlier in PATH." >&2
+fi
+
+# Printed last so the command to copy is the final thing on screen.
+if [ "$IN_PATH" -eq 0 ]; then
+  echo
+  PERSISTED=0
+  if [ "${AGBR_NO_MODIFY_PATH:-0}" != "1" ] && [ "$TARGET_DIR" = "${HOME:-}/.local/bin" ] && persist_path; then
+    PERSISTED=1
+  fi
+  echo "To use agbr in THIS terminal, run:"
+  echo
+  echo "  export PATH=\"${TARGET_DIR}:\$PATH\""
+  echo
+  if [ "$PERSISTED" -eq 0 ]; then
+    echo "To keep it, add that line to your shell config."
+  fi
 fi

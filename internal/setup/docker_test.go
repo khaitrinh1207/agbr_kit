@@ -1805,4 +1805,144 @@ esac
 			})
 		}
 	})
+
+	// PATH setup for ~/.local/bin. INSTALL_DIR is explicit so hosts with a writable /usr/local/bin stay untouched.
+	unameDir := t.TempDir()
+	writeExecutableStub(t, filepath.Join(unameDir, "uname"), `#!/bin/sh
+case "${1:-}" in
+  -m) echo x86_64 ;;
+  *) echo "${FAKE_OS:-Linux}" ;;
+esac
+`)
+	const rcLine = `export PATH="$HOME/.local/bin:$PATH"`
+	install := func(t *testing.T, home string, env ...string) string {
+		t.Helper()
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append([]string{
+			"HOME=" + home,
+			"INSTALL_DIR=" + filepath.Join(home, ".local", "bin"),
+			"PATH=" + fakeBin + ":" + unameDir + ":/usr/bin:/bin",
+		}, env...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("install.sh failed: %v\noutput:\n%s", err, string(out))
+		}
+		return string(out)
+	}
+	currentShellCommand := func(home string) string {
+		return fmt.Sprintf(`export PATH="%s/.local/bin:$PATH"`, home)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		env      []string
+		existing string
+		want     string
+	}{
+		{name: "bash on Linux", env: []string{"SHELL=/bin/bash"}, want: ".bashrc"},
+		{name: "bash on macOS", env: []string{"SHELL=/bin/bash", "FAKE_OS=Darwin"}, want: ".profile"},
+		{name: "bash on macOS with bash_profile", env: []string{"SHELL=/bin/bash", "FAKE_OS=Darwin"}, existing: ".bash_profile", want: ".bash_profile"},
+		{name: "zsh", env: []string{"SHELL=/usr/bin/zsh"}, want: ".zshrc"},
+	} {
+		t.Run("adds PATH once for "+tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			if tc.existing != "" {
+				// No trailing newline: the added line must not be glued to the user's last line.
+				if err := os.WriteFile(filepath.Join(home, tc.existing), []byte("alias a=b"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first := install(t, home, tc.env...)
+			second := install(t, home, tc.env...)
+
+			rc := filepath.Join(home, tc.want)
+			content, err := os.ReadFile(rc)
+			if err != nil {
+				t.Fatalf("expected %s to be written: %v\noutput:\n%s", rc, err, first)
+			}
+			count := 0
+			for _, line := range strings.Split(string(content), "\n") {
+				if line == rcLine {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("expected exactly one PATH line in %s, got %d:\n%s", rc, count, content)
+			}
+			if tc.existing != "" && !strings.HasPrefix(string(content), "alias a=b\n") {
+				t.Fatalf("existing content was altered:\n%s", content)
+			}
+			for _, out := range []string{first, second} {
+				if !strings.Contains(out, currentShellCommand(home)) || !strings.Contains(out, rc) {
+					t.Fatalf("expected rc path and current-shell command, got:\n%s", out)
+				}
+			}
+		})
+	}
+
+	t.Run("zsh honors ZDOTDIR", func(t *testing.T) {
+		home, zdotdir := t.TempDir(), t.TempDir()
+		install(t, home, "SHELL=/bin/zsh", "ZDOTDIR="+zdotdir)
+		content, err := os.ReadFile(filepath.Join(zdotdir, ".zshrc"))
+		if err != nil || !strings.Contains(string(content), rcLine) {
+			t.Fatalf("expected PATH line in ZDOTDIR/.zshrc: %v\n%s", err, content)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{name: "opt-out", env: []string{"SHELL=/bin/bash", "AGBR_NO_MODIFY_PATH=1"}},
+		{name: "unsupported shell", env: []string{"SHELL=/usr/bin/fish"}},
+		{name: "empty SHELL", env: []string{"SHELL="}},
+	} {
+		t.Run("leaves shell config alone on "+tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			out := install(t, home, tc.env...)
+			entries, err := os.ReadDir(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != ".local" {
+				t.Fatalf("expected only .local in HOME, got %v\noutput:\n%s", entries, out)
+			}
+			if !strings.Contains(out, currentShellCommand(home)) {
+				t.Fatalf("expected current-shell command, got:\n%s", out)
+			}
+		})
+	}
+
+	t.Run("leaves shell config alone for a custom INSTALL_DIR", func(t *testing.T) {
+		home, target := t.TempDir(), filepath.Join(t.TempDir(), "bin")
+		out := install(t, home, "SHELL=/bin/bash", "INSTALL_DIR="+target)
+		if _, err := os.Stat(filepath.Join(home, ".bashrc")); !os.IsNotExist(err) {
+			t.Fatalf("expected no .bashrc: %v\noutput:\n%s", err, out)
+		}
+		if !strings.Contains(out, fmt.Sprintf(`export PATH="%s:$PATH"`, target)) {
+			t.Fatalf("expected current-shell command, got:\n%s", out)
+		}
+	})
+
+	t.Run("install still succeeds when the shell config cannot be written", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.Mkdir(filepath.Join(home, ".bashrc"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		out := install(t, home, "SHELL=/bin/bash")
+		if !strings.Contains(out, "could not update") || !strings.Contains(out, currentShellCommand(home)) {
+			t.Fatalf("expected a manual PATH note, got:\n%s", out)
+		}
+	})
+
+	t.Run("leaves shell config alone when already in PATH", func(t *testing.T) {
+		home := t.TempDir()
+		out := install(t, home, "SHELL=/bin/bash", "PATH="+fakeBin+":"+filepath.Join(home, ".local", "bin")+":/usr/bin:/bin")
+		if _, err := os.Stat(filepath.Join(home, ".bashrc")); !os.IsNotExist(err) {
+			t.Fatalf("expected no .bashrc: %v\noutput:\n%s", err, out)
+		}
+		if strings.Contains(out, "export PATH") {
+			t.Fatalf("expected no PATH instructions, got:\n%s", out)
+		}
+	})
 }
