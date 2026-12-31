@@ -23,6 +23,13 @@ var (
 	procSetConsoleMode = kernel32DLL.NewProc("SetConsoleMode")
 )
 
+// isTerminalFile asks for the console mode, which only a real console has; NUL is refused.
+func isTerminalFile(f *os.File) bool {
+	var mode uint32
+	r, _, _ := procGetConsoleMode.Call(f.Fd(), uintptr(unsafe.Pointer(&mode)))
+	return r != 0
+}
+
 func readSecretPrompt(in io.Reader, out io.Writer, prompt string) (string, error) {
 	fmt.Fprint(out, prompt)
 	if f, ok := in.(*os.File); ok {

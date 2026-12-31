@@ -21,19 +21,36 @@ Everything here is optional. Start with the [Quick start](../README.md#quick-sta
 npx -y @agbr-kit/mcp mcp-config --client cursor --ssh user@your-vps --key-file '~/.agbr/vps.key' --write
 ```
 
-| Client | `--client` | Default file |
-|---|---|---|
-| Claude Code | `claude` | `~/.claude.json` |
-| Claude Desktop | `claude-desktop` | `claude_desktop_config.json` in the Claude Desktop folder |
-| Cursor | `cursor` | `~/.cursor/mcp.json` |
-| Codex | `codex` | `~/.codex/config.toml` |
-| Antigravity | `antigravity` | `~/.gemini/antigravity/mcp_config.json` (the CLI and headless workers read `~/.gemini/config/mcp_config.json`) |
-| VS Code | `vscode` | `.vscode/mcp.json` |
-| Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` |
-| Zed | `zed` | `~/.config/zed/settings.json` |
-| OpenCode | `opencode` | `~/.config/opencode/opencode.json` |
+| Client | `--client` | Default file | `init --scope workspace` file |
+|---|---|---|---|
+| Claude Code | `claude` | `~/.claude.json` (in `CLAUDE_CONFIG_DIR` when set) | `.mcp.json` |
+| Claude Desktop | `claude-desktop` | `claude_desktop_config.json` in the Claude Desktop folder | — |
+| Cursor | `cursor` | `~/.cursor/mcp.json` | `.cursor/mcp.json` |
+| Codex | `codex` | `~/.codex/config.toml` (in `CODEX_HOME` when set) | `.codex/config.toml` (trusted projects only) |
+| Gemini CLI | `gemini` | `~/.gemini/settings.json` | `.gemini/settings.json` |
+| GitHub Copilot CLI | `copilot` | `~/.copilot/mcp-config.json` (in `COPILOT_HOME` when set) | `.mcp.json` |
+| Kiro | `kiro` | `~/.kiro/settings/mcp.json` | `.kiro/settings/mcp.json` |
+| Cline | `cline` | `~/.cline/data/settings/cline_mcp_settings.json` | — |
+| Pi 0.99 or later | `pi` | `~/.pi/agent/mcp.json` (in `PI_CODING_AGENT_DIR` when set) | `.pi/mcp.json` (trusted projects only) |
+| Antigravity CLI | `agy` | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` |
+| Antigravity | `antigravity` | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` |
+| VS Code | `vscode` | `.vscode/mcp.json` | `.vscode/mcp.json` |
+| Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` | — |
+| Zed | `zed` | `~/.config/zed/settings.json` | — |
+| OpenCode | `opencode` | `~/.config/opencode/opencode.json` (in `XDG_CONFIG_HOME` when set) | `opencode.json` |
 
-On Windows, add `--os windows`.
+On Windows, add `--os windows` to `mcp-config`. `init` uses the system it runs on.
+
+OpenCode 2.x keeps servers under `mcp.servers`, 1.x under `mcp`; the installed version decides.
+
+`agbr init` writes the same files from a saved profile, gets its own connect key over SSH, and takes a list of agents or `--client all`. See the [quick start](../README.md#2-connect-your-agent).
+
+- `init` saves the profile only after the connection check passes. `--skip-check` saves it without checking.
+- Running `init` again for the same server reuses the saved key. After that key is revoked or expires, add `--new-key`.
+- When a profile moves to another server (target, URL, port or transport), its VPN rules, allowed ports, local ports and local TLS settings are not carried over.
+- Without `--client`, `init --write` asks which agents to set up at a terminal. Without a terminal it sets up `claude`.
+- With `--profiles-file`, user-level entries name that file. Project files never do, so set `AGBR_PROFILES_FILE` for the agent.
+- With `--scope workspace`, a project file that a symlink leads outside the project is not written.
 
 ## Client settings
 

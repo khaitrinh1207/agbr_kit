@@ -135,6 +135,7 @@ type EffectiveProfile struct {
 
 // ResolveOptions controls profile, inline zero-init, and project config discovery.
 type ResolveOptions struct {
+	Profiles                    *ProfilesFile // used instead of reading ProfilesPath, to check profiles before saving them
 	ProfilesPath                string
 	ProfileName                 string
 	WorkDir                     string
@@ -159,7 +160,8 @@ type ResolveOptions struct {
 // DefaultProfilesPath returns ~/.agbr/profiles.json (or AGBR_PROFILES_FILE override).
 func DefaultProfilesPath() (string, error) {
 	if env := strings.TrimSpace(os.Getenv(EnvProfilesFile)); env != "" {
-		return filepath.Clean(env), nil
+		// An env file or agent config passes "~" through without a shell to expand it.
+		return filepath.Clean(ExpandHomePath(env)), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -491,9 +493,12 @@ func loadProfileFromFile(opts ResolveOptions, projCfg *ProjectConfig) (string, P
 			return "", Profile{}, "", err
 		}
 	}
-	pf, err := LoadProfiles(profilesPath)
-	if err != nil {
-		return "", Profile{}, "", err
+	pf := opts.Profiles
+	if pf == nil {
+		var err error
+		if pf, err = LoadProfiles(profilesPath); err != nil {
+			return "", Profile{}, "", err
+		}
 	}
 	name := strings.TrimSpace(opts.ProfileName)
 	if name == "" && projCfg != nil {

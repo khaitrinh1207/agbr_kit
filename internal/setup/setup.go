@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -622,9 +623,53 @@ func printSetupSummary(out io.Writer, res *SetupResult) {
 	fmt.Fprintf(out, "  Gateway loopback port : 127.0.0.1:%d\n", res.GatewayPort)
 	fmt.Fprintf(out, "  Browser memory limit  : %d MiB (shm %d MiB)\n", res.Sizing.BrowserMemLimitMiB, res.Sizing.BrowserShmSizeMiB)
 	fmt.Fprintf(out, "  Workers               : warm=%d max=%d sessions/worker=%d\n", res.Sizing.WarmWorkers, res.Sizing.MaxWorkers, res.Sizing.TargetSessionsPerWorker)
-	if !res.ReusedKey && res.ConnectKey != "" {
-		fmt.Fprintf(out, "\nNew key (shown once, store securely):\n  %s\n", res.ConnectKey)
+	printNextStep(out, res)
+}
+
+// printNextStep tells the operator how to connect. The key stays outside the copy-paste block so
+// that it does not end up in an agent's chat history.
+func printNextStep(out io.Writer, res *SetupResult) {
+	portFlag := ""
+	if res.GatewayPort != DefaultGatewayPort {
+		portFlag = fmt.Sprintf(" --port %d", res.GatewayPort)
 	}
+	target, guessed := sshTargetHint(os.Getenv("USER"), os.Getenv("SSH_CONNECTION"))
+	connect := fmt.Sprintf("npx -y @agbr-kit/mcp init --ssh %s --write%s", target, portFlag)
+
+	fmt.Fprintf(out, "\nNext step: run this on YOUR computer, not on this server:\n\n  %s\n\n", connect)
+	if !guessed {
+		fmt.Fprintf(out, "Replace %s with how you SSH to this server (use --ssh local if Docker runs on your own computer).\n", target)
+	}
+	fmt.Fprintln(out, "It gets its own connect key over SSH and asks which of your agents to set up.")
+	fmt.Fprintln(out, "For this project only, add: --scope workspace")
+	fmt.Fprintf(out, "\nOr paste this to your coding agent:\n\n  Connect me to my agbr-kit server. Run `%s --client <your agent name>`, then run the doctor command it prints.\n", connect)
+
+	fmt.Fprintln(out, "\nOnly if your computer cannot SSH to this server:")
+	fmt.Fprintf(out, "  Forward port %d to your computer, then run: npx -y @agbr-kit/mcp init --ssh local --write%s\n", res.GatewayPort, portFlag)
+	if !res.ReusedKey && res.ConnectKey != "" {
+		fmt.Fprintf(out, "  Connect key, the password for this server (shown once):\n  %s\n", res.ConnectKey)
+		return
+	}
+	fmt.Fprintln(out, "  Get a connect key (the password for this server) with: agbr keys create")
+}
+
+var plainUserName = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]*$`)
+
+// sshTargetHint guesses user@address from the SSH session running setup. It gives up on a private
+// address or another SSH port, which the operator's own computer may not reach that way.
+func sshTargetHint(user, sshConnection string) (target string, guessed bool) {
+	// The hint is pasted into a shell, so an unusual name is left for the operator to fill in.
+	if !plainUserName.MatchString(user) {
+		user = "user"
+	}
+	// SSH_CONNECTION is "client-ip client-port server-ip server-port".
+	if fields := strings.Fields(sshConnection); len(fields) == 4 && fields[3] == "22" {
+		ip := net.ParseIP(fields[2])
+		if ip != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+			return user + "@" + ip.String(), true
+		}
+	}
+	return user + "@your-server", false
 }
 
 func formatNPXMCPConfigSnippet(gatewayPort int, rawKey string) string {
