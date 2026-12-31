@@ -144,8 +144,8 @@ Server commands (run on VPS or Docker host):
 
 Client commands (run on developer workstation):
   mcp            Run stdio MCP bridge (supports --env-file, --ssh/--url + AGBR_KEY, or profile)
-  mcp-config     Print or --write MCP client config (claude|cursor|antigravity|codex|vscode|windsurf|zed|opencode|claude-desktop)
-  init           Configure a profile in ~/.agbr/profiles.json and MCP client entry
+  mcp-config     Print or --write MCP client config (--client; see agbr mcp-config -h)
+  init           Connect to a server (gets its own key over SSH) and add the MCP client entry
   profile        Manage profiles: list | use | show | remove | rename
   sessions       Inspect or manage live browser sessions: list | close | rename
   ui             Open local Live View & Takeover web console over an independent tunnel

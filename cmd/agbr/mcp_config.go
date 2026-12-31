@@ -10,17 +10,18 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/khaitrinh1207/agbr_kit/internal/client"
-	"github.com/khaitrinh1207/agbr_kit/internal/fileutil"
 	"github.com/khaitrinh1207/agbr_kit/internal/mcpbridge"
 	"github.com/khaitrinh1207/agbr_kit/internal/protocol"
 	"github.com/khaitrinh1207/agbr_kit/internal/ui"
@@ -123,7 +124,7 @@ func (f *inlineClientFlags) resolveOptions(workDir string) (client.ResolveOption
 	}
 
 	opts := client.ResolveOptions{
-		ProfilesPath:     strings.TrimSpace(*f.profilesPath),
+		ProfilesPath:     client.ExpandHomePath(strings.TrimSpace(*f.profilesPath)),
 		ProfileName:      strings.TrimSpace(*f.profileName),
 		WorkDir:          strings.TrimSpace(workDir),
 		FallbackWorkDirs: envRes.FallbackDirs,
@@ -195,7 +196,7 @@ func (f *inlineClientFlags) resolveOptions(workDir string) (client.ResolveOption
 	if sshTarget == "" && endpointURL == "" {
 		if opts.ProfilesPath == "" {
 			if envProfiles := envRes.Lookup(client.EnvProfilesFile); envProfiles != "" {
-				opts.ProfilesPath = envProfiles
+				opts.ProfilesPath = client.ExpandHomePath(envProfiles)
 			}
 		}
 		return opts, nil
@@ -1241,12 +1242,7 @@ type mcpConfigRenderSpec struct {
 }
 
 func isSupportedMCPClient(c string) bool {
-	switch c {
-	case "claude", "cursor", "antigravity", "codex", "vscode", "windsurf", "zed", "opencode", "claude-desktop":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(supportedMCPClients, c)
 }
 
 func runMCPConfigCmd(args []string, ioCfg cliIO) int {
@@ -1256,7 +1252,7 @@ func runMCPConfigCmd(args []string, ioCfg cliIO) int {
 
 	fs := flag.NewFlagSet("mcp-config", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.stderr)
-	aiClient := fs.String("client", "claude", "Target MCP client: claude | cursor | antigravity | codex | vscode | windsurf | zed | opencode | claude-desktop")
+	aiClient := fs.String("client", "claude", "Target MCP client: "+clientNames())
 	transport := fs.String("transport", "npx", "MCP launch mode: npx | http | binary")
 	sshTarget := fs.String("ssh", "<user@vps-host>", "SSH host alias/user@host or 'local' (for npx/binary)")
 	envFile := fs.String("env-file", "", "Optional .env file path passed via --env-file (keeps secrets & SSH target out of MCP config)")
@@ -1313,7 +1309,7 @@ func runMCPConfigCmd(args []string, ioCfg cliIO) int {
 		} else {
 			dst = client.ExpandHomePath(dst)
 		}
-		if err := writeZeroInitMCPConfig(spec, dst, snippet); err != nil {
+		if err := writeMergedConfig(spec.Client, dst, snippet); err != nil {
 			fmt.Fprintf(ioCfg.stderr, "failed writing MCP config to %s: %v\n", dst, err)
 			return exitRuntime
 		}
@@ -1323,7 +1319,7 @@ func runMCPConfigCmd(args []string, ioCfg cliIO) int {
 
 	fmt.Fprintf(ioCfg.stdout, "# Target user config: %s\n", cfgPath)
 	if strings.EqualFold(strings.TrimSpace(*aiClient), "antigravity") {
-		fmt.Fprintln(ioCfg.stdout, "# Note: Antigravity CLI / headless ACP workers read ~/.gemini/config/mcp_config.json (prefer user-global config over workspace plugin MCP config for headless workers).")
+		fmt.Fprintln(ioCfg.stdout, "# Note: for headless ACP workers, prefer this user-global config over a workspace plugin MCP config.")
 	}
 	fmt.Fprintf(ioCfg.stdout, "# Security: paste raw keys only in user-level config (never commit keys to repo .mcp.json).\n\n%s\n", snippet)
 	return exitOK
@@ -1331,7 +1327,7 @@ func runMCPConfigCmd(args []string, ioCfg cliIO) int {
 
 func renderZeroInitMCPConfig(spec mcpConfigRenderSpec) (string, string, error) {
 	if !isSupportedMCPClient(spec.Client) {
-		return "", "", fmt.Errorf("unsupported --client %q (expected claude, cursor, antigravity, codex, vscode, windsurf, zed, opencode, or claude-desktop)", spec.Client)
+		return "", "", fmt.Errorf("unsupported --client %q (expected %s)", spec.Client, clientNames())
 	}
 	if spec.Transport != "npx" && spec.Transport != "http" && spec.Transport != "binary" {
 		return "", "", fmt.Errorf("unsupported --transport %q (expected npx, http, or binary)", spec.Transport)
@@ -1398,12 +1394,7 @@ func renderZeroInitMCPConfig(spec mcpConfigRenderSpec) (string, string, error) {
 	}
 
 	topKey, serverCfg := buildClientStdioEntry(spec.Client, cmd, cmdArgs, envMap)
-	entry := map[string]any{
-		topKey: map[string]any{
-			"agbr-kit": serverCfg,
-		},
-	}
-	raw, err := json.MarshalIndent(entry, "", "  ")
+	raw, err := json.MarshalIndent(wrapServerEntry(spec.Client, topKey, serverCfg), "", "  ")
 	if err != nil {
 		return "", "", err
 	}
@@ -1443,16 +1434,25 @@ func buildClientStdioEntry(clientKind, cmd string, cmdArgs []string, envMap map[
 			cfg["environment"] = envMap
 		}
 		return "mcp", cfg
-	default:
-		cfg := map[string]any{
-			"command": cmd,
-			"args":    cmdArgs,
-		}
-		if len(envMap) > 0 {
-			cfg["env"] = envMap
-		}
-		return "mcpServers", cfg
 	}
+
+	cfg := map[string]any{
+		"command": cmd,
+		"args":    cmdArgs,
+	}
+	if len(envMap) > 0 {
+		cfg["env"] = envMap
+	}
+	switch clientKind {
+	case "copilot":
+		// "stdio", not Copilot's "local": Claude Code reads the same .mcp.json and skips "local".
+		cfg["type"] = "stdio"
+		cfg["tools"] = []string{"*"}
+	case "cline":
+		cfg["type"] = "stdio"
+		return "mcpServers", map[string]any{"transport": cfg}
+	}
+	return "mcpServers", cfg
 }
 
 func buildStdioMCPCommand(spec mcpConfigRenderSpec) (string, []string, map[string]string) {
@@ -1468,15 +1468,9 @@ func buildStdioMCPCommand(spec mcpConfigRenderSpec) (string, []string, map[strin
 
 	switch spec.Transport {
 	case "npx":
-		if spec.OS == "windows" {
-			cmd = "cmd"
-			cmdArgs = []string{"/c", "npx", "-y", "-q", spec.NPXPackage}
-		} else {
-			cmd = "npx"
-			cmdArgs = []string{"-y", "-q", spec.NPXPackage}
-		}
-		envMap["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
-		envMap["NPM_CONFIG_LOGLEVEL"] = "error"
+		var npmEnv map[string]string
+		cmd, cmdArgs, npmEnv = npxLauncher(spec.OS, spec.NPXPackage)
+		maps.Copy(envMap, npmEnv)
 	default:
 		cmd = "agbr"
 		cmdArgs = []string{"mcp"}
@@ -1516,11 +1510,21 @@ func renderHTTPMCPConfig(clientKind, targetURL, connectKey string) string {
 		},
 	}
 	switch clientKind {
-	case "antigravity":
+	case "antigravity", "agy":
 		serverObj["serverUrl"] = targetURL
-	case "claude":
+	case "claude", "gemini":
 		serverObj["type"] = "http"
 		serverObj["url"] = targetURL
+	case "copilot":
+		serverObj["type"] = "http"
+		serverObj["url"] = targetURL
+		serverObj["tools"] = []string{"*"}
+	case "cline":
+		serverObj = map[string]any{"transport": map[string]any{
+			"type":    "streamableHttp",
+			"url":     targetURL,
+			"headers": serverObj["headers"],
+		}}
 	case "vscode":
 		topKey = "servers"
 		serverObj["type"] = "http"
@@ -1536,56 +1540,8 @@ func renderHTTPMCPConfig(clientKind, targetURL, connectKey string) string {
 	default:
 		serverObj["url"] = targetURL
 	}
-	raw, _ := json.MarshalIndent(map[string]any{
-		topKey: map[string]any{
-			"agbr-kit": serverObj,
-		},
-	}, "", "  ")
+	raw, _ := json.MarshalIndent(wrapServerEntry(clientKind, topKey, serverObj), "", "  ")
 	return string(raw)
-}
-
-func writeZeroInitMCPConfig(spec mcpConfigRenderSpec, dst, snippet string) error {
-	writeOpts := fileutil.AtomicWriteOptions{Perm: 0o600, DirPerm: 0o700, ChownUID: -1, ChownGID: -1}
-	if spec.Client == "codex" {
-		existing, err := os.ReadFile(dst)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		updated := upsertCodexTOMLBlock(string(existing), strings.TrimRight(snippet, "\n")+"\n")
-		return fileutil.WriteAtomic(dst, []byte(updated), writeOpts)
-	}
-
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(snippet), &parsed); err != nil {
-		return err
-	}
-	root := make(map[string]any)
-	if existing, err := os.ReadFile(dst); err == nil && len(strings.TrimSpace(string(existing))) > 0 {
-		if err := json.Unmarshal(existing, &root); err != nil {
-			return fmt.Errorf("parse existing %s: %w", dst, err)
-		}
-	}
-	for topKey, val := range parsed {
-		incMap, ok := val.(map[string]any)
-		if !ok {
-			root[topKey] = val
-			continue
-		}
-		destMap, ok := root[topKey].(map[string]any)
-		if !ok {
-			destMap = make(map[string]any)
-		}
-		for k, v := range incMap {
-			destMap[k] = v
-		}
-		root[topKey] = destMap
-	}
-	data, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	return fileutil.WriteAtomic(dst, data, writeOpts)
 }
 
 func renderCodexStdioTOML(cmd string, cmdArgs []string, envMap map[string]string) string {
@@ -1611,10 +1567,20 @@ func defaultClientConfigHint(clientKind string) string {
 	switch clientKind {
 	case "cursor":
 		return "~/.cursor/mcp.json"
-	case "antigravity":
-		return "~/.gemini/antigravity/mcp_config.json"
+	case "antigravity", "agy":
+		return "~/.gemini/config/mcp_config.json"
 	case "codex":
-		return "~/.codex/config.toml"
+		return underEnvDir("CODEX_HOME", "~/.codex", "config.toml")
+	case "gemini":
+		return "~/.gemini/settings.json"
+	case "copilot":
+		return underEnvDir("COPILOT_HOME", "~/.copilot", "mcp-config.json")
+	case "kiro":
+		return "~/.kiro/settings/mcp.json"
+	case "pi":
+		return underEnvDir("PI_CODING_AGENT_DIR", "~/.pi/agent", "mcp.json")
+	case "cline":
+		return clineConfigPath()
 	case "vscode":
 		return ".vscode/mcp.json"
 	case "windsurf":
@@ -1622,7 +1588,7 @@ func defaultClientConfigHint(clientKind string) string {
 	case "zed":
 		return "~/.config/zed/settings.json"
 	case "opencode":
-		return "~/.config/opencode/opencode.json"
+		return underEnvDir("XDG_CONFIG_HOME", "~/.config", "opencode/opencode.json")
 	case "claude-desktop":
 		switch runtime.GOOS {
 		case "darwin":
@@ -1636,6 +1602,26 @@ func defaultClientConfigHint(clientKind string) string {
 			return "~/.config/Claude/claude_desktop_config.json"
 		}
 	default:
-		return "~/.claude.json"
+		return underEnvDir("CLAUDE_CONFIG_DIR", "~", ".claude.json")
 	}
+}
+
+// underEnvDir places name in the directory an agent's override variable points at, else in fallback.
+func underEnvDir(variable, fallback, name string) string {
+	if dir := strings.TrimSpace(os.Getenv(variable)); dir != "" {
+		return filepath.Join(dir, filepath.FromSlash(name))
+	}
+	return fallback + "/" + name
+}
+
+// clineConfigPath follows Cline's own precedence: settings file, data dir, then Cline dir.
+func clineConfigPath() string {
+	const name = "settings/cline_mcp_settings.json"
+	if path := strings.TrimSpace(os.Getenv("CLINE_MCP_SETTINGS_PATH")); path != "" {
+		return path
+	}
+	if strings.TrimSpace(os.Getenv("CLINE_DATA_DIR")) != "" {
+		return underEnvDir("CLINE_DATA_DIR", "", name)
+	}
+	return underEnvDir("CLINE_DIR", "~/.cline", "data/"+name)
 }

@@ -29,7 +29,7 @@
 
 </div>
 
-agbr-kit runs Chromium in Docker on a Linux server or on your own machine, and connects it to your agent over [MCP](https://modelcontextprotocol.io). It works with Claude Code, Claude Desktop, Cursor, Codex, Antigravity, VS Code, Windsurf, Zed and OpenCode.
+agbr-kit runs Chromium in Docker on a Linux server or on your own machine, and connects it to your agent over [MCP](https://modelcontextprotocol.io). It works with Claude Code, Claude Desktop, Cursor, Codex, Antigravity, Gemini CLI, GitHub Copilot CLI, Kiro, Cline, Pi, OpenCode, VS Code, Windsurf and Zed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/live-view-dark.png">
@@ -71,28 +71,30 @@ agbr setup -a
 
 If the installer prints an `export PATH=…` command, run it before `agbr setup`. When it installs to `~/.local/bin`, it also adds that folder to your bash or zsh startup file for new terminals. To leave your shell files alone, end the first command with `| AGBR_NO_MODIFY_PATH=1 sh`.
 
-Setup picks memory limits, starts two containers, checks them, and prints a **connect key**. The key is shown only once. On a fresh 8 GiB host, setup leaves 1 GiB for the host. The browser keeps 512 MiB of its 7 GiB limit for growth, giving it a 6.5 GiB admission budget. On a 96 GiB host the budget is 93 GiB. Running `agbr setup -a` again keeps the saved browser limit. Use `--ram-mib` to change it. See [memory sizing and examples](docs/configuration.md#server-settings).
+Setup picks memory limits, starts two containers, checks them, and prints the command to run on your machine. It also prints a **connect key**, the password for this server, for machines that cannot reach it over SSH. The key is shown only once. On a fresh 8 GiB host, setup leaves 1 GiB for the host. The browser keeps 512 MiB of its 7 GiB limit for growth, giving it a 6.5 GiB admission budget. On a 96 GiB host the budget is 93 GiB. Running `agbr setup -a` again keeps the saved browser limit. Use `--ram-mib` to change it. See [memory sizing and examples](docs/configuration.md#server-settings).
 
-### 2. Save the key on your machine
+### 2. Connect your agent
 
-Paste the key, press Enter, then press Ctrl+D:
-
-```bash
-mkdir -p ~/.agbr && (umask 077 && cat > ~/.agbr/vps.key)
-```
-
-### 3. Add it to your agent
+Run this on your machine:
 
 ```bash
-npx -y @agbr-kit/mcp mcp-config --client claude --ssh user@your-vps --key-file '~/.agbr/vps.key' --write
+npx -y @agbr-kit/mcp init --ssh user@your-vps --write
 ```
 
-Replace `user@your-vps` with your SSH target, or with `local` if Docker runs on this machine. For another agent, change `claude` to `claude-desktop`, `cursor`, `codex`, `antigravity`, `vscode`, `windsurf`, `zed` or `opencode`. Restart the agent afterwards.
+It creates a connect key over SSH, so there is nothing to copy. When it finds several agents on your machine it asks which to set up, checks the connection, saves it to `~/.agbr/profiles.json`, and adds the MCP entry to each one. Restart the agent afterwards.
+
+- **Name agents yourself:** `--client claude`, a list such as `--client codex,agy`, or `--client all` for every agent CLI found on your machine. Editors (`claude-desktop`, `vscode`, `windsurf`, `zed`, `antigravity`) are not detected, so name them. Names: `claude`, `claude-desktop`, `codex`, `agy` (Antigravity CLI), `antigravity`, `opencode`, `cursor`, `gemini`, `copilot`, `kiro`, `cline`, `pi` (0.99 or later), `vscode`, `windsurf`, `zed`.
+- **This project only:** add `--scope workspace` to write the entry to the current directory, for example `.mcp.json`. The entry holds no key, so you can commit it. Each person who clones it runs `init` once.
+- **SSH:** `ssh user@your-vps` must log in with a key, without a password prompt.
+- **Docker on this machine:** use `--ssh local`. `init` then asks you to paste the connect key.
+- **Revoked or expired key:** run `init --ssh user@your-vps` again with `--new-key`.
+
+You can also ask your coding agent to run it, adding `--client` with its own name.
 
 <details>
 <summary>Edit the configuration by hand</summary>
 
-Most clients use this JSON:
+Save the connect key to `~/.agbr/vps.key` (`chmod 600`). Most clients use this JSON:
 
 ```json
 {
@@ -113,11 +115,11 @@ command = "npx"
 args = ["-y", "-q", "@agbr-kit/mcp", "--ssh", "user@your-vps", "--key-file", "~/.agbr/vps.key"]
 ```
 
-VS Code, Zed and OpenCode use a different layout. Run the command above without `--write` to print it. See [all file locations](docs/configuration.md#client-configuration-files).
+VS Code, Zed and OpenCode use a different layout. Run `npx -y @agbr-kit/mcp mcp-config --client <name> --ssh user@your-vps --key-file '~/.agbr/vps.key'` to print it. See [all file locations](docs/configuration.md#client-configuration-files).
 
 </details>
 
-### 4. Try it
+### 3. Try it
 
 Ask your agent:
 
@@ -125,7 +127,7 @@ Ask your agent:
 
 The agent replies with a Live View link. After you open it once, `http://localhost:9333` works as a bookmark while an agent is active.
 
-If something fails, run `npx -y @agbr-kit/mcp doctor --ssh user@your-vps --key-file ~/.agbr/vps.key`.
+If something fails, run the `doctor --profile <name>` command that `init` printed.
 
 ## Live View
 

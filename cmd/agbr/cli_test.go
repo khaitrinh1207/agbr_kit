@@ -357,10 +357,10 @@ func TestMCPConfigAndInlineRawKeyRejection(t *testing.T) {
 	if !strings.Contains(out, `"serverUrl": "https://bb.example/mcp"`) || strings.Contains(out, `"url":`) {
 		t.Fatalf("antigravity http must use serverUrl only:\n%s", out)
 	}
-	if !strings.Contains(out, "~/.gemini/antigravity/mcp_config.json") {
+	if !strings.Contains(out, "~/.gemini/config/mcp_config.json") {
 		t.Fatalf("expected existing Antigravity config path preserved:\n%s", out)
 	}
-	if !strings.Contains(out, "~/.gemini/config/mcp_config.json") {
+	if !strings.Contains(out, "headless ACP workers") {
 		t.Fatalf("expected Antigravity CLI/ACP config note:\n%s", out)
 	}
 

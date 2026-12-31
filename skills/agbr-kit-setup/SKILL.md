@@ -26,10 +26,11 @@ For a `~/.local/bin` install outside `PATH`, the installer adds it to the bash o
 
 Stop after the server reports readiness. A fresh setup or explicit rotation shows
 the new key once. Keep it private and never quote it in chat, logs or examples.
-Repeat setup retains the active key. There is no client picker or generated MCP
-block at the end of setup. When asked about client configuration, provide the
-matching JSON or TOML entry from the README with an owner-only key file. Leave
-registration to the user unless they explicitly request a config write.
+Repeat setup retains the active key. Setup ends with the `agbr init` command to
+run on the workstation. When asked about client configuration, use `init`
+(section 3, Option B) if SSH works, else provide the matching JSON or TOML entry
+from the README with an owner-only key file. Leave registration to the user
+unless they explicitly request a config write.
 
 - **Blank Linux VPS (Docker missing):** `setup -a` runs embedded `install-vps.sh`, which uses `sudo` strictly once to install Docker Engine + Compose v2 and add your user to the `docker` group; `agbr` then finishes in the same run via `sg docker` without requiring a shell re-login.
 - **Linux Rootless Docker:** automatically detected via `docker info` (`name=rootless`); sets `AGBR_GATEWAY_UID=0` (maps inside rootless userns to your unprivileged host user so `0600` `keys.json` stays readable with `cap_drop: [ALL]` intact).
@@ -89,7 +90,7 @@ agbr keys revoke <kid>                                 # Drops active tunnels & 
 
 ## 3. Workstation MCP Integration
 
-Save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key`). Never inline raw keys in committed repo files or pass `--key` as a CLI flag.
+With SSH access, start with `agbr init` (Option B): it gets its own key, so none is copied by hand. For the manual entries below, save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key`). Never inline raw keys in committed repo files or pass `--key` as a CLI flag.
 
 ### Multi-Agent Topology (Multi-Process & In-Process `context` Isolation)
 
@@ -129,19 +130,32 @@ Save the connect key locally with strict permissions (`chmod 600 ~/.agbr/vps.key
 | `claude` | `~/.claude.json` | JSON (`mcpServers`; `type: "http"` + `url` for HTTP) |
 | `claude-desktop` | OS `claude_desktop_config.json` | JSON (`mcpServers`) |
 | `cursor` | `~/.cursor/mcp.json` | JSON (`mcpServers`) |
-| `antigravity` | `~/.gemini/antigravity/mcp_config.json` | JSON (`serverUrl` for HTTP). **Note:** Antigravity CLI / headless ACP workers read `~/.gemini/config/mcp_config.json`. |
-| `codex` | `~/.codex/config.toml` | TOML (`bearer_token_env_var` for HTTP) |
+| `antigravity` | `~/.gemini/config/mcp_config.json` | JSON (`serverUrl` for HTTP). Same file as `agy`. |
+| `agy` | `~/.gemini/config/mcp_config.json` | JSON (`serverUrl` for HTTP) |
+| `codex` | `~/.codex/config.toml` (`CODEX_HOME`) | TOML (`bearer_token_env_var` for HTTP) |
+| `gemini` | `~/.gemini/settings.json` | JSON (`mcpServers`; `type: "http"` for HTTP) |
+| `copilot` | `~/.copilot/mcp-config.json` (`COPILOT_HOME`) | JSON (`mcpServers`, `type: "stdio"|"http"`, `tools`) |
+| `kiro` | `~/.kiro/settings/mcp.json` | JSON (`mcpServers`) |
+| `cline` | `~/.cline/data/settings/cline_mcp_settings.json` (`CLINE_MCP_SETTINGS_PATH`, `CLINE_DATA_DIR`, `CLINE_DIR`) | JSON (`mcpServers.<name>.transport`) |
+| `pi` | `~/.pi/agent/mcp.json` (`PI_CODING_AGENT_DIR`) | JSON (`mcpServers`); Pi 0.99 or later |
 | `vscode` | `.vscode/mcp.json` | JSON (`servers`, `type: "stdio"|"http"`) |
 | `windsurf` | `~/.codeium/windsurf/mcp_config.json` | JSON (`mcpServers`) |
 | `zed` | `~/.config/zed/settings.json` | JSON (`context_servers`, `source: "custom"`) |
-| `opencode` | `~/.config/opencode/opencode.json` | JSON (`mcp`, `type: "local"|"remote"`) |
+| `opencode` | `~/.config/opencode/opencode.json` (`XDG_CONFIG_HOME`) | JSON (`type: "local"|"remote"`; under `mcp` for 1.x, `mcp.servers` for 2.x, chosen from `opencode --version`) |
 
 ```bash
 agbr mcp-config --ssh user@your-vps --key-file ~/.agbr/vps.key --client claude --local-ports 3000,5173 [--write]
 agbr mcp-config --url wss://browser.example.com/v1/tunnel-ws --key-file ~/.agbr/vps.key --client vscode --write
 agbr mcp-config --transport http --url https://browser.example.com/mcp --client antigravity
 agbr init --ssh user@your-vps --client claude --write   # or --url wss://...; manage via `agbr profile list|use|show|remove|rename`
+agbr init --ssh user@your-vps --client codex --scope workspace --write
 ```
+
+**Choosing agents:** `--client` takes one name, a comma list (`codex,agy`) or `all` (every agent CLI found on `PATH`; editors such as `vscode`, `windsurf`, `zed`, `claude-desktop` and `antigravity` must be named). Writing changes only the `agbr-kit` entry and keeps key order; a file that cannot be read or merged (comments, invalid JSON) is left untouched. Without it, `init --write` at a terminal lists the agents found and asks; without a terminal it sets up `claude` and names the others, so a coding agent should pass its own `--client`.
+
+**`init` is the shortest way to connect.** With `--ssh user@host` and no `--key-file`, `--key-stdin` or `AGBR_KEY`, it runs `agbr keys create --label init-<workstation>` on the server over SSH and never prints the key. It needs SSH key login (`BatchMode`, honoring `AGBR_SSH_OPTS`) and stops if SSH cannot connect; if the server has no `agbr` binary (`PATH` or `~/.local/bin`) it asks you to paste a key. A later run for the same profile and target reuses the saved key; `--new-key` creates another (needed after the saved key is revoked or expires). The profile is saved only after the connection check passes (`--skip-check` saves without it). Pointing a profile at another server drops its VPN rules, allowed ports, local ports and local TLS settings, and says so. With `--profiles-file`, user-level entries name that file; project files never do, so set `AGBR_PROFILES_FILE` for the agent.
+
+`--scope global` (default) writes the user config above. `--scope workspace` writes a project file in the current directory, holding no key, and names the profile after the directory (override with `--profile`): `.mcp.json` (`claude`), `.cursor/mcp.json`, `.codex/config.toml` (trusted projects only), `.agents/mcp_config.json` (`agy`, `antigravity`), `opencode.json`, `.vscode/mcp.json`, `.gemini/settings.json`, `.mcp.json` (`copilot`, shared with `claude`), `.kiro/settings/mcp.json`, `.pi/mcp.json` (trusted projects only). `claude-desktop`, `windsurf`, `zed` and `cline` are global only; `vscode` is workspace only. `claude` follows `CLAUDE_CONFIG_DIR` when set. Entries written from `npx` or into a project start `npx -y -q @agbr-kit/mcp` instead of a binary path (`cmd /c npx` on Windows, so a project file written there does not start on macOS or Linux). Teammates reuse the committed profile name with `--profile`. A project file that a symlink leads outside the project is not written; an absolute `--config-path` is written where it points.
 
 ### Option C — Direct Streamable HTTP `/mcp`
 
